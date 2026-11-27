@@ -284,6 +284,7 @@ typedef struct MCPXAPUVoiceFilter {
     int resample_count, resample_offset;
     bool resample_current_valid, resample_source_ended;
     SRC_STATE *resampler;
+    int resampler_type;            /* its SRC_SINC_* converter */
     sv_filter svf[2];
     HrtfFilter hrtf;
 } MCPXAPUVoiceFilter;

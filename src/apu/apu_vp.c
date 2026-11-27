@@ -84,11 +84,37 @@ static bool out_of_range(const char *what, unsigned int value, unsigned int limi
  * Filter helpers
  * ============================================================ */
 
+static volatile int g_resample_high = -1;
+
+void mcpx_apu_set_resample_quality(int high)
+{
+    g_resample_high = high != 0;
+}
+
+static int voice_resampler_type(void)
+{
+    static int forced = -2;
+    if (forced == -2) {
+        const char *e = getenv("RECOMP_APU_RESAMPLE");
+        forced = !e || !*e ? -1 : !_stricmp(e, "high") ? 1 : !_stricmp(e, "fast") ? 0 : -1;
+        if (forced >= 0)
+            fprintf(stderr, "[APU] RECOMP_APU_RESAMPLE=%s\n", forced ? "high" : "fast");
+    }
+    int high = forced >= 0 ? forced : g_resample_high > 0;
+    return high ? SRC_SINC_MEDIUM_QUALITY : SRC_SINC_FASTEST;
+}
+
 static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
 {
     if (out_of_range("voice", v, MCPX_HW_MAX_VOICES)) return;
     memset(&d->vp.filters[v].svf, 0, sizeof(d->vp.filters[v].svf));
     hrtf_filter_clear_history(&d->vp.filters[v].hrtf);
+    if (d->vp.filters[v].resampler &&
+        d->vp.filters[v].resampler_type != voice_resampler_type()) {
+        /* The quality changed: the voice starts on the new converter. */
+        src_delete(d->vp.filters[v].resampler);
+        d->vp.filters[v].resampler = NULL;
+    }
     if (d->vp.filters[v].resampler) {
         src_reset(d->vp.filters[v].resampler);
     }
@@ -1161,8 +1187,9 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
     if (filter->resampler == NULL) {
         filter->voice = v;
         int err;
+        filter->resampler_type = voice_resampler_type();
         filter->resampler = src_callback_new(&voice_resample_callback,
-                                             SRC_SINC_FASTEST, 2, &err, filter);
+                                             filter->resampler_type, 2, &err, filter);
         if (filter->resampler == NULL) {
             fprintf(stderr, "src error: %s\n", src_strerror(err));
             assert(0);
