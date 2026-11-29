@@ -641,9 +641,11 @@ struct DepthSurface {
  * window clips and target-to-target copies are scaled where they are set. A
  * depth target only ever drawn without colour (a shadow map) keeps its size.
  *
- * Unset or "auto": the whole multiple of 480 lines that covers the primary
- * monitor's height (3 on 1440p), so the frame is rendered at least at the
- * screen's own resolution; above 1920 lines, the monitor's own (4.5 on 4K).
+ * Unset or "auto": the primary monitor's own height (1.5 on 720p, 2.25 on
+ * 1080p, 3 on 1440p, 4.5 on 4K; at least 1). It was the whole multiple of
+ * 480 lines that covered the height: on a 720p laptop that rendered 960
+ * lines and shrank them, at half the frame rate of 480p on an Intel UHD 620
+ * class GPU (issue #37); on a Steam Deck, 960 for its 800.
  *
  * nv2a_gpu_set_render_scale changes it while the title runs; the change waits
  * for the next flip, where every target is redrawn at the new size. */
@@ -652,8 +654,7 @@ static float automatic_render_scale()
     DEVMODEA mode = {};
     mode.dmSize = sizeof mode;
     if (!EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &mode) || !mode.dmPelsHeight) return 1.0f;
-    float automatic = mode.dmPelsHeight > 1920 ? std::min(mode.dmPelsHeight / 480.0f, 8.0f)
-                                                : (float)((mode.dmPelsHeight + 479) / 480);
+    float automatic = std::min(std::max(mode.dmPelsHeight / 480.0f, 1.0f), 8.0f);
     std::fprintf(stderr, "[GPU-D3D11] render scale %gx (monitor %lux%lu)\n", automatic,
                  (unsigned long)mode.dmPelsWidth, (unsigned long)mode.dmPelsHeight);
     return automatic;
@@ -3349,6 +3350,19 @@ static void wait_ordering_completion(void)
         if (lag < 0) lag = 0;
         if (lag > 31) lag = 31;
     }
+    /* Submit the queued commands at every 8th event (RECOMP_SYNC_FLUSH=<n>;
+     * 1 = each, as before), and before waiting on one not yet submitted:
+     * each Flush is a call into the kernel, ~30 a frame. The GPU thread was
+     * the limit, and at Turok's 480p test spot 1/4/8/16/1000 measured
+     * 322/397/419/418/421 fps (1440p 340 -> 357, 2160p 181 -> 185 at 8);
+     * with the lag at 16, the event waited on is already submitted. */
+    static int flush_every = -1;
+    static unsigned flushed;   /* events submitted so far */
+    if (flush_every < 0) {
+        const char *value = std::getenv("RECOMP_SYNC_FLUSH");
+        flush_every = value ? std::atoi(value) : 8;
+        if (flush_every < 1) flush_every = 1;
+    }
     unsigned slot = produced++ & 31u;
     if (!ring[slot]) {
         D3D11_QUERY_DESC description = {D3D11_QUERY_EVENT, 0};
@@ -3356,9 +3370,16 @@ static void wait_ordering_completion(void)
         if (FAILED(created)) readback_failed("completion event", created, "create");
     }
     context->End(ring[slot].Get());
-    context->Flush();
+    if (produced % (unsigned)flush_every == 0) {
+        context->Flush();
+        flushed = produced;
+    }
     if (produced > (unsigned)lag) {
         ID3D11Query *old = ring[(produced - 1 - (unsigned)lag) & 31u].Get();
+        if (flushed < produced - (unsigned)lag) {   /* the one waited on is still queued here */
+            context->Flush();
+            flushed = produced;
+        }
         while (context->GetData(old, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE) {
             xbox_Nv2aAcknowledgeHandshakes();
             SwitchToThread();

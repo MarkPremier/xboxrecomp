@@ -34,6 +34,12 @@ void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned 
 
 int mcpx_apu_irq_pending(void);
 
+/* The VP's resampling of each voice to 48 kHz: 0 libsamplerate's fastest
+ * sinc, as xemu (flat to ~72% of the voice's Nyquist), 1 a longer sinc (flat
+ * to ~92%, about three times the CPU). RECOMP_APU_RESAMPLE=fast or high
+ * overrides it. A voice takes the change when it next starts. */
+void mcpx_apu_set_resample_quality(int high);
+
 /* Play a 440Hz test tone through the APU pipeline to verify audio output.
  * Directly programs a voice without going through DirectSound. */
 void mcpx_apu_play_test_tone(MCPXAPUState *d);

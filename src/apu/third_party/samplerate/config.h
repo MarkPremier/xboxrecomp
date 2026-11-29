@@ -2,8 +2,9 @@
  * Hand-written config.h for the vendored libsamplerate 0.2.2 build.
  *
  * Upstream generates this with CMake; this project only builds with the
- * zig/mingw (Windows LLP64) and gcc/clang (LP64) toolchains, and only needs
- * the SRC_SINC_FASTEST converter used by xemu's APU VP.
+ * zig/mingw (Windows LLP64) and gcc/clang (LP64) toolchains. It needs the
+ * SRC_SINC_FASTEST converter used by xemu's APU VP and, for the VP's high
+ * quality option, the medium one, with a table of our own (mid_qual_coeffs.h).
  */
 
 #define PACKAGE "libsamplerate"
@@ -21,8 +22,10 @@
 #define HAVE_STDBOOL_H 1
 #define HAVE_STDINT_H 1
 
-/* Only the fast sinc converter is required (xemu uses SRC_SINC_FASTEST). */
+/* xemu uses SRC_SINC_FASTEST, the VP's default. */
 #define ENABLE_SINC_FAST_CONVERTER 1
+/* The VP's high quality option: our own table (tools/gen_sinc_coeffs.py). */
+#define ENABLE_SINC_MEDIUM_CONVERTER 1
 
 #define SIZEOF_INT 4
 #define SIZEOF_LONG 4
