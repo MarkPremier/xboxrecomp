@@ -14,6 +14,8 @@ extern ptrdiff_t g_xbox_mem_offset;
 /* This harness supplies plain guest RAM, without reserving the full 4 GB
  * device aperture or starting the runtime's interrupt threads. */
 ptrdiff_t __wrap_xbox_GetMemoryOffset(void) { return g_xbox_mem_offset; }
+/* The game normally supplies this menu state to the input runtime. */
+int xbox_FramebufferMenuPointer(void) { return 0; }
 
 static int failures;
 static void check(int ok, const char *name)

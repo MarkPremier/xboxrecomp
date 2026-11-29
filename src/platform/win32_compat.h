@@ -342,6 +342,27 @@ int   MessageBoxA(HWND hwnd, LPCSTR text, LPCSTR caption, UINT type);
 #define VK_OEM_COMMA 0xBC
 #define VK_OEM_MINUS 0xBD
 #define VK_OEM_PERIOD 0xBE
+/* The rest of a PC keyboard, for rebinding (SDL maps them in input_sdl.c). */
+#define VK_NUMPAD0   0x60
+#define VK_NUMPAD1   0x61
+#define VK_NUMPAD3   0x63
+#define VK_NUMPAD5   0x65
+#define VK_NUMPAD7   0x67
+#define VK_NUMPAD9   0x69
+#define VK_DECIMAL   0x6E
+#define VK_F6        0x75
+#define VK_F7        0x76
+#define VK_F8        0x77
+#define VK_F9        0x78
+#define VK_F10       0x79
+#define VK_F11       0x7A
+#define VK_OEM_1     0xBA
+#define VK_OEM_2     0xBF
+#define VK_OEM_3     0xC0
+#define VK_OEM_4     0xDB
+#define VK_OEM_5     0xDC
+#define VK_OEM_6     0xDD
+#define VK_OEM_7     0xDE
 
 /* ---- Message-loop shims (PeekMessage etc. -- always "no messages") ---- */
 typedef struct tagMSG {

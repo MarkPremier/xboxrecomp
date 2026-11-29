@@ -1459,6 +1459,15 @@ long long xbox_Nv2aFlipPaceUntil(void)
     return __atomic_load_n(&s_flip_pace_until, __ATOMIC_ACQUIRE);
 }
 
+/* xbox_SetFlipUnlimited: flips go at once, each still raising its blank (as
+ * the Windows pacing above; a game's Frames "off" setting). */
+static volatile int s_flip_unlimited;
+
+void xbox_SetFlipUnlimited(int on)
+{
+    s_flip_unlimited = on != 0;
+}
+
 static void flip_fps_cap(void)
 {
     extern int xbox_Nv2aVblankSchedule(long long *epoch, long long *period);
@@ -1500,7 +1509,7 @@ static void flip_fps_cap(void)
         deadline += period;
     }
 
-    if (target > now.QuadPart) {
+    if (target > now.QuadPart && !s_flip_unlimited) {
         long long ns = (long long)((target - now.QuadPart) * 1e9 / frequency.QuadPart);
         struct timespec delay = {ns / 1000000000LL, ns % 1000000000LL}, wake;
         clock_gettime(CLOCK_MONOTONIC, &wake);

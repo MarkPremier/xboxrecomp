@@ -86,6 +86,18 @@ int main(int argc, char **argv)
               "losing window focus releases held controls");
         check(xbox_InputIsConnected(0) && xbox_InputGetCapabilities(0, 0, &caps) == ERROR_SUCCESS,
               "keyboard advertises a controller consistently");
+        /* PC Controls reads host key state when capturing a new binding. */
+        extern int xbox_FramebufferKeyDown(int vk);
+        key(SDLK_F12, 1); key(SDLK_KP_0, 1); key(SDLK_SEMICOLON, 1);
+        key(SDLK_DELETE, 1);
+        check(xbox_FramebufferKeyDown(VK_F12) && xbox_FramebufferKeyDown(VK_NUMPAD0) &&
+              xbox_FramebufferKeyDown(VK_OEM_1) && xbox_FramebufferKeyDown(VK_DELETE),
+              "function, numpad, punctuation and navigation keys can be rebound");
+        key(SDLK_F12, 0); key(SDLK_KP_0, 0); key(SDLK_SEMICOLON, 0);
+        key(SDLK_DELETE, 0);
+        check(!xbox_FramebufferKeyDown(VK_F12) && !xbox_FramebufferKeyDown(VK_NUMPAD0) &&
+              !xbox_FramebufferKeyDown(VK_OEM_1) && !xbox_FramebufferKeyDown(VK_DELETE),
+              "rebindable keys release their host state");
     } else {
         check(result == ERROR_DEVICE_NOT_CONNECTED && !xbox_InputIsConnected(0),
               "disabled keyboard does not create a controller");
