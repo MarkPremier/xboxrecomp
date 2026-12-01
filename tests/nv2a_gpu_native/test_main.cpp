@@ -69,7 +69,9 @@ int main()
                          "O main(){O o;o.color=1;o.depth=0.5;return o;}";
     const D3D_SHADER_MACRO depth_defines[] = {{"NV_DEPTH_SEMANTIC", "SV_DepthGreaterEqual"}, {nullptr, nullptr}};
     check(SUCCEEDED(nv2a_native_compile(depth, sizeof depth - 1, "depth", depth_defines, nullptr,
-          "main", "ps_5_0", 0, 0, &code, &errors)), "conservative depth falls back to ordinary depth writes");
+          "main", "ps_5_0", 0, 0, &code, &errors)),
+          nv2a_native_conservative_depth() ? "native compiler accepts conservative depth" :
+                                            "stock compiler falls back to ordinary depth writes");
     const char invalid[] = "float4 main():SV_Target{return missing;}";
     check(FAILED(nv2a_native_compile(invalid, sizeof invalid - 1, "invalid", nullptr, nullptr,
           "main", "ps_5_0", 0, 0, &code, &errors)) && !code && errors &&

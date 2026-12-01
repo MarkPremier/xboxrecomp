@@ -1587,6 +1587,13 @@ static HRESULT compile_shader_cached(const char *source, size_t size, const char
         for (const D3D_SHADER_MACRO *macro = defines; macro && macro->Name; macro++) {
             shader_key_mix(key, macro->Name, std::strlen(macro->Name));
             shader_key_mix(key, macro->Definition, std::strlen(macro->Definition));
+#ifdef RECOMP_GPU_NATIVE
+            if (!std::strcmp(macro->Name, "NV_DEPTH_SEMANTIC") &&
+                !std::strcmp(macro->Definition, "SV_DepthGreaterEqual") && nv2a_native_conservative_depth()) {
+                static const char depth_key[] = "native-conservative-depth";
+                shader_key_mix(key, depth_key, sizeof depth_key);
+            }
+#endif
         }
         wchar_t file[40];
         swprintf(file, 40, L"\\%016llx%016llx.dxbc", (unsigned long long)key[0], (unsigned long long)key[1]);

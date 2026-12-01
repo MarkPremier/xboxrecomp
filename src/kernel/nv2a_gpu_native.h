@@ -154,6 +154,7 @@ static inline void *GetProcAddress(HMODULE module, const char *name) { return dl
 
 /* vkd3d-utils exposes Windows-ABI COM objects. DXVK-native uses the host ABI,
  * so use vkd3d-shader's C API and own the resulting bytes in a native blob. */
+bool nv2a_native_conservative_depth();
 HRESULT nv2a_native_compile(const void *source, size_t size, const char *name,
     const D3D_SHADER_MACRO *defines, ID3DInclude *include, const char *entry,
     const char *profile, UINT flags1, UINT flags2, ID3DBlob **code, ID3DBlob **errors);

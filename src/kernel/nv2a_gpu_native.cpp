@@ -223,6 +223,32 @@ void specialize_combiners(std::string &body, const D3D_SHADER_MACRO *defines)
 }
 } // namespace
 
+bool nv2a_native_conservative_depth()
+{
+    static const bool supported = [] {
+        // Stock vkd3d 1.19 cannot emit oDepthGE. Test the loaded compiler,
+        // since a patched or newer library can supply it under the same ABI.
+        static constexpr char source[] = "float main() : SV_DepthGreaterEqual { return 0.5; }";
+        vkd3d_shader_hlsl_source_info hlsl = {};
+        hlsl.type = VKD3D_SHADER_STRUCTURE_TYPE_HLSL_SOURCE_INFO;
+        hlsl.entry_point = "main";
+        hlsl.profile = "ps_5_0";
+        vkd3d_shader_compile_info info = {};
+        info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
+        info.next = &hlsl;
+        info.source = {source, sizeof source - 1};
+        info.source_type = VKD3D_SHADER_SOURCE_HLSL;
+        info.target_type = VKD3D_SHADER_TARGET_DXBC_TPF;
+        info.log_level = VKD3D_SHADER_LOG_NONE;
+        vkd3d_shader_code code = {};
+        bool ok = vkd3d_shader_compile(&info, &code, nullptr) >= 0;
+        vkd3d_shader_free_shader_code(&code);
+        std::fprintf(stderr, "[GPU-D3D11] native compiler conservative depth: %s\n", ok ? "available" : "unavailable");
+        return ok;
+    }();
+    return supported;
+}
+
 HRESULT nv2a_native_compile(const void *source, size_t size, const char *name,
     const D3D_SHADER_MACRO *defines, ID3DInclude *include, const char *entry,
     const char *profile, UINT flags1, UINT flags2, ID3DBlob **code, ID3DBlob **errors)
@@ -283,10 +309,10 @@ HRESULT nv2a_native_compile(const void *source, size_t size, const char *name,
     std::vector<vkd3d_shader_macro> macros;
     for (; defines && defines->Name; defines++) {
         const char *value = defines->Definition;
-        // vkd3d lacks conservative-depth semantics. Ordinary depth writes
-        // preserve the result, with the early-Z optimization left disabled.
+        // Ordinary depth writes preserve the result on stock vkd3d.
         if (!std::strcmp(defines->Name, "NV_DEPTH_SEMANTIC") && value &&
-            (!std::strcmp(value, "SV_DepthGreaterEqual") || !std::strcmp(value, "SV_DepthLessEqual")))
+            (!std::strcmp(value, "SV_DepthGreaterEqual") || !std::strcmp(value, "SV_DepthLessEqual")) &&
+            !nv2a_native_conservative_depth())
             value = "SV_DEPTH";
         macros.push_back({defines->Name, value});
     }
