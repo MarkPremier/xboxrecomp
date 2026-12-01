@@ -46,6 +46,7 @@
 
 #include "video_player.h"
 #include "input/input_sdl.h"
+#include "input/window_sdl.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
@@ -416,6 +417,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         return guest_main();
     }
     s_frame_event = s_guest_done_event + 1;
+    xbox_InputSdlSetWindow(win);
     SDL_StopTextInput();
     s_guest_main = guest_main;
     /* Game controllers (SDL's controller subsystem) start here, on the
@@ -430,6 +432,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         fprintf(stderr, "  [FBWIN] cannot start the guest thread; running headless\n");
         __atomic_store_n(&s_running, 0, __ATOMIC_SEQ_CST);
         xbox_InputSetMainPump(0);
+        xbox_InputSdlSetWindow(NULL);
         SDL_DestroyRenderer(ren);
         SDL_DestroyWindow(win);
         SDL_QuitSubSystem(FBWIN_SDL_SUBSYSTEMS);
@@ -442,8 +445,10 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         const uint8_t *px = NULL;
         uint32_t bpp = 0, pitch = 0;
 
+        xbox_InputSdlApplyWindow();
         if (SDL_WaitEventTimeout(&ev, shown_seq ? 100 : 16)) {
             do {
+                xbox_InputSdlApplyWindow();
                 xbox_InputSdlEvent(&ev);
                 if (ev.type == SDL_QUIT)
                     quit = 1;
@@ -455,6 +460,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                     dirty = 1;
             } while (SDL_PollEvent(&ev));
         }
+        xbox_InputSdlApplyWindow();
 
         pthread_mutex_lock(&s_lock);
         seq = s_ready_seq;
@@ -521,6 +527,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     if (tex)
         SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);
+    xbox_InputSdlSetWindow(NULL);
     SDL_DestroyWindow(win);
 #ifdef RECOMP_GPU_NATIVE
     s_gpu_window = NULL;

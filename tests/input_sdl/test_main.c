@@ -6,7 +6,6 @@
 #include <stddef.h>
 
 /* The game provides these; the keyboard-and-mouse scheme only reads them. */
-int xbox_FramebufferMenuPointer(void) { return 0; }
 ptrdiff_t xbox_GetMemoryOffset(void) { return 0; }
 
 static int failures;

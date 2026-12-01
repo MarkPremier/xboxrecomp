@@ -467,8 +467,8 @@ static BOOL kbm_input_down(int vk)
     case KBM_MOUSE_M:    return kbm_mouse_button(2);
     case KBM_MOUSE_4:    return kbm_mouse_button(3);
     case KBM_MOUSE_5:    return kbm_mouse_button(4);
-    case KBM_WHEEL_UP:   return (long)(GetTickCount() - kbm_wheel_up_until) < 0;
-    case KBM_WHEEL_DOWN: return (long)(GetTickCount() - kbm_wheel_down_until) < 0;
+    case KBM_WHEEL_UP:   return (int32_t)(GetTickCount() - kbm_wheel_up_until) < 0;
+    case KBM_WHEEL_DOWN: return (int32_t)(GetTickCount() - kbm_wheel_down_until) < 0;
     default:             return key_down(vk);
     }
 }
@@ -481,7 +481,8 @@ int xbox_KbmInputDown(int code)
 static BOOL kbm_down(int target)
 {
     const int *vk = kbm_menu_active && kbm_menu_listed[target] ? kbm_menu_binds[target].vk : kbm_binds[target].vk;
-    if ((long)(GetTickCount() - (DWORD)kbm_pulse_until[target]) < 0) return TRUE;
+    /* GetTickCount wraps at 32 bits; Linux's long is 64 bits. */
+    if ((int32_t)(GetTickCount() - (DWORD)kbm_pulse_until[target]) < 0) return TRUE;
     return kbm_input_down(vk[0]) || kbm_input_down(vk[1]) || kbm_input_down(vk[2]);
 }
 
@@ -663,7 +664,7 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
     if (look_trace) {
         static unsigned long next_look;
         unsigned long t = (unsigned long)GetTickCount();
-        if ((long)(t - next_look) >= 0) {
+        if ((int32_t)(t - next_look) >= 0) {
             uint32_t camera = kbm_camera();
             fprintf(stderr, "[LOOK] cam=%08x dx=%d dy=%d\n", camera, dx, dy);
             if (camera) {
@@ -742,7 +743,7 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
             const char *v = getenv("RECOMP_KBM_TRACE");
             trace = (v && *v && *v != '0') ? 1 : 0;
         }
-        if (trace && (long)(t - next_log) >= 0) {
+        if (trace && (int32_t)(t - next_log) >= 0) {
             fprintf(stderr, "[KBM] dx=%d dy=%d out=(%d,%d)\n",
                     dx, dy,
                     pState->Gamepad.sThumbRX, pState->Gamepad.sThumbRY);
@@ -760,7 +761,7 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
     else if (wheel > 0) { wheel_dir =  1; kbm_wheel_up_until = GetTickCount() + 150; }
     else if (wheel < 0) { wheel_dir = -1; kbm_wheel_down_until = GetTickCount() + 150; }
     if (wheel_move && wheel_dir &&
-            (long)(GetTickCount() - (wheel_dir > 0 ? kbm_wheel_up_until : kbm_wheel_down_until)) < 0)
+            (int32_t)(GetTickCount() - (wheel_dir > 0 ? kbm_wheel_up_until : kbm_wheel_down_until)) < 0)
         pState->Gamepad.sThumbLY = wheel_dir > 0 ? 32767 : -32767;
 
     if (kbm_down(KB_UP))     b |= XBOX_GAMEPAD_DPAD_UP;

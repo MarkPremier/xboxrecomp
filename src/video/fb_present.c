@@ -1563,13 +1563,5 @@ const uint32_t *xbox_FramebufferPixels(uint32_t *width, uint32_t *height) { *wid
 int xbox_FramebufferWantsPixels(void) { return 0; }
 void xbox_FramebufferSetDirectPresent(void) {}
 void xbox_FramebufferFrameShown(void) {}
-void xbox_FramebufferSetFullscreen(int on) { (void)on; }
-void xbox_FramebufferSetWindowAspect(float aspect) { (void)aspect; }
-int xbox_FramebufferFullscreen(void) { return 0; }
-void xbox_FramebufferSetMenuPointer(int on) { (void)on; }
-void xbox_FramebufferHidePointer(void) {}
-int xbox_FramebufferMenuPointer(void) { return 0; }
-int xbox_FramebufferPointer(int *x, int *y, int *width, int *height) { (void)x; (void)y; (void)width; (void)height; return 0; }
-void xbox_FramebufferSetCursorImage(const uint32_t *bgra, int width, int height, int hot_x, int hot_y)
-{ (void)bgra; (void)width; (void)height; (void)hot_x; (void)hot_y; }
+/* Window settings and menu pointer: src/input/window_sdl.c. */
 #endif

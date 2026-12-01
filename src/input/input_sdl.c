@@ -8,6 +8,7 @@
  * window losing the focus releases it, and the click that captures is not
  * passed on as a press. */
 #include "input_sdl.h"
+#include "window_sdl.h"
 #include "xinput_xbox.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -145,6 +146,17 @@ static void set_capture(int on)
     }
 }
 
+/* Called by the host event loop when the guest enters/leaves a menu. */
+void xbox_InputSdlMenuMode(int on)
+{
+    if (on) set_capture(0);
+    for (int i = 0; i < 5; i++) {
+        SDL_AtomicSet(&mouse_buttons[i], 0);
+        SDL_AtomicSet(&mouse_clicks[i], 0);
+    }
+    SDL_AtomicSet(&mouse_wheel, 0);
+}
+
 static int mouse_index(Uint8 button)
 {
     switch (button) {
@@ -159,11 +171,13 @@ static int mouse_index(Uint8 button)
 
 void xbox_InputSdlEvent(const SDL_Event *event)
 {
+    xbox_InputSdlWindowEvent(event);
     switch (event->type) {
     case SDL_KEYDOWN:
     case SDL_KEYUP: {
         int down = event->type == SDL_KEYDOWN, vk;
         if (event->key.repeat) return;
+        if (down && event->key.keysym.sym == SDLK_RETURN && (event->key.keysym.mod & KMOD_ALT)) return;
         /* Alt+Esc hands the pointer back to the desktop. */
         if (down && event->key.keysym.sym == SDLK_ESCAPE &&
                 (event->key.keysym.mod & KMOD_ALT) && captured) {
@@ -188,7 +202,7 @@ void xbox_InputSdlEvent(const SDL_Event *event)
     case SDL_MOUSEBUTTONUP: {
         int i = mouse_index(event->button.button);
         int down = event->type == SDL_MOUSEBUTTONDOWN;
-        if (kbm_on() && !captured) {
+        if (kbm_on() && !captured && !xbox_FramebufferMenuPointer()) {
             if (down && event->button.button == SDL_BUTTON_LEFT)
                 set_capture(1);          /* this click only captures */
             return;
@@ -202,7 +216,7 @@ void xbox_InputSdlEvent(const SDL_Event *event)
     case SDL_MOUSEWHEEL: {
         int y = event->wheel.y;
         if (event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) y = -y;
-        if (captured || !kbm_on()) SDL_AtomicAdd(&mouse_wheel, y);
+        if (captured || !kbm_on() || xbox_FramebufferMenuPointer()) SDL_AtomicAdd(&mouse_wheel, y);
         break;
     }
     case SDL_WINDOWEVENT:
