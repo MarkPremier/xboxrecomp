@@ -6,4 +6,6 @@
 void xbox_InputSdlEvent(const SDL_Event *event);
 void xbox_InputSetMainPump(int on);
 int xbox_InputAnyOpen(void);
+/* Starts SDL's game controllers; the window's main thread calls it once. */
+void xbox_InputInit(void);
 #endif

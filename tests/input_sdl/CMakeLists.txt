@@ -12,3 +12,7 @@ set_tests_properties(input_sdl_keyboard input_sdl_keyboard_disabled PROPERTIES
 add_test(NAME input_sdl_kbm COMMAND input_sdl_test --kbm)
 set_tests_properties(input_sdl_kbm PROPERTIES
     ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+add_test(NAME input_sdl_steam_pad COMMAND input_sdl_test --steam-pad)
+add_test(NAME input_sdl_steam_launched COMMAND input_sdl_test --steam-launched)
+set_tests_properties(input_sdl_steam_pad input_sdl_steam_launched PROPERTIES
+    ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")

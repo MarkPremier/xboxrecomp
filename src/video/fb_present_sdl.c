@@ -418,6 +418,9 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     s_frame_event = s_guest_done_event + 1;
     SDL_StopTextInput();
     s_guest_main = guest_main;
+    /* Game controllers (SDL's controller subsystem) start here, on the
+     * thread that pumps the events. */
+    xbox_InputInit();
     /* This thread pumps SDL events from here on, which also updates the
      * game controllers; the input layer then only reads them. */
     __atomic_store_n(&s_guest_done, 0, __ATOMIC_RELAXED);

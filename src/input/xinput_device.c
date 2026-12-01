@@ -1015,6 +1015,44 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
 static SDL_GameController *g_pads[XBOX_MAX_CONTROLLERS];
 static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS];
 static DWORD g_packet[XBOX_MAX_CONTROLLERS];
+static BOOL  g_first_input[XBOX_MAX_CONTROLLERS];     /* logged its first input */
+
+/* Steam passes a controller it handles (the Steam Deck's own, or any with
+ * Steam Input on) to games as a virtual Xbox 360 pad, Valve 28de:11ff on
+ * Linux. SDL 2.30.6 and later drop that pad when they find the device unless
+ * the SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD hint is set (so it must
+ * be set before the controller subsystem starts), which Steam
+ * does only for what it starts, together with SDL_GAMECONTROLLER_IGNORE_DEVICES
+ * naming the real controllers behind it. Started any other way (play.sh from
+ * a file manager, say) the virtual pad is used only when no real controller
+ * is there, so one controller never turns into two players. */
+static BOOL g_steam_filters;
+/* Joysticks already reported to the log, by SDL instance id. */
+static SDL_JoystickID g_logged_ids[32];
+static int g_logged_count;
+
+static BOOL steam_virtual_device(int index)
+{
+#if defined(__linux__)
+    return SDL_JoystickGetDeviceVendor(index) == 0x28DE &&
+           SDL_JoystickGetDeviceProduct(index) == 0x11FF;
+#else
+    (void)index;
+    return FALSE;
+#endif
+}
+
+static void log_device_once(int index, SDL_JoystickID id, const char *what)
+{
+    const char *name = SDL_JoystickNameForIndex(index);
+    for (int i = 0; i < g_logged_count; i++)
+        if (g_logged_ids[i] == id)
+            return;
+    if (g_logged_count < (int)(sizeof(g_logged_ids) / sizeof(g_logged_ids[0])))
+        g_logged_ids[g_logged_count++] = id;
+    fprintf(stderr, "  [PAD] found \"%s\" %04x:%04x: %s\n", name ? name : "?",
+            SDL_JoystickGetDeviceVendor(index), SDL_JoystickGetDeviceProduct(index), what);
+}
 
 /* Set while the framebuffer window's main thread pumps SDL events
  * (src/video/fb_present_sdl.c). The pump already updates the controllers,
@@ -1048,9 +1086,11 @@ static int controller_is_open_locked(SDL_JoystickID instance_id)
 static void refresh_controllers_locked(void)
 {
     int count;
+    BOOL real = FALSE;
 
     for (int slot = 0; slot < XBOX_MAX_CONTROLLERS; slot++) {
         if (g_pads[slot] && !SDL_GameControllerGetAttached(g_pads[slot])) {
+            fprintf(stderr, "  [PAD] player %d controller disconnected\n", slot + 1);
             SDL_GameControllerClose(g_pads[slot]);
             g_pads[slot] = NULL;
             g_controller_connected[slot] = FALSE;
@@ -1058,25 +1098,49 @@ static void refresh_controllers_locked(void)
     }
 
     count = SDL_NumJoysticks();
-    for (int i = 0; i < count; i++) {
-        SDL_GameController *controller;
-        SDL_JoystickID instance_id;
-        int slot;
+    for (int i = 0; i < count; i++)
+        if (SDL_IsGameController(i) && !steam_virtual_device(i))
+            real = TRUE;
+    /* Real controllers take the lower ports, then Steam's virtual pads. */
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < count; i++) {
+            SDL_GameController *controller;
+            SDL_JoystickID instance_id = SDL_JoystickGetDeviceInstanceID(i);
+            BOOL virtual_pad = steam_virtual_device(i);
+            int slot;
 
-        if (!SDL_IsGameController(i))
-            continue;
-        instance_id = SDL_JoystickGetDeviceInstanceID(i);
-        if (instance_id < 0 || controller_is_open_locked(instance_id))
-            continue;
-        for (slot = 0; slot < XBOX_MAX_CONTROLLERS; slot++)
-            if (!g_pads[slot])
-                break;
-        if (slot == XBOX_MAX_CONTROLLERS)
-            break;
-        controller = SDL_GameControllerOpen(i);
-        if (controller) {
-            g_pads[slot] = controller;
-            g_controller_connected[slot] = TRUE;
+            if (instance_id < 0 || virtual_pad != (pass == 1))
+                continue;
+            if (!SDL_IsGameController(i)) {
+                log_device_once(i, instance_id, "not a known game controller, not used");
+                continue;
+            }
+            if (controller_is_open_locked(instance_id))
+                continue;
+            if (virtual_pad && real && !g_steam_filters) {
+                log_device_once(i, instance_id,
+                    "Steam's virtual pad, not used beside a real controller");
+                continue;
+            }
+            for (slot = 0; slot < XBOX_MAX_CONTROLLERS; slot++)
+                if (!g_pads[slot])
+                    break;
+            if (slot == XBOX_MAX_CONTROLLERS) {
+                log_device_once(i, instance_id, "not used, all four players taken");
+                continue;
+            }
+            controller = SDL_GameControllerOpen(i);
+            if (controller) {
+                g_pads[slot] = controller;
+                g_controller_connected[slot] = TRUE;
+                g_first_input[slot] = FALSE;
+                fprintf(stderr, "  [PAD] player %d: \"%s\" %04x:%04x%s\n", slot + 1,
+                        SDL_GameControllerName(controller) ? SDL_GameControllerName(controller) : "?",
+                        SDL_JoystickGetDeviceVendor(i), SDL_JoystickGetDeviceProduct(i),
+                        virtual_pad ? " (Steam Input)" : "");
+            } else {
+                log_device_once(i, instance_id, SDL_GetError());
+            }
         }
     }
 }
@@ -1115,11 +1179,38 @@ int xbox_InputAnyOpen(void)
 
 void xbox_InputInit(void)
 {
+    static const char allow_steam[] = "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD";
+    const char *steam_game = getenv("SteamGameId");
+    const char *ignored = getenv("SDL_GAMECONTROLLER_IGNORE_DEVICES");
+    SDL_version linked;
+
     /* Keep the default SIGINT/SIGTERM: SDL would turn them into an SDL_QUIT
      * that nothing reads without a window, and Ctrl-C would stop working. */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-    if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER))
-        SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+    /* Read controllers whether or not the window has the keyboard focus, as
+     * XInput does on Windows (a compositor such as gamescope may not give an
+     * X11 window the focus SDL looks for). The environment still wins. */
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#if defined(__linux__)
+    g_steam_filters = getenv(allow_steam) && SDL_GetHintBoolean(allow_steam, SDL_FALSE);
+    if (!getenv(allow_steam))
+        SDL_SetHint(allow_steam, "1");
+#endif
+    SDL_GetVersion(&linked);
+    fprintf(stderr, "  [PAD] SDL %d.%d.%d; started by Steam: %s%s; Steam Input filtering: %s;"
+            " gamescope: %s; Steam Deck: %s\n",
+            linked.major, linked.minor, linked.patch,
+            steam_game ? "yes, game " : "no", steam_game ? steam_game : "",
+            g_steam_filters ? "yes" : "no",
+            getenv("GAMESCOPE_WAYLAND_DISPLAY") ? "yes" : "no",
+            getenv("SteamDeck") && !strcmp(getenv("SteamDeck"), "1") ? "yes" : "no");
+    if (ignored && *ignored)
+        fprintf(stderr, "  [PAD] Steam hides real controllers %s\n", ignored);
+    if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER) &&
+            SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
+        fprintf(stderr, "  [PAD] no game controllers: %s\n", SDL_GetError());
+        return;
+    }
     SDL_LockJoysticks();
     refresh_controllers_locked();
     SDL_UnlockJoysticks();
@@ -1184,6 +1275,18 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     pState->Gamepad.sThumbRX = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTX);
     pState->Gamepad.sThumbRY =
         (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
+    if (!g_first_input[dwPort]) {
+        const XBOX_GAMEPAD *g = &pState->Gamepad;
+        int pressed = g->wButtons != 0;
+        for (int i = 0; i < 8; i++)
+            pressed |= g->bAnalogButtons[i] > 30;
+        pressed |= abs(g->sThumbLX) > 16000 || abs(g->sThumbLY) > 16000 ||
+                   abs(g->sThumbRX) > 16000 || abs(g->sThumbRY) > 16000;
+        if (pressed) {
+            g_first_input[dwPort] = TRUE;
+            fprintf(stderr, "  [PAD] player %d: first input received\n", (int)dwPort + 1);
+        }
+    }
     SDL_UnlockJoysticks();
 
     if (dwPort == 0 && overlay_enabled()) {

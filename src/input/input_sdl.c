@@ -206,6 +206,13 @@ void xbox_InputSdlEvent(const SDL_Event *event)
         break;
     }
     case SDL_WINDOWEVENT:
+        if (event->window.event == SDL_WINDOWEVENT_FOCUS_GAINED ||
+                event->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+            static int focus_logs;
+            if (focus_logs < 20 && ++focus_logs)
+                fprintf(stderr, "  [PAD] window %s the keyboard focus\n",
+                        event->window.event == SDL_WINDOWEVENT_FOCUS_GAINED ? "has" : "lost");
+        }
         if (event->window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
                 event->window.event == SDL_WINDOWEVENT_HIDDEN ||
                 event->window.event == SDL_WINDOWEVENT_MINIMIZED) {
