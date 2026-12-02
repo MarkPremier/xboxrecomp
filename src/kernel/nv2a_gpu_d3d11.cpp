@@ -4070,9 +4070,12 @@ struct Presenter {
 };
 static Presenter presenter;
 
+static void dlss_recent_report();
+
 static bool presenter_failed(const char *what, HRESULT result)
 {
     std::fprintf(stderr, "[GPU-D3D11] window presentation unavailable: %s 0x%08X\n", what, (unsigned)result);
+    dlss_recent_report();
     presenter = Presenter{};
     presenter.failed = true;
     return false;
@@ -5943,8 +5946,77 @@ static struct {
     ComPtr<ID3D11Texture2D> depth;
     ComPtr<ID3D11RenderTargetView> depth_target;
     UINT depth_width = 0, depth_height = 0;
+    ComPtr<ID3D11PixelShader> motion_copy;
+    ComPtr<ID3D11Texture2D> motion;
+    ComPtr<ID3D11RenderTargetView> motion_target;
+    UINT motion_width = 0, motion_height = 0;
     ULONGLONG last_ms = 0;
 } dlss;
+
+/* The last DLSS calls, reported when the device is lost or the frames stop
+ * (issue #43 was a GPU fault inside DLSS): the frame, where in it the scene
+ * was resolved, whether DLSS reset, the scene draws so far and the time. */
+static struct {
+    struct Call { uint64_t frame; int at, reset, evaluated; uint64_t draws, ms; } calls[48];
+    unsigned next = 0, count = 0;
+    bool reported = false;
+} dlss_recent;
+
+static std::atomic<int> dlss_in_evaluate{0};
+static void dlss_recent_dump();
+
+static void dlss_recent_report()
+{
+    if (dlss_recent.reported || !dlss_recent.count) return;
+    dlss_recent.reported = true;
+    std::fprintf(stderr, "[DLSS] device lost:\n");
+    dlss_recent_dump();
+}
+
+/* A hang that never reaches a failed present (the frame stuck inside DLSS):
+ * after 2 s without a new frame, with DLSS on the frame before, the same
+ * report from a watchdog thread (a racy read; it is only a report). */
+static void dlss_watchdog_start()
+{
+    static std::once_flag started;
+    std::call_once(started, [] {
+        std::thread([] {
+            uint64_t seen = 0, reports = 0;
+            ULONGLONG since = GetTickCount64();
+            bool reported = false;
+            for (;;) {
+                Sleep(250);
+                uint64_t frame = surface_frame_serial;
+                ULONGLONG now = GetTickCount64();
+                if (frame != seen) { seen = frame; since = now; reported = false; continue; }
+                if (reported || reports >= 3 || now - since < 2000 || !dlss_recent.count) continue;
+                const auto &last = dlss_recent.calls[(dlss_recent.next + 47) % 48];
+                if (last.frame + 1 < frame) continue;   /* DLSS was not running: a load or a pause */
+                reported = true;
+                reports++;
+                std::fprintf(stderr, "[DLSS] no new frame for %llu ms (frame %llu), %s DLSS:\n",
+                             (unsigned long long)(now - since), (unsigned long long)frame,
+                             dlss_in_evaluate.load() ? "stuck inside" : "not inside");
+                dlss_recent_dump();
+            }
+        }).detach();
+    });
+}
+
+static void dlss_recent_dump()
+{
+    static const char *const at_names[] = {"2D", "sampled", "flip"};
+    unsigned count = dlss_recent.count < 48 ? dlss_recent.count : 48;
+    std::fprintf(stderr, "[DLSS] the last %u DLSS calls returned (newest last), now frame %llu:\n",
+                 count, (unsigned long long)surface_frame_serial);
+    for (unsigned i = 0; i < count; i++) {
+        const auto &call = dlss_recent.calls[(dlss_recent.next + 48 - count + i) % 48];
+        std::fprintf(stderr, "[DLSS]   frame %llu at %s reset %d evaluated %d, scene draw count %llu, tick %llu ms\n",
+                     (unsigned long long)call.frame, at_names[call.at < 3 ? call.at : 0], call.reset, call.evaluated,
+                     (unsigned long long)call.draws, (unsigned long long)call.ms);
+    }
+    std::fflush(stderr);
+}
 
 static bool dlss_ready()
 {
@@ -5973,27 +6045,31 @@ static bool dlss_ready()
     return true;
 }
 
-/* The scene's depth as R32_FLOAT, the size of the scene. */
-static ID3D11Texture2D *dlss_depth(ID3D11ShaderResourceView *source, UINT width, UINT height)
+/* One full-screen pass from `source` (bound at t`slot`) through `shader`
+ * into `texture`, made at this size and format when it is not. */
+static ID3D11Texture2D *dlss_copy_pass(ID3D11ShaderResourceView *source, UINT slot, ID3D11PixelShader *shader,
+                                       ComPtr<ID3D11Texture2D> &texture, ComPtr<ID3D11RenderTargetView> &texture_target,
+                                       UINT &texture_width, UINT &texture_height, DXGI_FORMAT format,
+                                       UINT width, UINT height)
 {
-    if (!source || !dlss.depth_copy) return nullptr;
-    if (!dlss.depth || dlss.depth_width != width || dlss.depth_height != height) {
-        dlss.depth.Reset(); dlss.depth_target.Reset();
+    if (!source || !shader) return nullptr;
+    if (!texture || texture_width != width || texture_height != height) {
+        texture.Reset(); texture_target.Reset();
         D3D11_TEXTURE2D_DESC description = {};
         description.Width = width; description.Height = height;
         description.MipLevels = description.ArraySize = 1;
-        description.Format = DXGI_FORMAT_R32_FLOAT; description.SampleDesc.Count = 1;
+        description.Format = format; description.SampleDesc.Count = 1;
         description.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(device->CreateTexture2D(&description, nullptr, &dlss.depth)) ||
-            FAILED(device->CreateRenderTargetView(dlss.depth.Get(), nullptr, &dlss.depth_target))) {
-            dlss.depth.Reset(); dlss.depth_target.Reset();
+        if (FAILED(device->CreateTexture2D(&description, nullptr, &texture)) ||
+            FAILED(device->CreateRenderTargetView(texture.Get(), nullptr, &texture_target))) {
+            texture.Reset(); texture_target.Reset();
             return nullptr;
         }
-        dlss.depth_width = width; dlss.depth_height = height;
+        texture_width = width; texture_height = height;
     }
     ID3D11ShaderResourceView *none[4] = {};
     context->PSSetShaderResources(0, 4, none);
-    ID3D11RenderTargetView *target = dlss.depth_target.Get();
+    ID3D11RenderTargetView *target = texture_target.Get();
     context->OMSetRenderTargets(1, &target, nullptr);
     context->OMSetBlendState(taa.blend.Get(), nullptr, UINT_MAX);
     context->OMSetDepthStencilState(taa.depth_off.Get(), 0);
@@ -6001,8 +6077,8 @@ static ID3D11Texture2D *dlss_depth(ID3D11ShaderResourceView *source, UINT width,
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->VSSetShader(taa.vertex.Get(), nullptr, 0);
     context->GSSetShader(nullptr, nullptr, 0);
-    context->PSSetShader(dlss.depth_copy.Get(), nullptr, 0);
-    context->PSSetShaderResources(3, 1, &source);
+    context->PSSetShader(shader, nullptr, 0);
+    context->PSSetShaderResources(slot, 1, &source);
     context->RSSetState(taa.raster.Get());
     D3D11_VIEWPORT viewport = {0, 0, (float)width, (float)height, 0, 1};
     context->RSSetViewports(1, &viewport);
@@ -6011,7 +6087,22 @@ static ID3D11Texture2D *dlss_depth(ID3D11ShaderResourceView *source, UINT width,
     context->Draw(3, 0);
     context->PSSetShaderResources(0, 4, none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
-    return dlss.depth.Get();
+    return texture.Get();
+}
+
+/* The scene's depth as R32_FLOAT, the size of the scene, within 0..1. */
+static ID3D11Texture2D *dlss_depth(ID3D11ShaderResourceView *source, UINT width, UINT height)
+{
+    return dlss_copy_pass(source, 3, dlss.depth_copy.Get(), dlss.depth, dlss.depth_target, dlss.depth_width,
+                          dlss.depth_height, DXGI_FORMAT_R32_FLOAT, width, height);
+}
+
+/* The scene's motion for DLSS, each vector longer than RECOMP_DLSS_MV_LIMIT
+ * (in screens, default 2; 0 none at all) or not finite made zero (issue #43). */
+static ID3D11Texture2D *dlss_motion(UINT width, UINT height)
+{
+    return dlss_copy_pass(taa.motion_view.Get(), 2, dlss.motion_copy.Get(), dlss.motion, dlss.motion_target,
+                          dlss.motion_width, dlss.motion_height, DXGI_FORMAT_R16G16_FLOAT, width, height);
 }
 
 /* Halton (2, 3), eight steps, centred on the pixel. */
@@ -6191,7 +6282,27 @@ static bool taa_pipeline()
            softens what the jitter does not move, and this gives it back
            without sharpening the history itself. params.w: 0 none, 1 most. */
         "Texture2D<float> sceneDepth:register(t3);\n"
-        "float depthcopy(float4 p:SV_Position):SV_Target{return sceneDepth.Load(int3(p.xy,0));}\n"
+        "float depthcopy(float4 p:SV_Position):SV_Target{float d=sceneDepth.Load(int3(p.xy,0));return d>=0&&d<=1?d:1;}\n"
+        /* DLSS's motion (issue #43): DLSS on D3D11 faulted the GPU (an MMU
+           fault in NVIDIA's own kernels) at random, around camera cuts and
+           deaths, and never with no motion at all. Each vector is kept, but
+           where it would reach a frame ago from outside the image it now
+           reaches the nearest pixel at the edge; off-screen there is no
+           history to find anyway. */
+        "#ifndef NV_MV_LIMIT\n#define NV_MV_LIMIT 2\n#endif\n"
+        "#ifndef NV_MV_EDGE\n#define NV_MV_EDGE 1\n#endif\n"
+        "#if !NV_TAA_MS\n"
+        "float2 motioncopy(float4 p:SV_Position):SV_Target{\n"
+        " float2 m=MOTION(int2(p.xy));\n"
+        " if(!all(abs(m)<=NV_MV_LIMIT))return 0;\n"
+        "#if NV_MV_EDGE\n"
+        " uint w,h;motion.GetDimensions(w,h);\n"
+        " float2 size=float2(w,h),then=p.xy-m*size,inside=clamp(then,0.5,size-0.5);\n"
+        " if(any(then!=inside))m=(p.xy-inside)/size;\n"
+        "#endif\n"
+        " return m;\n"
+        "}\n"
+        "#endif\n"
         "float4 sharpen(float4 p:SV_Position):SV_Target{\n"
         " int2 pixel=int2(p.xy),last=int2(size.xy)-1;\n"
         " float4 e=history.Load(int3(pixel,0));\n"
@@ -6229,6 +6340,24 @@ static bool taa_pipeline()
     if (SUCCEEDED(result)) result = shader_compile(text, sizeof text - 1, "NV2A TAA", single, nullptr, "depthcopy", "ps_5_0",
                                                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &depthcopy, &errors);
     if (SUCCEEDED(result)) result = device->CreatePixelShader(depthcopy->GetBufferPointer(), depthcopy->GetBufferSize(), nullptr, &dlss.depth_copy);
+    if (SUCCEEDED(result)) {
+        static char limit[32] = "2";
+        const char *text_limit = std::getenv("RECOMP_DLSS_MV_LIMIT");
+        if (text_limit && *text_limit && std::atof(text_limit) >= 0)
+            std::snprintf(limit, sizeof limit, "%g", std::atof(text_limit));
+        /* RECOMP_DLSS_MV_EDGE=0: the vectors as drawn, past the edge too. */
+        const char *edge_text = std::getenv("RECOMP_DLSS_MV_EDGE");
+        const char *edge = edge_text && std::atoi(edge_text) == 0 && *edge_text == '0' ? "0" : "1";
+        D3D_SHADER_MACRO motion_definitions[] = {{"NV_TAA_MS", "0"}, {"NV_MV_LIMIT", limit}, {"NV_MV_EDGE", edge},
+                                                 {nullptr, nullptr}};
+        if (edge[0] == '0') std::fprintf(stderr, "[DLSS] motion vectors past the image edge kept\n");
+        ComPtr<ID3DBlob> motioncopy;
+        result = shader_compile(text, sizeof text - 1, "NV2A TAA", motion_definitions, nullptr, "motioncopy", "ps_5_0",
+                                D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &motioncopy, &errors);
+        if (SUCCEEDED(result))
+            result = device->CreatePixelShader(motioncopy->GetBufferPointer(), motioncopy->GetBufferSize(), nullptr, &dlss.motion_copy);
+        if (text_limit) std::fprintf(stderr, "[DLSS] motion vectors over %s screens dropped\n", limit);
+    }
     if (SUCCEEDED(result)) result = device->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, &taa.vertex);
     for (int index = 0; index < 2 && SUCCEEDED(result); index++)
         result = device->CreatePixelShader(pixel[index]->GetBufferPointer(), pixel[index]->GetBufferSize(), nullptr, &taa.pixel[index]);
@@ -6467,7 +6596,9 @@ static void taa_resolve(Surface &surface, int at)
          * this frame: a scene redrawn at another size mid-frame (widescreen
          * switching on as a cutscene ends) could leave the motion target the
          * old size, and DLSS fed mismatched inputs hung the GPU. */
-        bool matching = dlss_inputs_match(color.Get(), depth, taa.motion.Get(), taa.history[write].Get(), width, height);
+        ID3D11Texture2D *dlss_motion_texture = taa.motion && taa.motion_samples == 1 && taa.motion_width == width && taa.motion_height == height
+            ? dlss_motion(width, height) : nullptr;
+        bool matching = dlss_inputs_match(color.Get(), depth, dlss_motion_texture, taa.history[write].Get(), width, height);
         if (!matching) {
             static unsigned reported;
             if (reported++ < 8)
@@ -6479,9 +6610,16 @@ static void taa_resolve(Surface &surface, int at)
             float frame_ms = dlss_reset || !dlss.last_ms ? 16.7f :
                              std::clamp((float)(now - dlss.last_ms), 1.0f, 250.0f);
             dlss.last_ms = now;
-            int evaluated = dlss.evaluate(context.Get(), color.Get(), depth, taa.motion.Get(), taa.history[write].Get(),
+            dlss_watchdog_start();
+            dlss_in_evaluate = 1;
+            int evaluated = dlss.evaluate(context.Get(), color.Get(), depth, dlss_motion_texture, taa.history[write].Get(),
                                           width, height, jitter_sign * taa_frame.jitter[0], jitter_sign * taa_frame.jitter[1],
                                           -(float)width, -(float)height, dlss_reset ? 1 : 0, frame_ms);
+            dlss_in_evaluate = 0;
+            dlss_recent.calls[dlss_recent.next] = {surface_frame_serial, at, dlss_reset ? 1 : 0, evaluated,
+                                                   taa_frame.draws, now};
+            dlss_recent.next = (dlss_recent.next + 1) % 48;
+            dlss_recent.count++;
             if (dlss_gpu_check("after evaluation") && evaluated) {
                 by_dlss = true;
                 taa.dlaa_frame = surface_frame_serial;
