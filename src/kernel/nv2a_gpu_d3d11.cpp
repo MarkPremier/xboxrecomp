@@ -4767,11 +4767,17 @@ static ID3D11ShaderResourceView *default_white_view()
  * in guest memory, drawn as another (a PC version's button icon, say). */
 struct TextureReplacement {
     uint32_t width, height;
-    std::vector<uint32_t> pixels;   /* B8G8R8A8 */
+    std::vector<uint32_t> pixels;   /* B8G8R8A8, each mip level after the one before */
+    uint32_t levels = 1;
 };
 static std::unordered_map<uint64_t, TextureReplacement> texture_replacements;
 static bool replacements_on = true;
 static std::atomic<int> pending_replacements_on{-1};
+/* Overrides (nv2a_gpu_set_texture_override): replacements set or cleared
+ * while the title runs, each on its own, whatever replacements_on says. */
+static std::unordered_map<uint64_t, TextureReplacement> texture_overrides;
+static std::mutex pending_overrides_lock;
+static std::vector<std::pair<uint64_t, std::unique_ptr<TextureReplacement>>> pending_overrides;
 
 static uint64_t texture_hash(const void *source, size_t bytes)
 {
@@ -4794,16 +4800,46 @@ extern "C" void nv2a_gpu_set_texture_replacements(int on)
     pending_replacements_on.store(on != 0);
 }
 
+/* The image with `hash` drawn as `bgra` (`levels` mip levels of `width` x
+ * `height` and down, one after another, each at least 1x1), or as itself
+ * again when `bgra` is null; any thread, from the next flip. */
+extern "C" void nv2a_gpu_set_texture_override(uint64_t hash, const uint32_t *bgra, uint32_t width, uint32_t height,
+                                              uint32_t levels)
+{
+    std::unique_ptr<TextureReplacement> replacement;
+    if (bgra && width && height && levels) {
+        size_t pixels = 0;
+        for (uint32_t level = 0; level < levels; level++)
+            pixels += (size_t)std::max(width >> level, 1u) * std::max(height >> level, 1u);
+        replacement.reset(new TextureReplacement{width, height, std::vector<uint32_t>(bgra, bgra + pixels), levels});
+    }
+    std::lock_guard<std::mutex> hold(pending_overrides_lock);
+    pending_overrides.emplace_back(hash, std::move(replacement));
+}
+
 /* At a flip: a switch drops the cached images it changes, to be made again. */
 static void apply_texture_replacements()
 {
+    std::set<uint64_t> changed;
+    {
+        std::lock_guard<std::mutex> hold(pending_overrides_lock);
+        for (auto &pending : pending_overrides) {
+            if (pending.second) texture_overrides[pending.first] = std::move(*pending.second);
+            else texture_overrides.erase(pending.first);
+            changed.insert(pending.first);
+        }
+        pending_overrides.clear();
+    }
     int on = pending_replacements_on.exchange(-1);
-    if (on < 0 || (on != 0) == replacements_on) return;
-    replacements_on = on != 0;
+    if (on >= 0 && (on != 0) != replacements_on) {
+        replacements_on = on != 0;
+        for (const auto &replacement : texture_replacements) changed.insert(replacement.first);
+    }
+    if (changed.empty()) return;
     for (size_t index = textures.size(); index-- > 0;) {
         const CachedTexture &texture = textures[index];
-        if (texture.cube || texture.depth || texture.width > 256 || texture.height > 256) continue;
-        if (texture_replacements.count(texture_hash(texture.source_snapshot.data(), texture.source_snapshot.size())))
+        if (texture.cube || texture.depth) continue;
+        if (changed.count(texture_hash(texture.source_snapshot.data(), texture.source_snapshot.size())))
             textures.erase(textures.begin() + (ptrdiff_t)index);
     }
     texture_index_count = (size_t)-1;
@@ -5288,12 +5324,20 @@ static ID3D11ShaderResourceView *get_texture(const Nv2aGpuTexture &binding, cons
     const TextureReplacement *replacement = nullptr;
     if (!binding.cube && !binding.depth) {
         uint64_t hash = texture_hash(binding.source, binding.source_bytes);
+        auto overridden = texture_overrides.find(hash);
         auto found = texture_replacements.find(hash);
-        if (replacements_on && found != texture_replacements.end()) {
-            replacement = &found->second;
+        if (overridden != texture_overrides.end()) replacement = &overridden->second;
+        else if (replacements_on && found != texture_replacements.end()) replacement = &found->second;
+        if (replacement) {
             description.Width = replacement->width; description.Height = replacement->height;
-            description.MipLevels = 1; description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            data[0].pSysMem = replacement->pixels.data(); data[0].SysMemPitch = replacement->width * 4;
+            description.MipLevels = replacement->levels; description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            data.assign(replacement->levels, D3D11_SUBRESOURCE_DATA{});
+            const uint32_t *pixels = replacement->pixels.data();
+            for (uint32_t level = 0; level < replacement->levels; level++) {
+                uint32_t width = std::max(replacement->width >> level, 1u), height = std::max(replacement->height >> level, 1u);
+                data[level].pSysMem = pixels; data[level].SysMemPitch = width * 4;
+                pixels += (size_t)width * height;
+            }
         }
         dump_texture(binding, hash);
     }

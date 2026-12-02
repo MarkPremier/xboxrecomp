@@ -40,6 +40,12 @@ void nv2a_gpu_set_projection_registers(const int *registers, int count);
 void nv2a_gpu_replace_texture(uint64_t hash, const uint32_t *bgra, uint32_t width, uint32_t height);
 /* Replacements drawn (the default) or not, from the next flip; any thread. */
 void nv2a_gpu_set_texture_replacements(int on);
+/* As nv2a_gpu_replace_texture, but any time and on its own (not switched by
+ * nv2a_gpu_set_texture_replacements): `levels` mip levels, each after the one
+ * before and half its size (at least 1x1); a null `bgra` draws the title's
+ * own image again. From the next flip; any thread. */
+void nv2a_gpu_set_texture_override(uint64_t hash, const uint32_t *bgra, uint32_t width, uint32_t height,
+                                   uint32_t levels);
 /* Anisotropic filtering for mipmapped textures, 1 (the title's) to 16; MSAA
  * samples for the screen's targets, 1 (off) to 8, from the next flip. Any thread. */
 void nv2a_gpu_set_anisotropy(int level);
