@@ -6283,12 +6283,12 @@ static bool taa_pipeline()
            without sharpening the history itself. params.w: 0 none, 1 most. */
         "Texture2D<float> sceneDepth:register(t3);\n"
         "float depthcopy(float4 p:SV_Position):SV_Target{float d=sceneDepth.Load(int3(p.xy,0));return d>=0&&d<=1?d:1;}\n"
-        /* DLSS's motion (issue #43): DLSS on D3D11 faulted the GPU (an MMU
-           fault in NVIDIA's own kernels) at random, around camera cuts and
-           deaths, and never with no motion at all. Each vector is kept, but
-           where it would reach a frame ago from outside the image it now
-           reaches the nearest pixel at the edge; off-screen there is no
-           history to find anyway. */
+        /* DLSS's motion: each vector is kept, but where it would reach a
+           frame ago from outside the image it reaches the nearest pixel at
+           the edge (off-screen there is no history to find), and over-long
+           or non-finite ones are dropped. Not the cause of issue #43's GPU
+           faults (those came with no motion at all too; see the flushes in
+           taa_resolve), but no use to DLSS either. */
         "#ifndef NV_MV_LIMIT\n#define NV_MV_LIMIT 2\n#endif\n"
         "#ifndef NV_MV_EDGE\n#define NV_MV_EDGE 1\n#endif\n"
         "#if !NV_TAA_MS\n"
@@ -6610,12 +6610,25 @@ static void taa_resolve(Surface &surface, int at)
             float frame_ms = dlss_reset || !dlss.last_ms ? 16.7f :
                              std::clamp((float)(now - dlss.last_ms), 1.0f, 250.0f);
             dlss.last_ms = now;
+            /* DLSS starts and ends a command buffer of its own (issue #43).
+             * Run in whatever buffer the frame had filled, NVIDIA's D3D11
+             * DLSS kernels faulted the GPU (an MMU fault, Windows resetting
+             * the driver) at random, most often in heavy frames: underwater,
+             * explosions, multiplayer. With these two flushes the level that
+             * faulted within 30-80 s ran 9.5 minutes clean. RECOMP_DLSS_FLUSH=0
+             * leaves them out. */
+            static const bool flush_around = [] {
+                const char *value = std::getenv("RECOMP_DLSS_FLUSH");
+                return !value || *value != '0';
+            }();
             dlss_watchdog_start();
+            if (flush_around) context->Flush();
             dlss_in_evaluate = 1;
             int evaluated = dlss.evaluate(context.Get(), color.Get(), depth, dlss_motion_texture, taa.history[write].Get(),
                                           width, height, jitter_sign * taa_frame.jitter[0], jitter_sign * taa_frame.jitter[1],
                                           -(float)width, -(float)height, dlss_reset ? 1 : 0, frame_ms);
             dlss_in_evaluate = 0;
+            if (flush_around) context->Flush();
             dlss_recent.calls[dlss_recent.next] = {surface_frame_serial, at, dlss_reset ? 1 : 0, evaluated,
                                                    taa_frame.draws, now};
             dlss_recent.next = (dlss_recent.next + 1) % 48;
