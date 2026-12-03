@@ -588,7 +588,7 @@ static void mkdir_p(const char* path)
  * host lstat succeeds for any spelling, so macOS handed back whatever the
  * title asked for while Linux handed back what the disc holds, and two hosts
  * disagreeing about a translated path is worse than the readdir. */
-static void fold_case(char *path, size_t keep)
+void xbox_fold_host_path_case(char *path, size_t keep)
 {
     char *comp;
 
@@ -771,7 +771,7 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
         size_t n = strlen(host_path_buf);
         while (n > 1 && host_path_buf[n - 1] == '/')
             host_path_buf[--n] = '\0';
-        fold_case(host_path_buf, strlen(s_game_dir));
+        xbox_fold_host_path_case(host_path_buf, strlen(s_game_dir));
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
         return TRUE;
     }
@@ -799,7 +799,7 @@ translate:
             /* Ensure the save directory tree exists. */
             char dir_path[MAX_PATH];
             snprintf(dir_path, sizeof(dir_path), "%s%s", base_dir, sub_dir);
-            fold_case(dir_path, strlen(base_dir));
+            xbox_fold_host_path_case(dir_path, strlen(base_dir));
             mkdir_p(dir_path);
         } else {
             snprintf(host_path_buf, buf_size, "%s/%s", base_dir, remainder_posix);
@@ -811,7 +811,7 @@ translate:
                 host_path_buf[--n] = '\0';
         }
 
-        fold_case(host_path_buf, strlen(base_dir));
+        xbox_fold_host_path_case(host_path_buf, strlen(base_dir));
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
         return TRUE;
     }
