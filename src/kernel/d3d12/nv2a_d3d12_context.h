@@ -74,6 +74,9 @@ public:
     /* For the swap chain and the DLSS bridge. */
     void Transition(ResourceData *data, D3D12_RESOURCE_STATES state);
     void FlushBarriers();
+    /* Someone else recorded on the list (DLSS): its descriptor heaps, root
+     * signature and pipeline are not ours any more; set ours again. */
+    void Restore();
 
 private:
     static void NewList(void *self);

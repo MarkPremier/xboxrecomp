@@ -27,9 +27,14 @@ bool nv2a_d3d12_is_device(ID3D11Device *device);
 HRESULT nv2a_d3d12_create_swap_chain(ID3D11Device *device, IDXGIFactory2 *factory, HWND window,
                                      const DXGI_SWAP_CHAIN_DESC1 *description, IDXGISwapChain1 **chain);
 
-/* For NVIDIA DLSS (dlss_bridge.dll): the Direct3D 12 device, queue and the
- * command list recording now, and a resource's Direct3D 12 resource in a
- * state the caller asks for. Null when `device` is not one of these. */
+/* For NVIDIA DLSS (dlss_bridge.dll, which declares the same struct: keep
+ * the two alike), to record its work on the renderer's own list: the
+ * Direct3D 12 device and queue; the list recording now; a texture's Direct3D
+ * 12 resource, put in `state` (a D3D12_RESOURCE_STATES) on that list first;
+ * after recording, `restore` (the layer sets its descriptor heaps and
+ * bindings again); `idle`, the GPU done with everything recorded so far.
+ * Each function takes `self`. Null when `device` is not one of these. All on
+ * the renderer's thread. */
 struct ID3D12Device;
 struct ID3D12CommandQueue;
 struct ID3D12GraphicsCommandList;
@@ -37,7 +42,10 @@ struct ID3D12Resource;
 typedef struct Nv2aD3D12Access {
     ID3D12Device *device;
     ID3D12CommandQueue *queue;
-    ID3D12GraphicsCommandList *(*list)(void);
-    ID3D12Resource *(*resource)(ID3D11Resource *resource, unsigned state);
+    void *self;
+    ID3D12GraphicsCommandList *(*list)(void *self);
+    ID3D12Resource *(*resource)(void *self, ID3D11Resource *resource, unsigned state);
+    void (*restore)(void *self);
+    void (*idle)(void *self);
 } Nv2aD3D12Access;
 const Nv2aD3D12Access *nv2a_d3d12_access(ID3D11Device *device);

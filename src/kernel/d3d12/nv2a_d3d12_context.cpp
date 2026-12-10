@@ -124,6 +124,12 @@ void Context::Transition(ResourceData *data, D3D12_RESOURCE_STATES state)
     if (data->chain) data->chain->states[data->chain->Current()] = state;
 }
 
+void Context::Restore()
+{
+    engine.SetHeaps();
+    NewList(this);
+}
+
 void Context::FlushBarriers()
 {
     if (barriers_.empty()) return;

@@ -5982,6 +5982,8 @@ static bool taa_scene_surface(const Surface &surface)
  * does. Single-sampled only: the settings turn MSAA off with it.
  * RECOMP_DLSS_JITTER_SIGN=-1 flips the jitter handed to it. */
 typedef int (*DlssInit)(ID3D11Device *, const wchar_t *);
+/* On the Direct3D 12 renderer: the bridge records DLSS on the layer's list. */
+typedef int (*DlssInitLayer)(ID3D11Device *, const wchar_t *, const Nv2aD3D12Access *);
 typedef int (*DlssEvaluate)(ID3D11DeviceContext *, ID3D11Resource *, ID3D11Resource *, ID3D11Resource *,
                             ID3D11Resource *, unsigned, unsigned, float, float, float, float, int, float);
 typedef void (*DlssShutdown)(void);
@@ -6069,13 +6071,9 @@ static bool dlss_ready()
 {
     if (dlss.state) return dlss.state > 0;
     dlss.state = -1;
-    /* The DLSS bridge works on a real Direct3D 11 device: on the Direct3D 12
-     * layer, the recompilation's own TAA until the bridge takes that layer's
-     * device (nv2a_d3d12_access). */
-    if (nv2a_d3d12_is_device(device.Get())) {
-        std::fprintf(stderr, "[DLSS] not yet on the Direct3D 12 renderer: TAA instead\n");
-        return false;
-    }
+    /* On the Direct3D 12 renderer the bridge records DLSS on the layer's own
+     * list (nv2a_d3d12_access); on Direct3D 11 it has its own way. */
+    const Nv2aD3D12Access *layer = nv2a_d3d12_access(device.Get());
     wchar_t path[MAX_PATH] = {}, directory[MAX_PATH] = {};
     DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (!length || length >= MAX_PATH) return false;
@@ -6089,8 +6087,14 @@ static bool dlss_ready()
         return false;
     }
     DlssInit init = (DlssInit)(void *)GetProcAddress(dlss.module, "dlss_bridge_init");
+    DlssInitLayer init_layer = (DlssInitLayer)(void *)GetProcAddress(dlss.module, "dlss_bridge_init_layer");
     dlss.evaluate = (DlssEvaluate)(void *)GetProcAddress(dlss.module, "dlss_bridge_evaluate");
-    if (!init || !dlss.evaluate || !init(device.Get(), directory)) {
+    if (layer && !init_layer) {
+        std::fprintf(stderr, "[DLSS] this dlss_bridge.dll cannot run on the Direct3D 12 renderer: using TAA\n");
+        dlss.evaluate = nullptr;
+        return false;
+    }
+    if (!dlss.evaluate || !(layer ? init_layer(device.Get(), directory, layer) : init && init(device.Get(), directory))) {
         std::fprintf(stderr, "[DLSS] unavailable: using TAA\n");
         dlss.evaluate = nullptr;
         return false;

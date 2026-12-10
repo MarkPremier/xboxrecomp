@@ -69,6 +69,8 @@ public:
     /* Until the GPU is past `value` (submitting first when it is the pending one). */
     void Wait(uint64_t value);
     void WaitIdle() { Submit(); Wait(fence_value_); }
+    /* The shader-visible descriptor heaps, set on the list again. */
+    void SetHeaps();
     /* Called after each new list starts: the context rebinds everything. */
     void (*on_new_list)(void *) = nullptr;
     void *on_new_list_arg = nullptr;

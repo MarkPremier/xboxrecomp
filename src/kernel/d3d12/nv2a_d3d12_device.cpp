@@ -129,10 +129,15 @@ bool Engine::Init(IDXGIAdapter1 *adapter)
     return true;
 }
 
-void Engine::Begin()
+void Engine::SetHeaps()
 {
     ID3D12DescriptorHeap *heaps[] = {view_heap_.Get(), sampler_heap_.Get()};
     list_->SetDescriptorHeaps(2, heaps);
+}
+
+void Engine::Begin()
+{
+    SetHeaps();
     if (on_new_list) on_new_list(on_new_list_arg);
 }
 
@@ -568,6 +573,22 @@ bool Device::Init(IDXGIAdapter1 *chosen)
     context = new Context(this);
     access.device = engine.device();
     access.queue = engine.queue();
+    access.self = this;
+    access.list = [](void *self) -> ID3D12GraphicsCommandList * {
+        Device *d = (Device *)self;
+        d->context->FlushBarriers();
+        return d->engine.list();
+    };
+    access.resource = [](void *self, ID3D11Resource *resource, unsigned state) -> ID3D12Resource * {
+        Device *d = (Device *)self;
+        ResourceData *data = DataOf(resource);
+        if (!data || !data->resource || data->dynamic || data->staging) return nullptr;
+        d->context->Transition(data, (D3D12_RESOURCE_STATES)state);
+        d->context->FlushBarriers();
+        return data->resource.Get();
+    };
+    access.restore = [](void *self) { ((Device *)self)->context->Restore(); };
+    access.idle = [](void *self) { ((Device *)self)->engine.WaitIdle(); };
     return true;
 }
 
