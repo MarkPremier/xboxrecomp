@@ -1,0 +1,114 @@
+/* The Direct3D 12 layer's swap chain: a flip-model DXGI swap chain on the
+ * engine's queue, behind the IDXGISwapChain1 calls the presenter makes
+ * (GetBuffer, Present, ResizeBuffers). Its back buffer, as the renderer sees
+ * it, is one texture that is always the buffer to draw next. */
+#include "nv2a_d3d12_context.h"
+#include <cstdio>
+
+namespace d12 {
+
+SwapChain::SwapChain(Device *owner, ComPtr<IDXGISwapChain3> created, const DXGI_SWAP_CHAIN_DESC1 &desc)
+    : device(owner), chain(std::move(created)), desc_(desc)
+{
+    static_cast<ID3D11Device *>(device)->AddRef();
+    D3D11_TEXTURE2D_DESC t = {};
+    t.Width = desc.Width; t.Height = desc.Height; t.MipLevels = 1; t.ArraySize = 1; t.Format = desc.Format;
+    t.SampleDesc.Count = 1; t.Usage = D3D11_USAGE_DEFAULT; t.BindFlags = D3D11_BIND_RENDER_TARGET;
+    back = new Texture2D(device, t);
+    back->data.chain = this;
+}
+
+SwapChain::~SwapChain()
+{
+    device->engine.WaitIdle();
+    back->data.chain = nullptr;
+    back->data.resource = nullptr;
+    back->Release();
+    static_cast<ID3D11Device *>(device)->Release();
+}
+
+/* The chain's buffers, in the state Present leaves them. */
+bool SwapChain::Buffers()
+{
+    DXGI_SWAP_CHAIN_DESC1 d = {};
+    chain->GetDesc1(&d);
+    desc_.Width = d.Width; desc_.Height = d.Height; desc_.BufferCount = d.BufferCount;
+    back->desc_.Width = d.Width; back->desc_.Height = d.Height;
+    buffers.assign(d.BufferCount, nullptr);
+    states.assign(d.BufferCount, D3D12_RESOURCE_STATE_PRESENT);
+    for (UINT i = 0; i < d.BufferCount; i++)
+        if (FAILED(chain->GetBuffer(i, IID_PPV_ARGS(&buffers[i])))) return false;
+    back->data.desc = buffers[0]->GetDesc();
+    DataOf(back);   /* the current one */
+    return true;
+}
+
+HRESULT SwapChain::QueryInterface(REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (iid == __uuidof(IUnknown) || iid == __uuidof(IDXGIObject) || iid == __uuidof(IDXGIDeviceSubObject) ||
+            iid == __uuidof(IDXGISwapChain) || iid == __uuidof(IDXGISwapChain1)) {
+        *out = static_cast<IDXGISwapChain1 *>(this);
+        AddRef();
+        return S_OK;
+    }
+    *out = nullptr;
+    return E_NOINTERFACE;
+}
+
+ULONG SwapChain::Release()
+{
+    ULONG left = --refs_;
+    if (!left) delete this;
+    return left;
+}
+
+HRESULT SwapChain::GetBuffer(UINT index, REFIID iid, void **out)
+{
+    if (index != 0) return E_INVALIDARG;
+    return back->QueryInterface(iid, out);
+}
+
+HRESULT SwapChain::Present(UINT interval, UINT flags)
+{
+    Context *context = device->context;
+    context->Transition(DataOf(back), D3D12_RESOURCE_STATE_PRESENT);
+    context->FlushBarriers();
+    device->engine.Submit();
+    HRESULT result = chain->Present(interval, flags);
+    /* No more frames ahead of the GPU than the renderer asked for. */
+    present_fences[presents % 8] = device->engine.submitted();
+    presents++;
+    UINT latency = device->max_latency < 8 ? device->max_latency : 7;
+    if (presents > latency) device->engine.Wait(present_fences[(presents - 1 - latency) % 8]);
+    DataOf(back);
+    return result;
+}
+
+HRESULT SwapChain::ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags)
+{
+    device->engine.WaitIdle();
+    buffers.clear();
+    back->data.resource = nullptr;
+    HRESULT result = chain->ResizeBuffers(count, width, height, format, flags);
+    if (FAILED(result)) return result;
+    return Buffers() ? S_OK : E_FAIL;
+}
+
+}  // namespace d12
+
+HRESULT nv2a_d3d12_create_swap_chain(ID3D11Device *device, IDXGIFactory2 *factory, HWND window,
+                                     const DXGI_SWAP_CHAIN_DESC1 *description, IDXGISwapChain1 **out)
+{
+    d12::Device *ours = nv2a_d3d12_device(device);
+    if (!ours) return E_INVALIDARG;
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> chain1;
+    Microsoft::WRL::ComPtr<IDXGISwapChain3> chain3;
+    HRESULT result = factory->CreateSwapChainForHwnd(ours->engine.queue(), window, description, nullptr, nullptr, &chain1);
+    if (FAILED(result)) return result;
+    if (FAILED(result = chain1.As(&chain3))) return result;
+    d12::SwapChain *wrapped = new d12::SwapChain(ours, chain3, *description);
+    if (!wrapped->Buffers()) { wrapped->Release(); return E_FAIL; }
+    *out = wrapped;
+    return S_OK;
+}

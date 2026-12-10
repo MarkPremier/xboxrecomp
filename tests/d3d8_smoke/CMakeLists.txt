@@ -20,9 +20,12 @@ if(WIN32)
         ../../src/kernel/nv2a_pb_scan.c
         ../../src/kernel/nv2a_pb_exec.c
         ../../src/kernel/nv2a_gpu_d3d11.cpp
+        ../../src/kernel/d3d12/nv2a_d3d12_device.cpp
+        ../../src/kernel/d3d12/nv2a_d3d12_context.cpp
+        ../../src/kernel/d3d12/nv2a_d3d12_swapchain.cpp
     )
     target_include_directories(nv2a_shader_smoke PRIVATE ../../src)
-    target_link_libraries(nv2a_shader_smoke PRIVATE platform d3d11 dxgi d3dcompiler)
+    target_link_libraries(nv2a_shader_smoke PRIVATE platform d3d11 d3d12 dxgi d3dcompiler)
     target_compile_features(nv2a_shader_smoke PRIVATE cxx_std_17)
     target_compile_definitions(nv2a_shader_smoke PRIVATE _CRT_SECURE_NO_WARNINGS)
     if(MSVC)

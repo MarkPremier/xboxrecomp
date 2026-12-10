@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <d3dcompiler.h>
 #include "nv2a_gpu_shader.h"
+#include "d3d12/nv2a_d3d12.h"
 #include "../d3d/d3d8_swizzle.h"
 #include <vector>
 #include <array>
@@ -4134,7 +4135,9 @@ static bool presenter_ready(HWND window)
             presenter.flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     }
     description.Flags = presenter.flags;
-    result = factory->CreateSwapChainForHwnd(device.Get(), window, &description, nullptr, nullptr, &presenter.chain);
+    result = nv2a_d3d12_is_device(device.Get())
+                 ? nv2a_d3d12_create_swap_chain(device.Get(), factory.Get(), window, &description, &presenter.chain)
+                 : factory->CreateSwapChainForHwnd(device.Get(), window, &description, nullptr, nullptr, &presenter.chain);
     if (FAILED(result)) return presenter_failed("swap chain", result);
     /* The window toggles its own borderless fullscreen (fb_present, Alt+Enter);
      * DXGI's exclusive-mode switch would fight it. */
@@ -6066,6 +6069,13 @@ static bool dlss_ready()
 {
     if (dlss.state) return dlss.state > 0;
     dlss.state = -1;
+    /* The DLSS bridge works on a real Direct3D 11 device: on the Direct3D 12
+     * layer, the recompilation's own TAA until the bridge takes that layer's
+     * device (nv2a_d3d12_access). */
+    if (nv2a_d3d12_is_device(device.Get())) {
+        std::fprintf(stderr, "[DLSS] not yet on the Direct3D 12 renderer: TAA instead\n");
+        return false;
+    }
     wchar_t path[MAX_PATH] = {}, directory[MAX_PATH] = {};
     DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (!length || length >= MAX_PATH) return false;
@@ -7710,7 +7720,15 @@ extern "C" int nv2a_gpu_available(void)
         D3D_FEATURE_LEVEL level = {};
         ComPtr<IDXGIAdapter1> adapter = high_performance_adapter();
         HRESULT result = E_FAIL;
-        if (adapter)
+        /* RECOMP_RENDERER=d3d12: the same renderer, its Direct3D 11 calls run
+         * on Direct3D 12 (d3d12/nv2a_d3d12.h); Direct3D 11 if that fails. */
+        const char *renderer = std::getenv("RECOMP_RENDERER");
+        if (renderer && !_stricmp(renderer, "d3d12")) {
+            result = nv2a_d3d12_create_device(adapter.Get(), &device, &context);
+            if (SUCCEEDED(result)) level = D3D_FEATURE_LEVEL_11_0;
+            std::fprintf(stderr, "[GPU-D3D11] Direct3D 12: %s\n", SUCCEEDED(result) ? "in use" : "unavailable, Direct3D 11");
+        }
+        if (FAILED(result) && adapter)
             result = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
                                        D3D11_SDK_VERSION, &device, &level, &context);
         if (FAILED(result))
