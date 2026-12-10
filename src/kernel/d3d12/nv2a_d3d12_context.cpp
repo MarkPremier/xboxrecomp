@@ -460,31 +460,10 @@ bool Context::PrepareDraw()
 
     ID3D12PipelineState *pipeline = Pipeline();
     if (!pipeline) return false;
-    if (!graphics_root_) {
-        list->SetGraphicsRootSignature(device->graphics_root.Get());
-        graphics_root_ = true;
-        views_dirty_ = samplers_dirty_ = true;
-    }
-    if (pipeline != bound_pipeline_) { list->SetPipelineState(pipeline); bound_pipeline_ = pipeline; }
-    D3D12_GPU_VIRTUAL_ADDRESS zero = zero_constants_->GetGPUVirtualAddress();
-    for (int i = 0; i < 3; i++) list->SetGraphicsRootConstantBufferView(i, constants_at(vs_constants_[i], zero));
-    for (int i = 0; i < 3; i++) list->SetGraphicsRootConstantBufferView(3 + i, constants_at(ps_constants_[i], zero));
-    list->SetGraphicsRootConstantBufferView(6, constants_at(gs_constants_[0], zero));
-    if (views_dirty_) {
-        uint32_t at = engine.AllocateViews(12);
-        D3D12_CPU_DESCRIPTOR_HANDLE sources[12];
-        UINT ones[12];
-        for (int i = 0; i < 12; i++) {
-            sources[i] = views_[i] ? static_cast<ShaderResourceView *>(views_[i].Get())->handle : engine.null_view;
-            ones[i] = 1;
-        }
-        D3D12_CPU_DESCRIPTOR_HANDLE target = engine.ViewCpu(at);
-        UINT twelve = 12;
-        engine.device()->CopyDescriptors(1, &target, &twelve, 12, sources, ones, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        view_table_ = engine.ViewGpu(at);
-        views_dirty_ = false;
-    }
-    list->SetGraphicsRootDescriptorTable(7, view_table_);
+    /* The descriptor tables first: making room for one can submit the list
+     * and begin another, which forgets everything set on the old one. The
+     * samplers before the views: starting the sampler heap over waits for
+     * the GPU, which begins a new list and asks for the views again. */
     if (samplers_dirty_) {
         uint64_t ids[4];
         for (int i = 0; i < 4; i++) ids[i] = samplers_[i] ? static_cast<SamplerState *>(samplers_[i].Get())->id : 0;
@@ -513,6 +492,30 @@ bool Context::PrepareDraw()
         sampler_table_.ptr += (UINT64)at * engine.sampler_step();
         samplers_dirty_ = false;
     }
+    if (views_dirty_) {
+        uint32_t at = engine.AllocateViews(12);
+        D3D12_CPU_DESCRIPTOR_HANDLE sources[12];
+        UINT ones[12];
+        for (int i = 0; i < 12; i++) {
+            sources[i] = views_[i] ? static_cast<ShaderResourceView *>(views_[i].Get())->handle : engine.null_views[i];
+            ones[i] = 1;
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE target = engine.ViewCpu(at);
+        UINT twelve = 12;
+        engine.device()->CopyDescriptors(1, &target, &twelve, 12, sources, ones, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        view_table_ = engine.ViewGpu(at);
+        views_dirty_ = false;
+    }
+    if (!graphics_root_) {
+        list->SetGraphicsRootSignature(device->graphics_root.Get());
+        graphics_root_ = true;
+    }
+    if (pipeline != bound_pipeline_) { list->SetPipelineState(pipeline); bound_pipeline_ = pipeline; }
+    D3D12_GPU_VIRTUAL_ADDRESS zero = zero_constants_->GetGPUVirtualAddress();
+    for (int i = 0; i < 3; i++) list->SetGraphicsRootConstantBufferView(i, constants_at(vs_constants_[i], zero));
+    for (int i = 0; i < 3; i++) list->SetGraphicsRootConstantBufferView(3 + i, constants_at(ps_constants_[i], zero));
+    list->SetGraphicsRootConstantBufferView(6, constants_at(gs_constants_[0], zero));
+    list->SetGraphicsRootDescriptorTable(7, view_table_);
     list->SetGraphicsRootDescriptorTable(8, sampler_table_);
     if (targets_dirty_) {
         D3D12_CPU_DESCRIPTOR_HANDLE handles[8];
@@ -741,15 +744,17 @@ HRESULT Context::Map(ID3D11Resource *resource, UINT sub, D3D11_MAP type, UINT fl
     ResourceData *data = DataOf(resource);
     if (!data || !out) return E_INVALIDARG;
     if (data->dynamic) {
-        if (type == D3D11_MAP_WRITE_DISCARD || !data->current.cpu) data->current = engine.Allocate(data->desc.Width);
+        if ((type == D3D11_MAP_WRITE_DISCARD || !data->current.cpu) && !RenameDynamic(engine, *data)) return E_OUTOFMEMORY;
         out->pData = data->current.cpu;
         out->RowPitch = out->DepthPitch = (UINT)data->desc.Width;
         return S_OK;
     }
     if (data->dynamic_texture) {
         if (sub >= data->footprints.size()) return E_INVALIDARG;
-        if (type == D3D11_MAP_WRITE_DISCARD || !data->current.cpu)
-            data->current = engine.Allocate(data->footprint_total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        /* Always a new slice: the last one belonged to a list that may be
+         * done, and the ring hands it out again. (Direct3D 11 maps a dynamic
+         * texture with discard alone.) */
+        data->current = engine.Allocate(data->footprint_total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
         out->pData = data->current.cpu + data->footprints[sub].Offset;
         out->RowPitch = data->footprints[sub].Footprint.RowPitch;
         out->DepthPitch = out->RowPitch * data->rows[sub];

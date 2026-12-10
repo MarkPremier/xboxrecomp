@@ -88,7 +88,10 @@ public:
     uint32_t sampler_step() const { return sampler_step_; }
 
     DescriptorPool cpu_views, cpu_targets, cpu_depths, cpu_samplers;
-    D3D12_CPU_DESCRIPTOR_HANDLE null_view = {};   /* a null 2D shader resource view */
+    /* Null shader resource views for unbound slots, of the slot's kind in
+     * the renderer's shader (t0-3 2D, t4-7 cube, t8-11 3D): Direct3D 12
+     * leaves a null view of the wrong kind undefined. */
+    D3D12_CPU_DESCRIPTOR_HANDLE null_views[12] = {};
 
 private:
     void Begin();
@@ -156,9 +159,21 @@ struct ResourceData {
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     D3D12_RESOURCE_DESC desc = {};
     uint32_t subresources = 1;
-    /* A dynamic buffer: its contents live in upload memory, a new slice at each discard. */
+    /* A dynamic buffer: its contents live in upload memory, a new slice at
+     * each discard. Direct3D 11 keeps what was written until the next
+     * discard, for as many frames as that takes, so the slices are the
+     * buffer's own (chunks of upload memory, `slot_count` slices each) and
+     * not the upload ring's, which is reclaimed as soon as a list is done. */
     bool dynamic = false;
     Upload current;
+    struct Chunk {
+        ComPtr<ID3D12Resource> resource;
+        uint8_t *cpu = nullptr;
+        uint64_t fence = 0;               /* the GPU is done with it past this */
+    };
+    std::vector<Chunk> chunks;
+    int chunk = -1;
+    uint64_t slot_size = 0, slot_count = 0, slot = 0;
     /* A dynamic texture: written in an upload slice laid out as `footprints`
      * say, copied into the texture at Unmap. */
     bool dynamic_texture = false;
@@ -235,6 +250,8 @@ protected:
 /* The ResourceData of one of this layer's resources (null for anything else),
  * a swap chain's back buffer brought up to the buffer to draw now. */
 ResourceData *DataOf(ID3D11Resource *resource);
+/* A dynamic buffer's next slice (a discard): `current` is fresh memory. */
+bool RenameDynamic(Engine &engine, ResourceData &data);
 
 template <class Stub, class Desc> class View : public Child<Stub> {
 public:

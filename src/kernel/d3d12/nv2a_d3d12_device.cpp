@@ -1,6 +1,7 @@
 /* The Direct3D 12 layer: engine, device, resources, views and states. */
 #include "nv2a_d3d12_internal.h"
 #include "nv2a_d3d12_context.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -114,13 +115,16 @@ bool Engine::Init(IDXGIAdapter1 *adapter)
             !cpu_depths.Init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1024) ||
             !cpu_samplers.Init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048))
         return false;
-    null_view = cpu_views.Allocate();
-    D3D12_SHADER_RESOURCE_VIEW_DESC null_desc = {};
-    null_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    null_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    null_desc.Texture2D.MipLevels = 1;
-    device_->CreateShaderResourceView(nullptr, &null_desc, null_view);
+    for (int slot = 0; slot < 12; slot++) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC null_desc = {};
+        null_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        null_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (slot < 4) { null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; null_desc.Texture2D.MipLevels = 1; }
+        else if (slot < 8) { null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE; null_desc.TextureCube.MipLevels = 1; }
+        else { null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D; null_desc.Texture3D.MipLevels = 1; }
+        null_views[slot] = cpu_views.Allocate();
+        device_->CreateShaderResourceView(nullptr, &null_desc, null_views[slot]);
+    }
     Begin();
     return true;
 }
@@ -309,6 +313,61 @@ static void retire_data(Device *device, ResourceData &data)
 {
     device->engine.Retire(data.resource);
     device->engine.Retire(data.staging_buffer);
+    for (auto &chunk : data.chunks) device->engine.Retire(chunk.resource);
+}
+
+static D3D12_RESOURCE_DESC buffer_desc(UINT64 bytes, D3D12_RESOURCE_FLAGS flags);
+
+bool RenameDynamic(Engine &engine, ResourceData &data)
+{
+    if (!data.slot_size) {
+        /* Small buffers (constants, rewritten every draw) get many slices to
+         * a chunk; large ones (the vertex streams) one. */
+        data.slot_size = (data.desc.Width + 255) & ~255ull;
+        data.slot_count = std::max<uint64_t>(1, (256u << 10) / data.slot_size);
+    }
+    if (data.chunk >= 0 && data.slot + 1 < data.slot_count) {
+        data.slot++;
+    } else {
+        if (data.chunk >= 0) data.chunks[data.chunk].fence = engine.pending();
+        int pick = -1;
+        uint64_t done = engine.completed();
+        for (int i = 0; i < (int)data.chunks.size() && pick < 0; i++)
+            if (i != data.chunk && data.chunks[i].fence <= done) pick = i;
+        /* Up to 16 chunks, or fewer large ones (the 32 MB streams: 4). */
+        uint64_t chunk_bytes = data.slot_size * data.slot_count;
+        size_t most = (size_t)std::min<uint64_t>(16, std::max<uint64_t>(3, (128ull << 20) / chunk_bytes));
+        if (pick < 0 && data.chunks.size() < most) {
+            D3D12_HEAP_PROPERTIES upload = {D3D12_HEAP_TYPE_UPLOAD};
+            D3D12_RESOURCE_DESC desc = buffer_desc(chunk_bytes, D3D12_RESOURCE_FLAG_NONE);
+            ResourceData::Chunk chunk;
+            if (SUCCEEDED(engine.device()->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &desc,
+                                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                                   IID_PPV_ARGS(&chunk.resource))) &&
+                    SUCCEEDED(chunk.resource->Map(0, nullptr, (void **)&chunk.cpu))) {
+                data.chunks.push_back(std::move(chunk));
+                pick = (int)data.chunks.size() - 1;
+            } else {
+                std::fprintf(stderr, "[D3D12] dynamic buffer of %llu bytes: no upload memory\n",
+                             (unsigned long long)desc.Width);
+            }
+        }
+        if (pick < 0) {   /* all in use: wait for the one the GPU finishes first */
+            for (int i = 0; i < (int)data.chunks.size(); i++)
+                if (i != data.chunk && (pick < 0 || data.chunks[i].fence < data.chunks[pick].fence)) pick = i;
+            if (pick < 0) return false;
+            engine.Wait(data.chunks[pick].fence);
+        }
+        data.chunk = pick;
+        data.chunks[pick].fence = UINT64_MAX;   /* current: in use until the next rename */
+        data.slot = 0;
+    }
+    ResourceData::Chunk &chunk = data.chunks[data.chunk];
+    data.current.resource = chunk.resource.Get();
+    data.current.offset = data.slot * data.slot_size;
+    data.current.gpu = chunk.resource->GetGPUVirtualAddress() + data.current.offset;
+    data.current.cpu = chunk.cpu + data.current.offset;
+    return true;
 }
 
 Buffer::~Buffer() { retire_data(device_, data); }
@@ -706,7 +765,7 @@ HRESULT Device::CreateResource(ResourceData &data, const D3D12_RESOURCE_DESC &de
     }
     if (usage == D3D11_USAGE_DYNAMIC && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         data.dynamic = true;
-        data.current = engine.Allocate(desc.Width);
+        if (!RenameDynamic(engine, data)) return E_OUTOFMEMORY;
         if (initial) std::memcpy(data.current.cpu, initial->pSysMem, (size_t)desc.Width);
         return S_OK;
     }
