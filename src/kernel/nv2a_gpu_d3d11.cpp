@@ -940,6 +940,7 @@ struct DynamicStream {
 /* D3D11.1 driver capability: NO_OVERWRITE appends to a dynamic constant buffer.
  * Without it every constant upload maps with DISCARD at offset 0. */
 static bool constant_no_overwrite;
+static bool d3d12_layer;   /* the device is the Direct3D 12 layer's (RECOMP_RENDERER=d3d12) */
 /* constant_stream.generation when uploaded_constants was written. */
 static uint64_t constant_upload_generation;
 static std::array<DynamicStream,2> vertex_streams;
@@ -3919,8 +3920,11 @@ static bool stage_flip(const void *presented, size_t bytes, uint32_t va, uint32_
 /* What a flip does to the caches, whether the frame was published or not. */
 static void apply_texture_replacements();
 
+static void dlss_warm_up();
+
 static void flip_bookkeeping()
 {
+    dlss_warm_up();
     apply_target_sizes();
     apply_texture_replacements();
     /* Draws unmap their own streams; this only guards against a stray Map. */
@@ -5988,7 +5992,8 @@ typedef int (*DlssEvaluate)(ID3D11DeviceContext *, ID3D11Resource *, ID3D11Resou
                             ID3D11Resource *, unsigned, unsigned, float, float, float, float, int, float);
 typedef void (*DlssShutdown)(void);
 static struct {
-    int state = 0;   /* 0 not tried, 1 ready, -1 unavailable */
+    /* 0 not tried, 2 starting (on a thread of its own), 1 ready, -1 unavailable */
+    std::atomic<int> state{0};
     HMODULE module = nullptr;
     DlssEvaluate evaluate = nullptr;
     ComPtr<ID3D11PixelShader> depth_copy;
@@ -6067,40 +6072,73 @@ static void dlss_recent_dump()
     std::fflush(stderr);
 }
 
+/* Loads the bridge and starts NVIDIA's runtime: about 3 s, most of it NGX's
+ * own start-up (its models from disk). Stores dlss.state. */
+static bool dlss_load()
+{
+    ULONGLONG started = GetTickCount64();
+    bool ready = [&]() -> bool {
+        /* On the Direct3D 12 renderer the bridge records DLSS on the layer's own
+         * list (nv2a_d3d12_access); on Direct3D 11 it has its own way. */
+        const Nv2aD3D12Access *layer = nv2a_d3d12_access(device.Get());
+        wchar_t path[MAX_PATH] = {}, directory[MAX_PATH] = {};
+        DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        if (!length || length >= MAX_PATH) return false;
+        std::wcsncpy(directory, path, MAX_PATH - 1);
+        wchar_t *slash = std::wcsrchr(directory, L'\\');
+        if (slash) *slash = 0;
+        std::swprintf(path, MAX_PATH, L"%ls\\dlss_bridge.dll", directory);
+        dlss.module = LoadLibraryW(path);
+        if (!dlss.module) {
+            std::fprintf(stderr, "[DLSS] dlss_bridge.dll not found beside the program: using TAA\n");
+            return false;
+        }
+        DlssInit init = (DlssInit)(void *)GetProcAddress(dlss.module, "dlss_bridge_init");
+        DlssInitLayer init_layer = (DlssInitLayer)(void *)GetProcAddress(dlss.module, "dlss_bridge_init_layer");
+        dlss.evaluate = (DlssEvaluate)(void *)GetProcAddress(dlss.module, "dlss_bridge_evaluate");
+        if (layer && !init_layer) {
+            std::fprintf(stderr, "[DLSS] this dlss_bridge.dll cannot run on the Direct3D 12 renderer: using TAA\n");
+            dlss.evaluate = nullptr;
+            return false;
+        }
+        if (!dlss.evaluate || !(layer ? init_layer(device.Get(), directory, layer) : init && init(device.Get(), directory))) {
+            std::fprintf(stderr, "[DLSS] unavailable: using TAA\n");
+            dlss.evaluate = nullptr;
+            return false;
+        }
+        return true;
+    }();
+    std::fprintf(stderr, "[DLSS] %s after %llu ms\n", ready ? "started" : "not started",
+                 (unsigned long long)(GetTickCount64() - started));
+    dlss.state.store(ready ? 1 : -1, std::memory_order_release);
+    return ready;
+}
+
+/* Starts DLSS once, on a thread of its own, so its seconds of start-up are
+ * not a frozen frame: from the first flip with DLSS chosen (the boot screens,
+ * or the menu where it is chosen), the renderer's TAA standing in until it is
+ * ready. NVIDIA's start-up touches only devices, which are free-threaded --
+ * except NGX on Direct3D 11 (RECOMP_DLSS_D3D11=1), which may use the
+ * immediate context: that starts here and now, as before. */
+static void dlss_start()
+{
+    int expected = 0;
+    if (!device || !dlss.state.compare_exchange_strong(expected, 2)) return;
+    const char *d3d11 = std::getenv("RECOMP_DLSS_D3D11");
+    if (d3d11 && std::atoi(d3d11) > 0) { dlss_load(); return; }
+    std::thread(dlss_load).detach();
+}
+
 static bool dlss_ready()
 {
-    if (dlss.state) return dlss.state > 0;
-    dlss.state = -1;
-    /* On the Direct3D 12 renderer the bridge records DLSS on the layer's own
-     * list (nv2a_d3d12_access); on Direct3D 11 it has its own way. */
-    const Nv2aD3D12Access *layer = nv2a_d3d12_access(device.Get());
-    wchar_t path[MAX_PATH] = {}, directory[MAX_PATH] = {};
-    DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (!length || length >= MAX_PATH) return false;
-    std::wcsncpy(directory, path, MAX_PATH - 1);
-    wchar_t *slash = std::wcsrchr(directory, L'\\');
-    if (slash) *slash = 0;
-    std::swprintf(path, MAX_PATH, L"%ls\\dlss_bridge.dll", directory);
-    dlss.module = LoadLibraryW(path);
-    if (!dlss.module) {
-        std::fprintf(stderr, "[DLSS] dlss_bridge.dll not found beside the program: using TAA\n");
-        return false;
-    }
-    DlssInit init = (DlssInit)(void *)GetProcAddress(dlss.module, "dlss_bridge_init");
-    DlssInitLayer init_layer = (DlssInitLayer)(void *)GetProcAddress(dlss.module, "dlss_bridge_init_layer");
-    dlss.evaluate = (DlssEvaluate)(void *)GetProcAddress(dlss.module, "dlss_bridge_evaluate");
-    if (layer && !init_layer) {
-        std::fprintf(stderr, "[DLSS] this dlss_bridge.dll cannot run on the Direct3D 12 renderer: using TAA\n");
-        dlss.evaluate = nullptr;
-        return false;
-    }
-    if (!dlss.evaluate || !(layer ? init_layer(device.Get(), directory, layer) : init && init(device.Get(), directory))) {
-        std::fprintf(stderr, "[DLSS] unavailable: using TAA\n");
-        dlss.evaluate = nullptr;
-        return false;
-    }
-    dlss.state = 1;
-    return true;
+    int state = dlss.state.load(std::memory_order_acquire);
+    if (!state) { dlss_start(); state = dlss.state.load(std::memory_order_acquire); }
+    return state == 1;
+}
+
+static void dlss_warm_up()
+{
+    if (taa_setting.load(std::memory_order_relaxed) == 2 && !dlss.state.load(std::memory_order_relaxed)) dlss_start();
 }
 
 /* One full-screen pass from `source` (bound at t`slot`) through `shader`
@@ -7581,8 +7619,12 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     context->RSSetState(raster_state.Get()); context->RSSetViewports(1, &viewport); context->RSSetScissorRects(1, &clip);
     GpuDrawSample *sample = begin_gpu_sample(*state);
     ProfileSample *profile = begin_profile_sample(*state, count);
+    /* On Direct3D 12 a game draw's new pipeline state is made in the
+     * background, the draw skipped until then (as for its shaders above). */
+    if (d3d12_layer) nv2a_d3d12_background_pipelines(device.Get(), 1);
     if (state->indices) context->DrawIndexed(state->index_count, 0, 0);
     else context->Draw(count, 0);
+    if (d3d12_layer) nv2a_d3d12_background_pipelines(device.Get(), 0);
     end_profile_sample(profile);
     end_gpu_sample(sample);
     phase_timer.next_phase(gpu_timing.draw_bookkeeping);
@@ -7730,6 +7772,7 @@ extern "C" int nv2a_gpu_available(void)
         if (renderer && !_stricmp(renderer, "d3d12")) {
             result = nv2a_d3d12_create_device(adapter.Get(), &device, &context);
             if (SUCCEEDED(result)) level = D3D_FEATURE_LEVEL_11_0;
+            d3d12_layer = SUCCEEDED(result);
             std::fprintf(stderr, "[GPU-D3D11] Direct3D 12: %s\n", SUCCEEDED(result) ? "in use" : "unavailable, Direct3D 11");
         }
         if (FAILED(result) && adapter)

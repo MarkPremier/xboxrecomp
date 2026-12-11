@@ -1112,3 +1112,8 @@ const Nv2aD3D12Access *nv2a_d3d12_access(ID3D11Device *device)
     d12::Device *ours = nv2a_d3d12_device(device);
     return ours ? &ours->access : nullptr;
 }
+
+void nv2a_d3d12_background_pipelines(ID3D11Device *device, int on)
+{
+    if (d12::Device *ours = nv2a_d3d12_device(device)) ours->context->BackgroundPipelines(on != 0);
+}

@@ -49,3 +49,10 @@ typedef struct Nv2aD3D12Access {
     void (*idle)(void *self);
 } Nv2aD3D12Access;
 const Nv2aD3D12Access *nv2a_d3d12_access(ID3D11Device *device);
+
+/* Pipeline states `device`'s context has yet to make: made on threads of
+ * their own while `on` (the draws that need one skipped until it is made),
+ * there and then otherwise. The renderer turns it on around the game's draws,
+ * whose shaders already wait the same way, and leaves it off for its own
+ * passes. Nothing on another device. */
+void nv2a_d3d12_background_pipelines(ID3D11Device *device, int on);

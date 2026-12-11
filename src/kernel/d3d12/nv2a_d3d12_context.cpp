@@ -2,6 +2,9 @@
  * state and calls, recorded on the engine's command list. */
 #include "nv2a_d3d12_context.h"
 #include <algorithm>
+#include <vector>
+#include <thread>
+#include <condition_variable>
 #include <cstdio>
 
 namespace d12 {
@@ -324,6 +327,89 @@ static D3D11_DEPTH_STENCIL_DESC default_depth()
     return d;
 }
 
+/* Pipeline states made on threads of their own: a new one costs the driver a
+ * compile of its shaders, tens of milliseconds, which on the renderer's
+ * thread was a hitch whenever the game drew something new. */
+namespace {
+struct PipelineJob {
+    uint64_t hash = 0, ids[3] = {};   /* its shaders, for a report */
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+    /* What `desc` points into, alive until it is made. */
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11GeometryShader> gs;
+    ComPtr<ID3D11InputLayout> layout;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12PipelineState> made;
+    HRESULT result = S_OK;
+};
+
+class PipelineThreads {
+public:
+    void Add(std::unique_ptr<PipelineJob> job)
+    {
+        {
+            std::lock_guard<std::mutex> hold(lock_);
+            if (!started_) {
+                started_ = true;
+                unsigned count = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 3u);
+                for (unsigned i = 0; i < count; i++) std::thread([this] { Run(); }).detach();
+            }
+            queue_.push_back(std::move(job));
+        }
+        wake_.notify_one();
+    }
+    /* Those made since the last call. */
+    void Take(std::vector<std::unique_ptr<PipelineJob>> &out)
+    {
+        if (!done_count_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> hold(lock_);
+        for (auto &job : done_) out.push_back(std::move(job));
+        done_.clear();
+        done_count_.store(0, std::memory_order_release);
+    }
+private:
+    void Run()
+    {
+        for (;;) {
+            std::unique_ptr<PipelineJob> job;
+            {
+                std::unique_lock<std::mutex> hold(lock_);
+                wake_.wait(hold, [this] { return !queue_.empty(); });
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            job->result = job->device->CreateGraphicsPipelineState(&job->desc, IID_PPV_ARGS(&job->made));
+            std::lock_guard<std::mutex> hold(lock_);
+            done_.push_back(std::move(job));
+            done_count_.store(done_.size(), std::memory_order_release);
+        }
+    }
+    std::mutex lock_;
+    std::condition_variable wake_;
+    bool started_ = false;
+    std::deque<std::unique_ptr<PipelineJob>> queue_;
+    std::vector<std::unique_ptr<PipelineJob>> done_;
+    std::atomic<size_t> done_count_{0};
+};
+
+PipelineThreads &pipeline_threads()
+{
+    static PipelineThreads *threads = new PipelineThreads();   /* never destroyed: its threads outlive exit */
+    return *threads;
+}
+}  // namespace
+
+static void report_pipeline_failure(HRESULT result, uint64_t vs, uint64_t ps, uint64_t gs, UINT targets, int depth)
+{
+    static int reported;
+    if (reported++ < 20)
+        std::fprintf(stderr, "[D3D12] pipeline state failed 0x%08X (vs %llu ps %llu gs %llu, %u targets, depth %d)\n",
+                     (unsigned)result, (unsigned long long)vs, (unsigned long long)ps, (unsigned long long)gs, targets,
+                     depth);
+}
+
 ID3D12PipelineState *Context::Pipeline()
 {
     struct Key {
@@ -366,6 +452,23 @@ ID3D12PipelineState *Context::Pipeline()
     uint64_t hash = HashBytes(&key, sizeof key);
     auto found = pipelines_.find(hash);
     if (found != pipelines_.end()) return found->second.Get();
+    /* Any the threads have made, into the cache. */
+    std::vector<std::unique_ptr<PipelineJob>> made;
+    pipeline_threads().Take(made);
+    for (auto &job : made) {
+        if (FAILED(job->result))
+            report_pipeline_failure(job->result, job->ids[0], job->ids[1], job->ids[2], job->desc.NumRenderTargets,
+                                    (int)job->desc.DSVFormat);
+        pipelines_[job->hash] = job->made;
+        pipelines_pending_.erase(job->hash);
+    }
+    if (!made.empty() && g_trace)
+        std::fprintf(stderr, "[D3D12] %llu pipeline states made in the background, %llu draws waited for one\n",
+                     (unsigned long long)pipelines_background_, (unsigned long long)draws_waited_);
+    found = pipelines_.find(hash);
+    if (found != pipelines_.end()) return found->second.Get();
+    bool pending = pipelines_pending_.count(hash) != 0;
+    if (pending && background_) { draws_waited_++; return nullptr; }
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
     d.pRootSignature = device->graphics_root.Get();
@@ -411,15 +514,28 @@ ID3D12PipelineState *Context::Pipeline()
     for (UINT i = 0; i < key.targets; i++) d.RTVFormats[i] = key.formats[i];
     d.DSVFormat = key.depth_format;
     d.SampleDesc.Count = key.samples; d.SampleDesc.Quality = key.quality;
+    if (background_ && !pending) {
+        std::unique_ptr<PipelineJob> job(new PipelineJob());
+        job->hash = hash;
+        job->desc = d;
+        job->vs = static_cast<ID3D11VertexShader *>(vs_.Get());
+        job->ps = static_cast<ID3D11PixelShader *>(ps_.Get());
+        job->gs = static_cast<ID3D11GeometryShader *>(gs_.Get());
+        job->layout = static_cast<ID3D11InputLayout *>(layout_.Get());
+        job->root = device->graphics_root;
+        job->device = engine.device();
+        job->ids[0] = key.vs; job->ids[1] = key.ps; job->ids[2] = key.gs;
+        pipelines_pending_.insert(hash);
+        pipelines_background_++;
+        draws_waited_++;
+        pipeline_threads().Add(std::move(job));
+        return nullptr;
+    }
+    /* Here and now (a pass of the renderer's own, which must not be
+     * skipped: made again even when the threads have it in hand). */
     ComPtr<ID3D12PipelineState> pipeline;
     HRESULT result = engine.device()->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pipeline));
-    if (FAILED(result)) {
-        static int reported;
-        if (reported++ < 20)
-            std::fprintf(stderr, "[D3D12] pipeline state failed 0x%08X (vs %llu ps %llu gs %llu, %u targets, depth %d)\n",
-                         (unsigned)result, (unsigned long long)key.vs, (unsigned long long)key.ps,
-                         (unsigned long long)key.gs, key.targets, (int)key.depth_format);
-    }
+    if (FAILED(result)) report_pipeline_failure(result, key.vs, key.ps, key.gs, key.targets, (int)key.depth_format);
     pipelines_[hash] = pipeline;
     if (g_trace && pipelines_.size() % 100 == 0)
         std::fprintf(stderr, "[D3D12] %zu pipeline states\n", pipelines_.size());

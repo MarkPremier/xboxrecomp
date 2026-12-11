@@ -1,6 +1,7 @@
 /* The Direct3D 12 layer's immediate context (see nv2a_d3d12.h). */
 #pragma once
 #include "nv2a_d3d12_internal.h"
+#include <unordered_set>
 
 namespace d12 {
 
@@ -77,6 +78,11 @@ public:
     /* Someone else recorded on the list (DLSS): its descriptor heaps, root
      * signature and pipeline are not ours any more; set ours again. */
     void Restore();
+    /* Pipeline states this context has yet to make, made on threads of
+     * their own while `on`, the draws that need one skipped until it is made
+     * (the renderer's game draws: their shaders do the same); made then and
+     * there otherwise. */
+    void BackgroundPipelines(bool on) { background_ = on; }
 
 private:
     static void NewList(void *self);
@@ -123,6 +129,9 @@ private:
     D3D12_GPU_DESCRIPTOR_HANDLE view_table_ = {}, sampler_table_ = {};
     /* Pipeline states by key; sampler tables by their samplers. */
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pipelines_;
+    std::unordered_set<uint64_t> pipelines_pending_;
+    bool background_ = false;
+    uint64_t pipelines_background_ = 0, draws_waited_ = 0;
     std::unordered_map<uint64_t, uint32_t> sampler_tables_;
     uint32_t sampler_next_ = 0;
     D3D12_CPU_DESCRIPTOR_HANDLE default_sampler_ = {};
