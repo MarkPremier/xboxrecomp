@@ -6000,6 +6000,10 @@ static struct {
     ComPtr<ID3D11Texture2D> depth;
     ComPtr<ID3D11RenderTargetView> depth_target;
     UINT depth_width = 0, depth_height = 0;
+    /* The scene's size at the last frame's resolve, and whether it held */
+    UINT scene_width = 0, scene_height = 0;
+    unsigned long long scene_frame = 0;
+    bool scene_held = false;
     ComPtr<ID3D11PixelShader> motion_copy;
     ComPtr<ID3D11Texture2D> motion;
     ComPtr<ID3D11RenderTargetView> motion_target;
@@ -6672,7 +6676,18 @@ static void taa_resolve(Surface &surface, int at)
     bool reset = fresh || taa.history_frame + 1 != surface_frame_serial || !taa_frame.motion_ready;
     int read = taa.history_index, write = read ^ 1;
     bool by_dlss = false;
-    if (dlss_frame_ready()) {
+    /* DLSS only at a scene size held since the frame before: a level's first
+     * frame is drawn at the 4:3 size and widescreen switches on at its flip,
+     * and DLSS made its feature for that one frame and again for the next,
+     * tens of ms each. The TAA here covers the frame or two between. */
+    if (dlss.scene_frame != surface_frame_serial) {
+        dlss.scene_held = dlss.scene_width == width && dlss.scene_height == height &&
+                          dlss.scene_frame + 1 == surface_frame_serial;
+        dlss.scene_width = width;
+        dlss.scene_height = height;
+        dlss.scene_frame = surface_frame_serial;
+    }
+    if (dlss.scene_held && dlss_frame_ready()) {
         DepthSurface *scene_depth = nullptr;
         for (auto &candidate : depth_surfaces)
             if (candidate.memory == taa_frame.scene_depth && candidate.texture && candidate.sample_view &&

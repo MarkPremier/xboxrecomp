@@ -4,6 +4,9 @@
  * it, is one texture that is always the buffer to draw next. */
 #include "nv2a_d3d12_context.h"
 #include <cstdio>
+#include <cstdlib>
+#include <dxgi1_4.h>
+#include <psapi.h>
 
 namespace d12 {
 
@@ -69,8 +72,44 @@ HRESULT SwapChain::GetBuffer(UINT index, REFIID iid, void **out)
     return back->QueryInterface(iid, out);
 }
 
+/* RECOMP_D3D12_STATS=<seconds>: every so often, what the process and the
+ * layer hold -- a soak's way to see a leak: memory (the process's own and
+ * the adapter's), objects the renderer holds, pipeline states, sampler
+ * tables, resources waiting on the GPU to be let go. */
+static void report_stats(Device *device)
+{
+    static const ULONGLONG period = [] {
+        const char *text = std::getenv("RECOMP_D3D12_STATS");
+        int seconds = text ? std::atoi(text) : 0;
+        return seconds > 0 ? (ULONGLONG)seconds * 1000 : 0;
+    }();
+    if (!period) return;
+    static ULONGLONG next = 0;
+    ULONGLONG now = GetTickCount64();
+    if (now < next) return;
+    next = now + period;
+    PROCESS_MEMORY_COUNTERS_EX memory = {};
+    memory.cb = sizeof memory;
+    GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&memory, sizeof memory);
+    DXGI_QUERY_VIDEO_MEMORY_INFO local = {}, shared = {};
+    ComPtr<IDXGIAdapter3> adapter;
+    if (device->adapter && SUCCEEDED(device->adapter.As(&adapter))) {
+        adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
+        adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared);
+    }
+    const double mb = 1024.0 * 1024.0;
+    std::fprintf(stderr,
+                 "[D3D12] stats: process %.0f MB, video %.0f MB (+%.0f MB shared), %lld objects, "
+                 "%zu pipeline states, %zu sampler tables, %zu resources to let go\n",
+                 memory.PrivateUsage / mb, local.CurrentUsage / mb, shared.CurrentUsage / mb,
+                 (long long)g_live_children.load(), device->context->pipeline_count(),
+                 device->context->sampler_table_count(), device->engine.retired_count());
+    std::fflush(stderr);
+}
+
 HRESULT SwapChain::Present(UINT interval, UINT flags)
 {
+    report_stats(device);
     Context *context = device->context;
     context->Transition(DataOf(back), D3D12_RESOURCE_STATE_PRESENT);
     context->FlushBarriers();

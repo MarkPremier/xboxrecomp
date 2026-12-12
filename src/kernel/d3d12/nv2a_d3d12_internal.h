@@ -71,6 +71,7 @@ public:
     void WaitIdle() { Submit(); Wait(fence_value_); }
     /* The shader-visible descriptor heaps, set on the list again. */
     void SetHeaps();
+    size_t retired_count() const { return retired_.size(); }
     /* Called after each new list starts: the context rebinds everything. */
     void (*on_new_list)(void *) = nullptr;
     void *on_new_list_arg = nullptr;
@@ -506,6 +507,7 @@ d12::Device *nv2a_d3d12_device(ID3D11Device *device);   /* null unless one of th
 namespace d12 {
 uint64_t HashBytes(const void *data, size_t size, uint64_t seed = 0xCBF29CE484222325ull);
 extern bool g_trace;   /* RECOMP_D3D12_TRACE */
+extern std::atomic<int64_t> g_live_children;   /* objects the renderer holds, for the stats */
 /* Between a depth-stencil subresource's two planes (footprints relative to
  * `base`) and D3D11's packed texels at `packed` rows of `pitch` bytes. */
 void ConvertPlanes(DXGI_FORMAT format, uint8_t *base, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &depth,

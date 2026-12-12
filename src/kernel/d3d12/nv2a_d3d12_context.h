@@ -83,6 +83,8 @@ public:
      * (the renderer's game draws: their shaders do the same); made then and
      * there otherwise. */
     void BackgroundPipelines(bool on) { background_ = on; }
+    size_t pipeline_count() const { return pipelines_.size(); }
+    size_t sampler_table_count() const { return sampler_tables_.size(); }
 
 private:
     static void NewList(void *self);

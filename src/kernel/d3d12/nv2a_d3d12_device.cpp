@@ -9,6 +9,7 @@
 namespace d12 {
 
 bool g_trace = std::getenv("RECOMP_D3D12_TRACE") != nullptr;
+std::atomic<int64_t> g_live_children{0};
 
 uint64_t NextId()
 {
@@ -301,10 +302,12 @@ D3D12_GPU_DESCRIPTOR_HANDLE Engine::ViewGpu(uint32_t index) const
 template <class Stub> Child<Stub>::Child(Device *device) : device_(device)
 {
     static_cast<ID3D11Device *>(device_)->AddRef();
+    g_live_children++;
 }
 
 template <class Stub> Child<Stub>::~Child()
 {
+    g_live_children--;
     static_cast<ID3D11Device *>(device_)->Release();
 }
 
