@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <d3dcompiler.h>
+#include <tlhelp32.h>
 #include "nv2a_gpu_shader.h"
 #include "d3d12/nv2a_d3d12.h"
 #include "../d3d/d3d8_swizzle.h"
@@ -3922,8 +3923,111 @@ static void apply_texture_replacements();
 
 static void dlss_warm_up();
 
+/* A stall: no flip for 700 ms, seen from a thread of its own. Each of the
+ * program's threads (the pushbuffer thread that flips, the title's that feed
+ * it, the audio's, the driver's) is stopped for a moment and its stack
+ * walked, twice, 600 ms apart; threads with a frame in the program are
+ * reported as module+offset (the program's against its .map): where a
+ * pause mid-play was spent, without a debugger. Six stalls reported at
+ * most. RECOMP_STALL_MS sets the time (0: off). */
+static std::atomic<ULONGLONG> stall_last_flip{0};
+static DWORD stall_flip_thread = 0;
+
+static void stall_report_thread(DWORD id, unsigned sample, ULONGLONG stalled)
+{
+    HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, id);
+    if (!thread) return;
+    DWORD64 frames[40];
+    unsigned count = 0;
+    if (SuspendThread(thread) == (DWORD)-1) { CloseHandle(thread); return; }
+    CONTEXT regs = {};
+    regs.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    if (GetThreadContext(thread, &regs)) {
+        while (count < 40 && regs.Rip) {
+            frames[count++] = regs.Rip;
+            DWORD64 image = 0;
+            PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(regs.Rip, &image, nullptr);
+            if (!function) {   /* a leaf: the return address on top of the stack */
+                if (!regs.Rsp) break;
+                regs.Rip = *(DWORD64 *)regs.Rsp;
+                regs.Rsp += 8;
+            } else {
+                void *handler = nullptr;
+                DWORD64 establisher = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, regs.Rip, function, &regs, &handler, &establisher, nullptr);
+            }
+        }
+    }
+    ResumeThread(thread);
+    HMODULE program = GetModuleHandleW(nullptr);
+    unsigned ours = 0;
+    char line[3072];
+    int used = std::snprintf(line, sizeof line, "[STALL] %llu ms, sample %u, thread %lu%s:", (unsigned long long)stalled,
+                             sample, (unsigned long)id, id == stall_flip_thread ? " (flips)" : "");
+    for (unsigned i = 0; i < count && used < (int)sizeof line - 80; i++) {
+        HMODULE module = nullptr;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)frames[i], &module) && module) {
+            GetModuleFileNameA(module, name, sizeof name);
+        }
+        if (module == program) ours++;
+        const char *base = std::strrchr(name, '\\');
+        base = base ? base + 1 : name;
+        used += std::snprintf(line + used, sizeof line - used, " %s+0x%llX", base,
+                              (unsigned long long)(frames[i] - (DWORD64)(uintptr_t)module));
+    }
+    CloseHandle(thread);
+    /* More than the thread's start in the program, or the thread that flips. */
+    if (ours >= 2 || id == stall_flip_thread) std::fprintf(stderr, "%s\n", line);
+}
+
+static void stall_report(unsigned sample, ULONGLONG stalled)
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return;
+    DWORD process = GetCurrentProcessId(), self = GetCurrentThreadId();
+    std::vector<DWORD> threads;
+    THREADENTRY32 entry = {};
+    entry.dwSize = sizeof entry;
+    for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry))
+        if (entry.th32OwnerProcessID == process && entry.th32ThreadID != self) threads.push_back(entry.th32ThreadID);
+    CloseHandle(snapshot);
+    for (DWORD id : threads) stall_report_thread(id, sample, stalled);
+    std::fflush(stderr);
+}
+
+static void stall_watch()
+{
+    static ULONGLONG threshold = [] {
+        const char *text = std::getenv("RECOMP_STALL_MS");
+        return text && *text ? (ULONGLONG)std::atoi(text) : 700ull;
+    }();
+    stall_last_flip.store(GetTickCount64(), std::memory_order_relaxed);
+    if (stall_flip_thread || !threshold) return;
+    stall_flip_thread = GetCurrentThreadId();
+    std::thread([] {
+        unsigned stalls = 0;
+        ULONGLONG reported_flip = 0;
+        while (stalls < 6) {
+            Sleep(100);
+            ULONGLONG flip = stall_last_flip.load(std::memory_order_relaxed), now = GetTickCount64();
+            if (flip == reported_flip || now - flip < threshold) continue;
+            reported_flip = flip;
+            stalls++;
+            stall_report(1, now - flip);
+            Sleep(600);
+            if (stall_last_flip.load(std::memory_order_relaxed) == flip) stall_report(2, GetTickCount64() - flip);
+            while (stall_last_flip.load(std::memory_order_relaxed) == flip) Sleep(50);
+            std::fprintf(stderr, "[STALL] flipped again after %llu ms\n", (unsigned long long)(GetTickCount64() - flip));
+            std::fflush(stderr);
+        }
+    }).detach();
+}
+
 static void flip_bookkeeping()
 {
+    stall_watch();
     dlss_warm_up();
     apply_target_sizes();
     apply_texture_replacements();

@@ -96,7 +96,7 @@ void Context::GetDevice(ID3D11Device **out)
 
 void Context::Transition(ResourceData *data, D3D12_RESOURCE_STATES state)
 {
-    if (!data || data->dynamic) return;
+    if (!data || data->dynamic || data->pooled) return;
     if (data->staging) {
         if (data->staging_list != engine.pending()) {
             data->staging_list = engine.pending();
@@ -764,8 +764,9 @@ void Context::CopyResource(ID3D11Resource *to, ID3D11Resource *from)
     Transition(f, D3D12_RESOURCE_STATE_COPY_SOURCE);
     FlushBarriers();
     if (t->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        ID3D12Resource *source = f->dynamic ? f->current.resource : f->staging ? f->staging_buffer.Get() : f->resource.Get();
-        UINT64 source_offset = f->dynamic ? f->current.offset : 0;
+        bool sliced = f->dynamic || f->pooled;
+        ID3D12Resource *source = sliced ? f->current.resource : f->staging ? f->staging_buffer.Get() : f->resource.Get();
+        UINT64 source_offset = sliced ? f->current.offset : 0;
         ID3D12Resource *target = t->staging ? t->staging_buffer.Get() : t->resource.Get();
         list->CopyBufferRegion(target, 0, source, source_offset, std::min(t->desc.Width, f->desc.Width));
     } else if (!t->staging && !f->staging) {
@@ -791,8 +792,9 @@ void Context::CopySubresourceRegion(ID3D11Resource *to, UINT to_sub, UINT x, UIN
     FlushBarriers();
     ID3D12GraphicsCommandList *list = engine.list();
     if (t->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        ID3D12Resource *source = f->dynamic ? f->current.resource : f->staging ? f->staging_buffer.Get() : f->resource.Get();
-        UINT64 base = f->dynamic ? f->current.offset : 0, start = box ? box->left : 0;
+        bool sliced = f->dynamic || f->pooled;
+        ID3D12Resource *source = sliced ? f->current.resource : f->staging ? f->staging_buffer.Get() : f->resource.Get();
+        UINT64 base = sliced ? f->current.offset : 0, start = box ? box->left : 0;
         UINT64 size = box ? box->right - box->left : f->desc.Width;
         list->CopyBufferRegion(t->staging ? t->staging_buffer.Get() : t->resource.Get(), x, source, base + start, size);
     } else {

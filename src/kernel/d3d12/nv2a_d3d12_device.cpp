@@ -2,6 +2,7 @@
 #include "nv2a_d3d12_internal.h"
 #include "nv2a_d3d12_context.h"
 #include <algorithm>
+#include <intrin.h>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -10,6 +11,16 @@ namespace d12 {
 
 bool g_trace = std::getenv("RECOMP_D3D12_TRACE") != nullptr;
 std::atomic<int64_t> g_live_children{0};
+static std::atomic<LiveKind *> g_kinds{nullptr};
+
+LiveKind *RegisterKind(LiveKind *kind)
+{
+    LiveKind *head = g_kinds.load();
+    do kind->next = head; while (!g_kinds.compare_exchange_weak(head, kind));
+    return kind;
+}
+
+LiveKind *KindList() { return g_kinds.load(); }
 
 uint64_t NextId()
 {
@@ -91,6 +102,13 @@ bool Engine::Init(IDXGIAdapter1 *adapter)
     if (FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators_[0].Get(), nullptr,
                                           IID_PPV_ARGS(&list_))))
         return false;
+    for (int i = 0; i < kLists; i++)
+        if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&init_allocators_[i]))))
+            return false;
+    if (FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, init_allocators_[0].Get(), nullptr,
+                                          IID_PPV_ARGS(&init_list_))))
+        return false;
+    init_list_->Close();
     /* The upload ring, mapped for good. */
     D3D12_HEAP_PROPERTIES upload = {D3D12_HEAP_TYPE_UPLOAD};
     D3D12_RESOURCE_DESC ring = {};
@@ -183,6 +201,11 @@ void Engine::Submit()
     }
     /* Executing a list that failed to close removes the device: drop its
      * work instead, a glitch rather than the end of the game. */
+    if (init_open_) {
+        init_open_ = false;
+        ID3D12CommandList *init[] = {init_list_.Get()};
+        if (SUCCEEDED(init_list_->Close())) queue_->ExecuteCommandLists(1, init);
+    }
     ID3D12CommandList *lists[] = {list_.Get()};
     if (SUCCEEDED(closed)) queue_->ExecuteCommandLists(1, lists);
     queue_->Signal(fence_.Get(), ++fence_value_);
@@ -202,9 +225,20 @@ void Engine::Wait(uint64_t value)
     if (value > fence_value_) Submit();
     if (completed() >= value) { Release(completed()); return; }
     fence_->SetEventOnCompletion(value, event_);
+    ULONGLONG started = GetTickCount64();
     if (WaitForSingleObject(event_, 10000) == WAIT_TIMEOUT)
         std::fprintf(stderr, "[D3D12] GPU wait for fence %llu timed out (device 0x%08X)\n",
                      (unsigned long long)value, (unsigned)device_->GetDeviceRemovedReason());
+    /* A wait long enough to be a visible pause: how long, behind how many
+     * lists, and who waited (an address in the program, for its map). */
+    ULONGLONG waited = GetTickCount64() - started;
+    if (waited >= 100) {
+        static unsigned reported;
+        if (reported++ < 32)
+            std::fprintf(stderr, "[D3D12] waited %llu ms for the GPU (fence %llu, %llu submitted, from +0x%llX)\n",
+                         (unsigned long long)waited, (unsigned long long)value, (unsigned long long)fence_value_,
+                         (unsigned long long)((uintptr_t)_ReturnAddress() - (uintptr_t)GetModuleHandleW(nullptr)));
+    }
     Release(completed());
 }
 
@@ -219,6 +253,62 @@ void Engine::Release(uint64_t done)
         view_marks_.pop_front();
     }
     while (!retired_.empty() && retired_.front().first <= done) retired_.pop_front();
+    while (!pool_retired_.empty() && pool_retired_.front().first <= done) {
+        const PoolSlot &slot = pool_retired_.front().second;
+        pool_free_[slot.size_class].emplace_back(slot.page, slot.offset);
+        pool_retired_.pop_front();
+    }
+}
+
+ID3D12GraphicsCommandList *Engine::InitList()
+{
+    if (!init_open_) {
+        /* The allocator of the list being recorded: Submit waited for the
+         * GPU to be done with it before this list began. */
+        init_allocators_[current_]->Reset();
+        init_list_->Reset(init_allocators_[current_].Get(), nullptr);
+        init_open_ = true;
+    }
+    return init_list_.Get();
+}
+
+bool Engine::AllocatePooled(uint64_t bytes, PoolSlot &slot, Upload &where)
+{
+    if (!bytes || bytes > kPoolLargest) return false;
+    int size_class = 0;
+    while ((256ull << size_class) < bytes) size_class++;
+    auto &free = pool_free_[size_class];
+    if (free.empty()) {
+        static const uint64_t kPage = 4ull << 20;
+        D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC desc = {};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; desc.Width = kPage; desc.Height = 1;
+        desc.DepthOrArraySize = 1; desc.MipLevels = 1; desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> page;
+        if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                                    nullptr, IID_PPV_ARGS(&page))))
+            return false;
+        int index = (int)pool_pages_.size();
+        pool_pages_.push_back(page);
+        uint32_t size = 256u << size_class;
+        for (uint64_t at = kPage; at >= size; at -= size) free.emplace_back(index, (uint32_t)(at - size));
+    }
+    slot.page = free.back().first;
+    slot.offset = free.back().second;
+    slot.size_class = size_class;
+    free.pop_back();
+    ID3D12Resource *page = pool_pages_[slot.page].Get();
+    where.resource = page;
+    where.offset = slot.offset;
+    where.gpu = page->GetGPUVirtualAddress() + slot.offset;
+    where.cpu = nullptr;
+    return true;
+}
+
+void Engine::FreePooled(const PoolSlot &slot)
+{
+    if (slot.page >= 0) pool_retired_.emplace_back(pending(), slot);
 }
 
 void Engine::Retire(ComPtr<ID3D12Resource> resource)
@@ -303,11 +393,13 @@ template <class Stub> Child<Stub>::Child(Device *device) : device_(device)
 {
     static_cast<ID3D11Device *>(device_)->AddRef();
     g_live_children++;
+    KindOf<Stub>().count++;
 }
 
 template <class Stub> Child<Stub>::~Child()
 {
     g_live_children--;
+    KindOf<Stub>().count--;
     static_cast<ID3D11Device *>(device_)->Release();
 }
 
@@ -319,6 +411,7 @@ template <class Stub> void Child<Stub>::GetDevice(ID3D11Device **out)
 
 static void retire_data(Device *device, ResourceData &data)
 {
+    if (data.pooled) device->engine.FreePooled(data.pool_slot);
     device->engine.Retire(data.resource);
     device->engine.Retire(data.staging_buffer);
     for (auto &chunk : data.chunks) device->engine.Retire(chunk.resource);
@@ -384,7 +477,7 @@ Texture3D::~Texture3D() { retire_data(device_, data); }
 
 D3D12_GPU_VIRTUAL_ADDRESS Buffer::Address() const
 {
-    if (data.dynamic) return data.current.gpu;
+    if (data.dynamic || data.pooled) return data.current.gpu;
     return data.resource ? data.resource->GetGPUVirtualAddress() : 0;
 }
 
@@ -866,6 +959,28 @@ HRESULT Device::CreateBuffer(const D3D11_BUFFER_DESC *desc, const D3D11_SUBRESOU
     Buffer *buffer = new Buffer(this, *desc);
     UINT64 bytes = desc->ByteWidth;
     if (desc->BindFlags & D3D11_BIND_CONSTANT_BUFFER) bytes = (bytes + 255) & ~255ull;
+    /* Small, immutable, bound only as vertices, indices or constants: a
+     * slot in a shared page, its contents copied by the init list.
+     * RECOMP_D3D12_POOL=0: each its own resource. */
+    static const bool pool = [] {
+        const char *text = std::getenv("RECOMP_D3D12_POOL");
+        return !text || *text != '0';
+    }();
+    const UINT poolable = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | D3D11_BIND_CONSTANT_BUFFER;
+    if (pool && desc->Usage == D3D11_USAGE_IMMUTABLE && initial && initial->pSysMem && bytes <= Engine::kPoolLargest &&
+        !(desc->BindFlags & ~poolable) && !desc->MiscFlags) {
+        ResourceData &data = buffer->data;
+        if (engine.AllocatePooled(bytes, data.pool_slot, data.current)) {
+            data.pooled = true;
+            data.desc = buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE);
+            Upload up = engine.Allocate(desc->ByteWidth);
+            std::memcpy(up.cpu, initial->pSysMem, desc->ByteWidth);
+            engine.InitList()->CopyBufferRegion(data.current.resource, data.current.offset, up.resource, up.offset,
+                                                desc->ByteWidth);
+            *out = buffer;
+            return S_OK;
+        }
+    }
     HRESULT result = CreateResource(buffer->data, buffer_desc(bytes, bind_flags(desc->BindFlags)), desc->Usage,
                                     desc->CPUAccessFlags, initial, D3D12_RESOURCE_STATE_COMMON);
     if (FAILED(result)) { buffer->Release(); *out = nullptr; return result; }

@@ -10,6 +10,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <typeinfo>
 #include <unordered_map>
 #include <vector>
 
@@ -72,6 +73,21 @@ public:
     /* The shader-visible descriptor heaps, set on the list again. */
     void SetHeaps();
     size_t retired_count() const { return retired_.size(); }
+
+    /* A list Submit runs before the one being recorded: copies into pooled
+     * buffers. Their pages are never transitioned: each list promotes them
+     * from COMMON to the read states it uses, and they decay between
+     * ExecuteCommandLists, so this list may write what the next one reads. */
+    ID3D12GraphicsCommandList *InitList();
+    /* Small immutable buffers in slots of shared pages (a committed
+     * resource each is 64 KB of video memory and costs ~0.2 ms to make
+     * and as much to destroy: the renderer's geometry cache holds 32768).
+     * A slot freed is reused once the GPU is past what is recorded now. */
+    struct PoolSlot { int page = -1; uint32_t offset = 0; int size_class = 0; };
+    static const uint64_t kPoolLargest = 64 * 1024;
+    bool AllocatePooled(uint64_t bytes, PoolSlot &slot, Upload &where);
+    void FreePooled(const PoolSlot &slot);
+    size_t pool_pages() const { return pool_pages_.size(); }
     /* Called after each new list starts: the context rebinds everything. */
     void (*on_new_list)(void *) = nullptr;
     void *on_new_list_arg = nullptr;
@@ -119,6 +135,13 @@ private:
     uint32_t view_step_ = 0, sampler_step_ = 0, view_count_ = 0, view_head_ = 0, view_tail_ = 0;
     std::deque<std::pair<uint64_t, uint32_t>> view_marks_;
     std::deque<std::pair<uint64_t, ComPtr<ID3D12Resource>>> retired_;
+    ComPtr<ID3D12CommandAllocator> init_allocators_[kLists];
+    ComPtr<ID3D12GraphicsCommandList> init_list_;
+    bool init_open_ = false;
+    static const int kPoolClasses = 9;   /* slots of 256 B << class, up to 64 KB */
+    std::vector<ComPtr<ID3D12Resource>> pool_pages_;
+    std::vector<std::pair<int, uint32_t>> pool_free_[kPoolClasses];
+    std::deque<std::pair<uint64_t, PoolSlot>> pool_retired_;
 };
 
 /* ── Objects the renderer holds ─────────────────────────────────────── */
@@ -168,6 +191,10 @@ struct ResourceData {
      * buffer's own (chunks of upload memory, `slot_count` slices each) and
      * not the upload ring's, which is reclaimed as soon as a list is done. */
     bool dynamic = false;
+    /* An immutable buffer in a slot of a shared page (Engine::AllocatePooled):
+     * `current` is where, `resource` null, never transitioned. */
+    bool pooled = false;
+    Engine::PoolSlot pool_slot;
     Upload current;
     struct Chunk {
         ComPtr<ID3D12Resource> resource;
@@ -508,6 +535,21 @@ namespace d12 {
 uint64_t HashBytes(const void *data, size_t size, uint64_t seed = 0xCBF29CE484222325ull);
 extern bool g_trace;   /* RECOMP_D3D12_TRACE */
 extern std::atomic<int64_t> g_live_children;   /* objects the renderer holds, for the stats */
+/* The same by kind (Child's interface), a list made as kinds first appear. */
+struct LiveKind {
+    explicit LiveKind(const char *kind_name) : name(kind_name) {}
+    const char *name;
+    std::atomic<int64_t> count{0};
+    LiveKind *next = nullptr;
+};
+LiveKind *RegisterKind(LiveKind *kind);
+LiveKind *KindList();
+template <class Stub> LiveKind &KindOf()
+{
+    static LiveKind kind(typeid(Stub).name());
+    static LiveKind *registered = RegisterKind(&kind);
+    return *registered;
+}
 /* Between a depth-stencil subresource's two planes (footprints relative to
  * `base`) and D3D11's packed texels at `packed` rows of `pitch` bytes. */
 void ConvertPlanes(DXGI_FORMAT format, uint8_t *base, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &depth,

@@ -5,6 +5,7 @@
 #include "nv2a_d3d12_context.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dxgi1_4.h>
 #include <psapi.h>
 
@@ -99,11 +100,21 @@ static void report_stats(Device *device)
     }
     const double mb = 1024.0 * 1024.0;
     std::fprintf(stderr,
-                 "[D3D12] stats: process %.0f MB, video %.0f MB (+%.0f MB shared), %lld objects, "
-                 "%zu pipeline states, %zu sampler tables, %zu resources to let go\n",
-                 memory.PrivateUsage / mb, local.CurrentUsage / mb, shared.CurrentUsage / mb,
+                 "[D3D12] stats: process %.0f MB, video %.0f of %.0f MB (+%.0f MB shared), %lld objects, "
+                 "%zu pipeline states, %zu sampler tables, %zu resources to let go, %zu buffer pages\n",
+                 memory.PrivateUsage / mb, local.CurrentUsage / mb, local.Budget / mb, shared.CurrentUsage / mb,
                  (long long)g_live_children.load(), device->context->pipeline_count(),
-                 device->context->sampler_table_count(), device->engine.retired_count());
+                 device->context->sampler_table_count(), device->engine.retired_count(), device->engine.pool_pages());
+    char kinds[512] = "";
+    size_t used = 0;
+    for (LiveKind *kind = KindList(); kind && used < sizeof kinds - 64; kind = kind->next) {
+        long long count = (long long)kind->count.load();
+        if (count < 50) continue;
+        const char *name = std::strstr(kind->name, "StubID3D11");
+        name = name ? name + 10 : kind->name;
+        used += std::snprintf(kinds + used, sizeof kinds - used, "%s%s %lld", used ? ", " : "", name, count);
+    }
+    if (used) std::fprintf(stderr, "[D3D12]   objects by kind: %s\n", kinds);
     std::fflush(stderr);
 }
 
@@ -114,7 +125,15 @@ HRESULT SwapChain::Present(UINT interval, UINT flags)
     context->Transition(DataOf(back), D3D12_RESOURCE_STATE_PRESENT);
     context->FlushBarriers();
     device->engine.Submit();
+    ULONGLONG started = GetTickCount64();
     HRESULT result = chain->Present(interval, flags);
+    ULONGLONG took = GetTickCount64() - started;
+    if (took >= 100) {
+        static unsigned reported;
+        if (reported++ < 32)
+            std::fprintf(stderr, "[D3D12] the swap chain's Present took %llu ms (0x%08X)\n",
+                         (unsigned long long)took, (unsigned)result);
+    }
     /* No more frames ahead of the GPU than the renderer asked for. */
     present_fences[presents % 8] = device->engine.submitted();
     presents++;
