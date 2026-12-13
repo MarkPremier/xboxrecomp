@@ -44,6 +44,15 @@ if(WIN32)
     target_sources(xbox_kernel PRIVATE nv2a_gpu_d3d11.cpp
         # The renderer's Direct3D 11 calls on Direct3D 12 (RECOMP_RENDERER=d3d12).
         d3d12/nv2a_d3d12_device.cpp d3d12/nv2a_d3d12_context.cpp d3d12/nv2a_d3d12_swapchain.cpp)
+    # ... and on Vulkan (RECOMP_RENDERER=vulkan): vulkan-1.dll is loaded at run
+    # time, so only the headers are needed here; shaders go through DXC, whose
+    # dxcompiler.dll ships beside the program (the Windows SDK's has no SPIR-V).
+    set(XBOXRECOMP_DEPS_DIR "${XBOXRECOMP_SRC_DIR}/../../deps" CACHE PATH
+        "Where Vulkan-Headers (Khronos, v1.4.304) and dxc (DirectXShaderCompiler v1.8.2505.1 release) are")
+    target_sources(xbox_kernel PRIVATE vulkan/nv2a_vulkan_shader.cpp vulkan/nv2a_vulkan_device.cpp
+        vulkan/nv2a_vulkan_context.cpp vulkan/nv2a_vulkan_swapchain.cpp)
+    target_include_directories(xbox_kernel PRIVATE "${XBOXRECOMP_DEPS_DIR}/Vulkan-Headers/include"
+        "${XBOXRECOMP_DEPS_DIR}/dxc/inc")
     target_compile_features(xbox_kernel PRIVATE cxx_std_17)
     target_link_libraries(xbox_kernel PRIVATE d3d11 d3d12 dxgi d3dcompiler)
     # platform is an INTERFACE target on Windows: it contributes the src/

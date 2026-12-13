@@ -9,6 +9,7 @@
 #include <tlhelp32.h>
 #include "nv2a_gpu_shader.h"
 #include "d3d12/nv2a_d3d12.h"
+#include "vulkan/nv2a_vulkan.h"
 #include "../d3d/d3d8_swizzle.h"
 #include <vector>
 #include <array>
@@ -41,10 +42,34 @@ using Microsoft::WRL::ComPtr;
 typedef HRESULT (WINAPI *ShaderCompiler)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
                                          LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
 
+/* The device is the Vulkan layer's (RECOMP_RENDERER=vulkan): every shader is
+ * SPIR-V from DXC (vulkan/nv2a_vulkan.h), cached on disk apart from Direct3D's. */
+static bool vulkan_shaders;
+/* Set while compile_shader_cached compiles, so the compile below does not
+ * go back to it. */
+static thread_local bool compiling_cached;
+static HRESULT compile_shader_cached(const char *source, size_t size, const char *name, const D3D_SHADER_MACRO *defines,
+                                     const char *entry, const char *profile, UINT flags,
+                                     Microsoft::WRL::ComPtr<ID3DBlob> &code, Microsoft::WRL::ComPtr<ID3DBlob> &errors,
+                                     bool compile = true);
+
 static HRESULT shader_compile(LPCVOID source, SIZE_T size, LPCSTR name, const D3D_SHADER_MACRO *defines,
                               ID3DInclude *include, LPCSTR entry, LPCSTR profile, UINT flags1, UINT flags2,
                               ID3DBlob **code, ID3DBlob **errors)
 {
+    if (vulkan_shaders) {
+        /* DXC is slower than FXC: the renderer's own shaders (present, clear,
+         * TAA...) come from the disk cache too, as the game's do. */
+        if (!compiling_cached && !include && !flags2) {
+            Microsoft::WRL::ComPtr<ID3DBlob> made, said;
+            HRESULT result = compile_shader_cached((const char *)source, size, name, defines, entry, profile, flags1,
+                                                   made, said, true);
+            if (code) *code = made.Detach();
+            if (errors) *errors = said.Detach();
+            return result;
+        }
+        return nv2a_vulkan_compile(source, size, name, defines, entry, profile, flags1, code, errors);
+    }
     static ShaderCompiler bundled;
     static std::once_flag once;
     std::call_once(once, []() {
@@ -59,8 +84,12 @@ static HRESULT shader_compile(LPCVOID source, SIZE_T size, LPCSTR name, const D3
         std::fprintf(stderr, "[GPU-D3D11] shader compiler: %s\n",
                      bundled ? "d3dcompiler_ms.dll beside the program" : "the system's d3dcompiler_47");
     });
-    return bundled ? bundled(source, size, name, defines, include, entry, profile, flags1, flags2, code, errors)
-                   : D3DCompile(source, size, name, defines, include, entry, profile, flags1, flags2, code, errors);
+    HRESULT result = bundled ? bundled(source, size, name, defines, include, entry, profile, flags1, flags2, code, errors)
+                             : D3DCompile(source, size, name, defines, include, entry, profile, flags1, flags2, code, errors);
+    /* RECOMP_SPIRV_CHECK=1: whether the Vulkan layer could take it too. */
+    if (SUCCEEDED(result) && code && *code && nv2a_vulkan_check_enabled())
+        nv2a_vulkan_check(source, size, name, defines, entry, profile, flags1, *code);
+    return result;
 }
 
 /* Clear the NV2A WC-flush/idle handshake bits the guest spins on (KickOff).
@@ -942,6 +971,7 @@ struct DynamicStream {
  * Without it every constant upload maps with DISCARD at offset 0. */
 static bool constant_no_overwrite;
 static bool d3d12_layer;   /* the device is the Direct3D 12 layer's (RECOMP_RENDERER=d3d12) */
+static bool vulkan_layer;  /* the device is the Vulkan layer's (RECOMP_RENDERER=vulkan) */
 /* constant_stream.generation when uploaded_constants was written. */
 static uint64_t constant_upload_generation;
 static std::array<DynamicStream,2> vertex_streams;
@@ -1551,7 +1581,7 @@ static void shader_key_mix(uint64_t key[2], const void *data, size_t size)
 
 static HRESULT compile_shader_cached(const char *source, size_t size, const char *name, const D3D_SHADER_MACRO *defines,
                                      const char *entry, const char *profile, UINT flags,
-                                     ComPtr<ID3DBlob> &code, ComPtr<ID3DBlob> &errors, bool compile = true)
+                                     ComPtr<ID3DBlob> &code, ComPtr<ID3DBlob> &errors, bool compile)
 {
     /* RECOMP_DEPTH_INTERP=screen: the pixel's z from a noperspective
      * interpolant, as before (see finish_pixel); for comparing. It goes in
@@ -1580,7 +1610,8 @@ static HRESULT compile_shader_cached(const char *source, size_t size, const char
             shader_key_mix(key, macro->Definition, std::strlen(macro->Definition));
         }
         wchar_t file[40];
-        swprintf(file, 40, L"\\%016llx%016llx.dxbc", (unsigned long long)key[0], (unsigned long long)key[1]);
+        swprintf(file, 40, vulkan_shaders ? L"\\%016llx%016llx.spv" : L"\\%016llx%016llx.dxbc",
+                 (unsigned long long)key[0], (unsigned long long)key[1]);
         path = directory + file;
         HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         if (handle != INVALID_HANDLE_VALUE) {
@@ -1589,14 +1620,20 @@ static HRESULT compile_shader_cached(const char *source, size_t size, const char
             bool loaded = GetFileSizeEx(handle, &length) && length.QuadPart > 0 && length.QuadPart < (64 << 20) &&
                           SUCCEEDED(D3DCreateBlob((SIZE_T)length.QuadPart, &code)) &&
                           ReadFile(handle, code->GetBufferPointer(), (DWORD)length.QuadPart, &read, nullptr) &&
-                          read == (DWORD)length.QuadPart && read >= 4 && !std::memcmp(code->GetBufferPointer(), "DXBC", 4);
+                          read == (DWORD)length.QuadPart && read >= 4 &&
+                          (vulkan_shaders ? nv2a_vulkan_is_spirv(code->GetBufferPointer(), read)
+                                          : !std::memcmp(code->GetBufferPointer(), "DXBC", 4));
             CloseHandle(handle);
+            if (loaded && !vulkan_shaders && nv2a_vulkan_check_enabled())
+                nv2a_vulkan_check(source, size, name, defines, entry, profile, flags, code.Get());
             if (loaded) { gpu_timing.shader_disk_hits++; return S_OK; }
             code.Reset();
         }
     }
     if (!compile) return E_PENDING;
+    compiling_cached = true;
     HRESULT result = shader_compile(source, size, name, defines, nullptr, entry, profile, flags, 0, &code, &errors);
+    compiling_cached = false;
     if (SUCCEEDED(result) && !path.empty()) {
         /* Written under a unique name and renamed into place, so a reader
          * (or a second compile of the same shader) never sees half a file. */
@@ -4243,7 +4280,8 @@ static bool presenter_ready(HWND window)
             presenter.flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     }
     description.Flags = presenter.flags;
-    result = nv2a_d3d12_is_device(device.Get())
+    result = vulkan_layer ? nv2a_vulkan_create_swap_chain(device.Get(), window, &description, &presenter.chain)
+             : nv2a_d3d12_is_device(device.Get())
                  ? nv2a_d3d12_create_swap_chain(device.Get(), factory.Get(), window, &description, &presenter.chain)
                  : factory->CreateSwapChainForHwnd(device.Get(), window, &description, nullptr, nullptr, &presenter.chain);
     if (FAILED(result)) return presenter_failed("swap chain", result);
@@ -6187,7 +6225,12 @@ static bool dlss_load()
     ULONGLONG started = GetTickCount64();
     bool ready = [&]() -> bool {
         /* On the Direct3D 12 renderer the bridge records DLSS on the layer's own
-         * list (nv2a_d3d12_access); on Direct3D 11 it has its own way. */
+         * list (nv2a_d3d12_access); on Direct3D 11 it has its own way. On
+         * Vulkan there is no bridge yet. */
+        if (vulkan_layer) {
+            std::fprintf(stderr, "[DLSS] not on the Vulkan renderer yet: using TAA\n");
+            return false;
+        }
         const Nv2aD3D12Access *layer = nv2a_d3d12_access(device.Get());
         wchar_t path[MAX_PATH] = {}, directory[MAX_PATH] = {};
         DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
@@ -7178,7 +7221,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     constants.control[0] = state->combiners.control & 255u; constants.control[1] = state->stage_program;
     constants.control[2] = state->alpha_enable; constants.misc[0] = state->alpha_reference;
     constants.control[3] = state->alpha_function |
-        (state->alpha_enable && msaa_samples > 1 && alpha_coverage_on.load(std::memory_order_relaxed) ? 0x10000u : 0u);
+        /* and its target's sample count from bit 17, for Vulkan's shaders (SPIR-V has no
+         * GetRenderTargetSampleCount; Direct3D's mask the bits off) */
+        (state->alpha_enable && msaa_samples > 1 && alpha_coverage_on.load(std::memory_order_relaxed)
+             ? 0x10000u | (std::min(msaa_samples, 31u) << 17) : 0u);
     constants.misc[1] = state->control0;
     constants.misc[2] = state->fixed_transform; constants.misc[3] = state->flat_shading;
     constants.final_input[0] = state->combiners.final_input[0]; constants.final_input[1] = state->combiners.final_input[1];
@@ -7741,9 +7787,11 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     /* On Direct3D 12 a game draw's new pipeline state is made in the
      * background, the draw skipped until then (as for its shaders above). */
     if (d3d12_layer) nv2a_d3d12_background_pipelines(device.Get(), 1);
+    if (vulkan_layer) nv2a_vulkan_background_pipelines(device.Get(), 1);
     if (state->indices) context->DrawIndexed(state->index_count, 0, 0);
     else context->Draw(count, 0);
     if (d3d12_layer) nv2a_d3d12_background_pipelines(device.Get(), 0);
+    if (vulkan_layer) nv2a_vulkan_background_pipelines(device.Get(), 0);
     end_profile_sample(profile);
     end_gpu_sample(sample);
     phase_timer.next_phase(gpu_timing.draw_bookkeeping);
@@ -7893,6 +7941,14 @@ extern "C" int nv2a_gpu_available(void)
             if (SUCCEEDED(result)) level = D3D_FEATURE_LEVEL_11_0;
             d3d12_layer = SUCCEEDED(result);
             std::fprintf(stderr, "[GPU-D3D11] Direct3D 12: %s\n", SUCCEEDED(result) ? "in use" : "unavailable, Direct3D 11");
+        }
+        /* RECOMP_RENDERER=vulkan: on Vulkan (vulkan/nv2a_vulkan.h), its shaders
+         * SPIR-V from DXC; Direct3D 11 if that fails. */
+        if (renderer && !_stricmp(renderer, "vulkan")) {
+            result = nv2a_vulkan_create_device(adapter.Get(), &device, &context);
+            if (SUCCEEDED(result)) level = D3D_FEATURE_LEVEL_11_0;
+            vulkan_layer = vulkan_shaders = SUCCEEDED(result);
+            std::fprintf(stderr, "[GPU-D3D11] Vulkan: %s\n", SUCCEEDED(result) ? "in use" : "unavailable, Direct3D 11");
         }
         if (FAILED(result) && adapter)
             result = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
