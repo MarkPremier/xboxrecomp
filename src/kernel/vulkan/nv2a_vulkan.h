@@ -32,6 +32,40 @@ HRESULT nv2a_vulkan_create_swap_chain(ID3D11Device *device, HWND window, const D
 /* As nv2a_d3d12_background_pipelines. */
 void nv2a_vulkan_background_pipelines(ID3D11Device *device, int on);
 
+/* For NVIDIA DLSS (dlss_bridge.dll, which declares the same structs: keep the
+ * two alike), as nv2a_d3d12_access: its work recorded in the renderer's own
+ * command buffer. Vulkan's handles and functions are passed as pointers, so
+ * that this header needs no Vulkan one; formats are VkFormat.
+ *   begin     the scene's textures (colour, depth, motion, then the output,
+ *             made with unordered access) ready for DLSS: every write to them
+ *             done, the inputs in SHADER_READ_ONLY_OPTIMAL and the output in
+ *             GENERAL, as NVIDIA asks; 0 if one cannot be used
+ *   list      the VkCommandBuffer recording now: ask again after `idle`,
+ *             which submits it
+ *   end       after recording: the textures as the layer keeps them, and its
+ *             own bindings set again
+ *   idle      the GPU done with everything recorded so far
+ * Each takes `self`. Null when `device` is not one of these. All on the
+ * renderer's thread but the handles, which any thread may use. */
+typedef struct Nv2aVulkanImage {
+    void *view, *image;
+    int format;
+    unsigned width, height;
+} Nv2aVulkanImage;
+typedef struct Nv2aVulkanAccess {
+    void *instance, *physical, *device;
+    void *get_instance_proc, *get_device_proc;
+    /* What the instance and the device were made with. */
+    const char *const *instance_extensions, *const *device_extensions;
+    unsigned instance_extension_count, device_extension_count;
+    void *self;
+    int (*begin)(void *self, ID3D11Resource *const textures[4], Nv2aVulkanImage images[4]);
+    void *(*list)(void *self);
+    void (*end)(void *self);
+    void (*idle)(void *self);
+} Nv2aVulkanAccess;
+const Nv2aVulkanAccess *nv2a_vulkan_access(ID3D11Device *device);
+
 /* HLSL to SPIR-V, the arguments D3DCompile's (`profile` vs_5_0, ps_5_0, gs_5_0
  * or cs_5_0; flags D3DCOMPILE_*). Registers become bindings of set 0:
  *   vertex b0-b2 -> 0-2, pixel b0-b2 -> 3-5, geometry b0 -> 6,

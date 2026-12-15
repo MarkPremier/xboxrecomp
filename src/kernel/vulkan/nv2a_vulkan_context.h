@@ -74,6 +74,9 @@ public:
     /* The gathered barrier recorded (outside rendering). */
     void FlushBarriers();
     void EndRendering();
+    /* Someone else recorded in the command buffer (DLSS): everything is bound
+     * again before the next draw. */
+    void Restore() { OnBegin(this); }
     void BackgroundPipelines(bool on) { background_ = on; }
     size_t pipeline_count() const { return pipelines_.size(); }
     /* Draws recorded, and skipped: no viewport or target, no pipeline (yet). */

@@ -50,6 +50,8 @@ bool LoadInstance(VkInstance instance)
     return all;
 }
 
+PFN_vkGetInstanceProcAddr InstanceProc() { return get_instance_proc; }
+
 bool LoadDevice(VkDevice device)
 {
     bool all = true;
@@ -492,6 +494,19 @@ static bool has_extension(const std::vector<VkExtensionProperties> &list, const 
     return false;
 }
 
+/* What NVIDIA DLSS asks of a Vulkan instance and device (dlss_bridge.dll
+ * checks it against NVIDIA's own list, and names anything missing). Asked for
+ * where the GPU has them, and on NVIDIA alone. */
+static const char *const k_dlss_instance_extensions[] = {
+    VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
+    VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME};
+static const char *const k_dlss_device_extensions[] = {
+    VK_NVX_BINARY_IMPORT_EXTENSION_NAME, VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME,
+    VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
+    "VK_KHR_external_memory_win32", VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME, "VK_KHR_external_semaphore_win32",
+    VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME};
+static const uint32_t kNvidia = 0x10DE;
+
 bool Engine::Init(IDXGIAdapter1 *adapter)
 {
     if (!LoadGlobal()) { std::fprintf(stderr, "[VULKAN] no vulkan-1.dll\n"); return false; }
@@ -505,12 +520,15 @@ bool Engine::Init(IDXGIAdapter1 *adapter)
     bool debug = std::getenv("RECOMP_VULKAN_DEBUG") != nullptr;
     uint32_t count = 0;
     vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
-    std::vector<VkExtensionProperties> instance_extensions(count);
-    vkEnumerateInstanceExtensionProperties(nullptr, &count, instance_extensions.data());
-    std::vector<const char *> extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+    std::vector<VkExtensionProperties> present(count);
+    vkEnumerateInstanceExtensionProperties(nullptr, &count, present.data());
+    std::vector<const char *> &extensions = instance_extensions;
+    extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+    for (const char *name : k_dlss_instance_extensions)
+        if (has_extension(present, name)) extensions.push_back(name);
     std::vector<const char *> layers;
     if (debug) {
-        if (has_extension(instance_extensions, VK_EXT_DEBUG_UTILS_EXTENSION_NAME))
+        if (has_extension(present, VK_EXT_DEBUG_UTILS_EXTENSION_NAME))
             extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         vkEnumerateInstanceLayerProperties(&count, nullptr);
         std::vector<VkLayerProperties> available(count);
@@ -616,7 +634,8 @@ bool Engine::CreateDevice()
     vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr);
     std::vector<VkExtensionProperties> available(count);
     vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, available.data());
-    std::vector<const char *> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+    std::vector<const char *> &extensions = device_extensions;
+    extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
     for (const char *name : extensions)
         if (!has_extension(available, name)) {
             std::fprintf(stderr, "[VULKAN] the GPU lacks %s\n", name);
@@ -643,6 +662,10 @@ bool Engine::CreateDevice()
     maintenance5 = maintenance5 && m5.maintenance5;
     if (custom_border) extensions.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     if (maintenance5) extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    bool nvidia = properties.vendorID == kNvidia;
+    if (nvidia)
+        for (const char *name : k_dlss_device_extensions)
+            if (has_extension(available, name)) extensions.push_back(name);
 
     /* What the renderer's Direct3D 11 use needs, as far as the GPU has it. */
     VkPhysicalDeviceFeatures have = features.features, on = {};
@@ -672,6 +695,20 @@ bool Engine::CreateDevice()
     e13.dynamicRendering = VK_TRUE;
     e13.synchronization2 = VK_TRUE;
     e13.maintenance4 = v13.maintenance4;
+    if (nvidia) {   /* DLSS's kernels */
+        features.features.shaderInt16 = have.shaderInt16;
+        features.features.shaderInt64 = have.shaderInt64;
+        features.features.shaderStorageImageReadWithoutFormat = have.shaderStorageImageReadWithoutFormat;
+        features.features.shaderStorageImageWriteWithoutFormat = have.shaderStorageImageWriteWithoutFormat;
+        e11.storageBuffer16BitAccess = v11.storageBuffer16BitAccess;
+        e12.bufferDeviceAddress = v12.bufferDeviceAddress;
+        e12.descriptorIndexing = v12.descriptorIndexing;
+        e12.shaderFloat16 = v12.shaderFloat16;
+        e12.shaderInt8 = v12.shaderInt8;
+        e12.storageBuffer8BitAccess = v12.storageBuffer8BitAccess;
+        e13.subgroupSizeControl = v13.subgroupSizeControl;
+        e13.computeFullSubgroups = v13.computeFullSubgroups;
+    }
     VkPhysicalDeviceCustomBorderColorFeaturesEXT e_border = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     e_border.customBorderColors = VK_TRUE;
     e_border.customBorderColorWithoutFormat = VK_TRUE;
@@ -1054,10 +1091,12 @@ static void retire_data(Device *device, ResourceData &data)
     if (data.pooled) engine.FreePooled(data.pool_slot);
     VkBuffer buffer = data.buffer, staging = data.staging_buffer;
     VkImage image = data.chain ? VK_NULL_HANDLE : data.image;
+    VkImageView view = data.dlss_view;
     Allocation memory = data.memory, staging_memory = data.staging_memory;
     std::vector<ResourceData::Chunk> chunks = data.chunks;
     if (!buffer && !staging && !image && chunks.empty()) return;
-    engine.Retire([&engine, buffer, staging, image, memory, staging_memory, chunks] {
+    engine.Retire([&engine, buffer, staging, image, view, memory, staging_memory, chunks] {
+        if (view) vkDestroyImageView(engine.device, view, nullptr);
         if (buffer) vkDestroyBuffer(engine.device, buffer, nullptr);
         if (staging) vkDestroyBuffer(engine.device, staging, nullptr);
         if (image) vkDestroyImage(engine.device, image, nullptr);
@@ -1405,7 +1444,77 @@ bool Device::Init(IDXGIAdapter1 *chosen)
     }
     if (!engine.Init(adapter.Get()) || !CreateLayouts()) return false;
     context = new Context(this);
+    access.instance = engine.instance;
+    access.physical = engine.physical;
+    access.device = engine.device;
+    access.get_instance_proc = (void *)InstanceProc();
+    access.get_device_proc = (void *)vkGetDeviceProcAddr;
+    access.instance_extensions = engine.instance_extensions.data();
+    access.device_extensions = engine.device_extensions.data();
+    access.instance_extension_count = (unsigned)engine.instance_extensions.size();
+    access.device_extension_count = (unsigned)engine.device_extensions.size();
+    access.self = this;
+    access.begin = [](void *self, ID3D11Resource *const textures[4], Nv2aVulkanImage images[4]) -> int {
+        return ((Device *)self)->DlssBegin(textures, images) ? 1 : 0;
+    };
+    access.list = [](void *self) -> void * { return ((Device *)self)->engine.cmd(); };
+    access.end = [](void *self) { ((Device *)self)->DlssEnd(); };
+    access.idle = [](void *self) { ((Device *)self)->engine.WaitIdle(); };
     return true;
+}
+
+bool Device::DlssBegin(ID3D11Resource *const textures[4], Nv2aVulkanImage images[4])
+{
+    for (int i = 0; i < 4; i++) {
+        Texture2D *texture = dynamic_cast<Texture2D *>(textures[i]);
+        if (!texture) return false;
+        ResourceData &data = texture->data;
+        if (!data.image || data.staging || data.chain || data.format.depth || data.samples != 1) return false;
+        if (i == 3 && !(texture->desc_.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) return false;
+        if (!data.dlss_view)
+            data.dlss_view = make_view(engine, data.image, VK_IMAGE_VIEW_TYPE_2D, data.format.format, kIdentity,
+                                       {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
+        if (!data.dlss_view) return false;
+        dlss_[i] = &data;
+        images[i] = {(void *)data.dlss_view, (void *)data.image, (int)data.format.format, data.width, data.height};
+    }
+    context->EndRendering();
+    context->FlushBarriers();
+    DlssBarriers(true);
+    return true;
+}
+
+void Device::DlssEnd()
+{
+    DlssBarriers(false);
+    for (ResourceData *&data : dlss_) {
+        if (data) data->use = kNone;   /* the barrier waited for everything */
+        data = nullptr;
+    }
+    context->Restore();
+}
+
+/* The DLSS textures from GENERAL, where the layer keeps every image, to the
+ * layouts NVIDIA asks for, or back. */
+void Device::DlssBarriers(bool to_dlss)
+{
+    VkImageMemoryBarrier2 barriers[4] = {};
+    for (int i = 0; i < 4; i++) {
+        VkImageLayout layout = i == 3 ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        barriers[i].srcStageMask = barriers[i].dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        barriers[i].srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        barriers[i].dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        barriers[i].oldLayout = to_dlss ? VK_IMAGE_LAYOUT_GENERAL : layout;
+        barriers[i].newLayout = to_dlss ? layout : VK_IMAGE_LAYOUT_GENERAL;
+        barriers[i].srcQueueFamilyIndex = barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barriers[i].image = dlss_[i]->image;
+        barriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    }
+    VkDependencyInfo dependency = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.imageMemoryBarrierCount = 4;
+    dependency.pImageMemoryBarriers = barriers;
+    vkCmdPipelineBarrier2(engine.cmd(), &dependency);
 }
 
 bool Device::CreateLayouts()
@@ -1930,6 +2039,12 @@ vkl::Device *nv2a_vulkan_device(ID3D11Device *device)
 }
 
 bool nv2a_vulkan_is_device(ID3D11Device *device) { return nv2a_vulkan_device(device) != nullptr; }
+
+const Nv2aVulkanAccess *nv2a_vulkan_access(ID3D11Device *device)
+{
+    vkl::Device *ours = nv2a_vulkan_device(device);
+    return ours ? &ours->access : nullptr;
+}
 
 void nv2a_vulkan_background_pipelines(ID3D11Device *device, int on)
 {

@@ -126,6 +126,7 @@ VKL_DEVICE(VKL_DECLARE)
 bool LoadGlobal();
 bool LoadInstance(VkInstance instance);
 bool LoadDevice(VkDevice device);
+PFN_vkGetInstanceProcAddr InstanceProc();
 const char *ResultName(VkResult result);
 
 }  // namespace vkl

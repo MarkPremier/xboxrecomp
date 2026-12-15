@@ -120,6 +120,8 @@ public:
     float max_anisotropy = 1.0f;
     std::string device_name;
     bool lost = false;
+    /* What the instance and the device were made with. */
+    std::vector<const char *> instance_extensions, device_extensions;
 
     VkCommandBuffer cmd() const { return cmd_; }
     /* What is recorded so far submitted, and a new command buffer begun. */
@@ -294,6 +296,8 @@ struct ResourceData {
     std::vector<bool> packed_dirty;
     /* A swap chain's back buffer. */
     class SwapChain *chain = nullptr;
+    /* All of it, for DLSS (Device::DlssBegin); made when first asked for. */
+    VkImageView dlss_view = VK_NULL_HANDLE;
 };
 
 class Buffer : public Child<StubID3D11Buffer> {
@@ -501,6 +505,8 @@ public:
     UINT max_latency = 3;
     VkDescriptorSetLayout graphics_set = VK_NULL_HANDLE, compute_set = VK_NULL_HANDLE;
     VkPipelineLayout graphics_layout = VK_NULL_HANDLE, compute_layout = VK_NULL_HANDLE;
+    /* The DLSS bridge's view of this device. */
+    Nv2aVulkanAccess access = {};
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override;
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
@@ -553,6 +559,10 @@ public:
                         UINT mips, UINT layers, UINT samples, UINT bind, UINT misc, D3D11_USAGE usage, UINT cpu_access,
                         const D3D11_SUBRESOURCE_DATA *initial);
 private:
+    bool DlssBegin(ID3D11Resource *const textures[4], Nv2aVulkanImage images[4]);
+    void DlssEnd();
+    void DlssBarriers(bool to_dlss);
+    ResourceData *dlss_[4] = {};
     bool CreateLayouts();
     std::atomic<ULONG> refs_{1};
 };

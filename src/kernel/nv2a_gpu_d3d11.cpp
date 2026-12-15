@@ -6130,6 +6130,8 @@ static bool taa_scene_surface(const Surface &surface)
 typedef int (*DlssInit)(ID3D11Device *, const wchar_t *);
 /* On the Direct3D 12 renderer: the bridge records DLSS on the layer's list. */
 typedef int (*DlssInitLayer)(ID3D11Device *, const wchar_t *, const Nv2aD3D12Access *);
+/* On the Vulkan renderer: in the layer's command buffer. */
+typedef int (*DlssInitVulkan)(ID3D11Device *, const wchar_t *, const Nv2aVulkanAccess *);
 typedef int (*DlssEvaluate)(ID3D11DeviceContext *, ID3D11Resource *, ID3D11Resource *, ID3D11Resource *,
                             ID3D11Resource *, unsigned, unsigned, float, float, float, float, int, float);
 typedef void (*DlssShutdown)(void);
@@ -6224,14 +6226,11 @@ static bool dlss_load()
 {
     ULONGLONG started = GetTickCount64();
     bool ready = [&]() -> bool {
-        /* On the Direct3D 12 renderer the bridge records DLSS on the layer's own
-         * list (nv2a_d3d12_access); on Direct3D 11 it has its own way. On
-         * Vulkan there is no bridge yet. */
-        if (vulkan_layer) {
-            std::fprintf(stderr, "[DLSS] not on the Vulkan renderer yet: using TAA\n");
-            return false;
-        }
+        /* On the Direct3D 12 and Vulkan renderers the bridge records DLSS on
+         * the layer's own list (nv2a_d3d12_access, nv2a_vulkan_access); on
+         * Direct3D 11 it has its own way. */
         const Nv2aD3D12Access *layer = nv2a_d3d12_access(device.Get());
+        const Nv2aVulkanAccess *vulkan = nv2a_vulkan_access(device.Get());
         wchar_t path[MAX_PATH] = {}, directory[MAX_PATH] = {};
         DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
         if (!length || length >= MAX_PATH) return false;
@@ -6246,13 +6245,16 @@ static bool dlss_load()
         }
         DlssInit init = (DlssInit)(void *)GetProcAddress(dlss.module, "dlss_bridge_init");
         DlssInitLayer init_layer = (DlssInitLayer)(void *)GetProcAddress(dlss.module, "dlss_bridge_init_layer");
+        DlssInitVulkan init_vulkan = (DlssInitVulkan)(void *)GetProcAddress(dlss.module, "dlss_bridge_init_vulkan");
         dlss.evaluate = (DlssEvaluate)(void *)GetProcAddress(dlss.module, "dlss_bridge_evaluate");
-        if (layer && !init_layer) {
-            std::fprintf(stderr, "[DLSS] this dlss_bridge.dll cannot run on the Direct3D 12 renderer: using TAA\n");
+        if ((layer && !init_layer) || (vulkan && !init_vulkan)) {
+            std::fprintf(stderr, "[DLSS] this dlss_bridge.dll cannot run on the %s renderer: using TAA\n",
+                         vulkan ? "Vulkan" : "Direct3D 12");
             dlss.evaluate = nullptr;
             return false;
         }
-        if (!dlss.evaluate || !(layer ? init_layer(device.Get(), directory, layer) : init && init(device.Get(), directory))) {
+        if (!dlss.evaluate || !(vulkan ? init_vulkan(device.Get(), directory, vulkan) :
+                                layer ? init_layer(device.Get(), directory, layer) : init && init(device.Get(), directory))) {
             std::fprintf(stderr, "[DLSS] unavailable: using TAA\n");
             dlss.evaluate = nullptr;
             return false;
