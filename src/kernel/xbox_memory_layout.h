@@ -216,6 +216,9 @@ int xbox_DmaBankOf(uint64_t physical);
 int xbox_ContigOwnsOffset(uint64_t physical);
 volatile uint32_t *xbox_Nv2aRegisterPointer(uint32_t offset, uint32_t bytes);
 void xbox_Nv2aAcknowledgeHandshakes(void);
+/* Set the vertical blank's pending bits (PCRTC_INTR, PMC_INTR) and keep them
+ * until the title acknowledges the blank. */
+void xbox_Nv2aRaiseVblank(void);
 int xbox_Nv2aNativeFencesEnabled(void);
 /* Guest software-method dispatcher: ECX=context, one stdcall parameter. */
 int xbox_Nv2aSoftwareMethodHandler(uint32_t routine, uint32_t context);

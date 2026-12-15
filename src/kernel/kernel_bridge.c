@@ -2385,10 +2385,6 @@ static int kernel_raise_interrupt(uint32_t vector)
  * the mode AvSetDisplayMode was given, which is recorded a few files away.
  */
 #define XBOX_NV2A_REG_BASE     0xFD000000u
-#define NV2A_PMC_INTR_0        0x00000100u
-#define NV2A_PMC_INTR_PCRTC    (1u << 24)
-#define NV2A_PCRTC_INTR_0      0x00600100u
-#define NV2A_PCRTC_INTR_VBLANK (1u << 0)
 #define NV2A_VECTOR            3u
 
 /* Vertical blanks raised so far, and when the next one is due (QPC ticks).
@@ -2521,8 +2517,7 @@ static void kernel_vblank_tick(void)
     if (!xbox_GetConnectedInterrupt(NV2A_VECTOR))
         return;
 
-    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0) |= NV2A_PCRTC_INTR_VBLANK;
-    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0)   |= NV2A_PMC_INTR_PCRTC;
+    xbox_Nv2aRaiseVblank();
 
     {
         static unsigned n;

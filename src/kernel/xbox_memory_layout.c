@@ -273,14 +273,97 @@ static const struct { uint32_t offset; uint32_t busy_mask; } NV2A_ACK[] = {
      * acknowledge, reads it back still pending, and recurses into a native
      * stack overflow.
      *
-     * Holding them at zero is correct rather than convenient: nothing here
-     * ever raises a GPU interrupt, so "none pending" is the truth. */
+     * Holding them at zero is correct rather than convenient: the only GPU
+     * interrupt raised here is the vertical blank, and that one stays pending
+     * until the title acknowledges it (xbox_Nv2aRaiseVblank, below). */
     { 0x000100, 0xFFFFFFFFu },  /* PMC_INTR_0    */
     { 0x001100, 0xFFFFFFFFu },  /* PBUS_INTR_0   */
     { 0x002100, 0xFFFFFFFFu },  /* PFIFO_INTR_0  */
     { 0x400100, 0xFFFFFFFFu },  /* PGRAPH_INTR   */
     { 0x600100, 0xFFFFFFFFu },  /* PCRTC_INTR_0  */
 };
+
+/* The vertical blank's pending bits, kept until the title has seen them.
+ *
+ * The title's interrupt routine only queues a DPC, and the DPC reads PMC_INTR
+ * to learn what happened. The table above cleared the bits in between: on
+ * every pass of the ack thread, which runs flat out while the GPU is idle, and
+ * at every packet while it is not. The DPC then found nothing pending and the
+ * blank was lost. At Turok Evolution's start, D3D waits for a blank before it
+ * sets the display mode, and waited for as many as it took for one to slip
+ * through: usually a tenth of a second on Direct3D, 0.3 to 4 s on Vulkan.
+ *
+ * So a blank is raised with a mark in PCRTC_INTR beside the hardware's bit 0.
+ * The title acknowledges by writing 1, which takes the mark out, and only then
+ * do both registers go back to zero, as on hardware. A title that has not
+ * acknowledged after BLANK_HOLD_MS loses the blank, as every title could
+ * before. RECOMP_VBLANK_HOLD=0: not held. */
+#define NV2A_PMC_INTR_OFFSET    0x000100u
+#define NV2A_PCRTC_INTR_OFFSET  0x600100u
+#define NV2A_PMC_INTR_PCRTC_BIT 0x01000000u
+#define NV2A_BLANK_BIT          0x00000001u
+#define NV2A_BLANK_MARK         0x40000000u
+#define BLANK_HOLD_MS           100u
+
+static volatile LONG g_blank_raised_at;   /* GetTickCount */
+
+static void nv2a_set_bits(volatile LONG *r, uint32_t clear, uint32_t set)
+{
+    LONG old;
+    do old = *r;
+    while (InterlockedCompareExchange(r, (LONG)(((uint32_t)old & ~clear) | set), old) != old);
+}
+
+void xbox_Nv2aRaiseVblank(void)
+{
+    static int hold = -1;
+    uint8_t *base = (uint8_t *)g_nv2a_memory;
+    if (hold < 0) {
+        const char *e = getenv("RECOMP_VBLANK_HOLD");
+        hold = !(e && *e == '0');
+    }
+    if (!base)
+        return;
+    g_blank_raised_at = (LONG)GetTickCount();
+    /* The mark before PMC_INTR: nv2a_ack_registers checks them the other way
+     * round, so one of the two always sees the other. */
+    nv2a_set_bits((volatile LONG *)(base + NV2A_PCRTC_INTR_OFFSET), 0,
+                  NV2A_BLANK_BIT | (hold ? NV2A_BLANK_MARK : 0u));
+    nv2a_set_bits((volatile LONG *)(base + NV2A_PMC_INTR_OFFSET), 0, NV2A_PMC_INTR_PCRTC_BIT);
+}
+
+static int nv2a_blank_held(uint32_t pcrtc_intr)
+{
+    return (pcrtc_intr & NV2A_BLANK_MARK) &&
+           GetTickCount() - (DWORD)g_blank_raised_at < BLANK_HOLD_MS;
+}
+
+/* Clear what the table above lists, except a blank still held. */
+static void nv2a_ack_registers(uint8_t *base)
+{
+    volatile LONG *pcrtc = (volatile LONG *)(base + NV2A_PCRTC_INTR_OFFSET);
+    volatile LONG *pmc = (volatile LONG *)(base + NV2A_PMC_INTR_OFFSET);
+    LONG blank = *pcrtc;
+    int held = nv2a_blank_held((uint32_t)blank);
+    size_t i;
+    for (i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++) {
+        volatile LONG *r = (volatile LONG *)(base + NV2A_ACK[i].offset);
+        uint32_t mask = NV2A_ACK[i].busy_mask;
+        if (r == pcrtc) {
+            /* Only the value looked at: one raised since is left alone. */
+            if (blank && !held)
+                InterlockedCompareExchange(pcrtc, 0, blank);
+            continue;
+        }
+        if (r == pmc && held)
+            mask &= ~NV2A_PMC_INTR_PCRTC_BIT;
+        if ((uint32_t)*r & mask)
+            nv2a_set_bits(r, mask, 0);
+    }
+    /* A blank raised while PMC_INTR was being cleared: pending again. */
+    if (!held && nv2a_blank_held((uint32_t)*pcrtc))
+        nv2a_set_bits(pmc, 0, NV2A_PMC_INTR_PCRTC_BIT);
+}
 
 /*
  * Bits that must always read as SET. The mirror image of the table above:
@@ -1157,11 +1240,7 @@ void xbox_Nv2aAcknowledgeHandshakes(void)
             }
         offsets_checked = 1;
     }
-    for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++) {
-        volatile uint32_t *r = (volatile uint32_t *)(base + NV2A_ACK[i].offset);
-        if (*r & NV2A_ACK[i].busy_mask)
-            *r &= ~NV2A_ACK[i].busy_mask;
-    }
+    nv2a_ack_registers(base);
 }
 
 volatile int g_ack_phase;   /* diagnostic: where the ack thread is, for the watchdog */
@@ -1197,13 +1276,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         if (regs[0x008704 / 4] & 1u)
             regs[0x008700 / 4] = 0;
         regs[0x008100 / 4] = 0;
-        for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++) {
-            volatile uint32_t *r =
-                (volatile uint32_t *)((char *)regs + NV2A_ACK[i].offset);
-            if (*r & NV2A_ACK[i].busy_mask) {
-                *r &= ~NV2A_ACK[i].busy_mask;
-            }
-        }
+        nv2a_ack_registers((uint8_t *)param);
         for (size_t i = 0; i < sizeof(NV2A_IDLE) / sizeof(NV2A_IDLE[0]); i++) {
             volatile uint32_t *r =
                 (volatile uint32_t *)((char *)regs + NV2A_IDLE[i].offset);
