@@ -124,6 +124,8 @@ VKL_DEVICE(VKL_DECLARE)
 
 /* vulkan-1.dll and its global functions; false when there is no Vulkan. */
 bool LoadGlobal();
+/* A swap chain is there: what was started early for it is let go. */
+void PresentationReady();
 bool LoadInstance(VkInstance instance);
 bool LoadDevice(VkDevice device);
 PFN_vkGetInstanceProcAddr InstanceProc();

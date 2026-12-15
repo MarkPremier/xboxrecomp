@@ -6,7 +6,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <d3d12.h>
 #include <intrin.h>
+#include <mutex>
+#include <thread>
 
 /* ── The loader ─────────────────────────────────────────────────────── */
 
@@ -2018,8 +2021,46 @@ template class Shader<StubID3D11ComputeShader>;
 
 /* ── The C entry points ─────────────────────────────────────────────── */
 
+/* NVIDIA's driver shows a Vulkan window through a Direct3D 12 device of its
+ * own, and starts Direct3D 12 for it inside the first vkCreateSwapchainKHR:
+ * 0.18 s (loading it, checking its driver's signatures) with the first frame
+ * waiting. A Direct3D 12 device made here, on a thread, while the Vulkan
+ * device is made and the title loads, has most of that done by then. It is
+ * let go once the swap chain is there. RECOMP_VULKAN_WARM=0: not made. */
+namespace vkl {
+
+static std::mutex warm_lock;
+static Microsoft::WRL::ComPtr<ID3D12Device> warm_device;
+static bool warm_over;
+
+static void WarmPresentation(IDXGIAdapter1 *adapter)
+{
+    DXGI_ADAPTER_DESC1 description = {};
+    const char *setting = std::getenv("RECOMP_VULKAN_WARM");
+    if (setting && *setting == '0') return;
+    if (!adapter || FAILED(adapter->GetDesc1(&description)) || description.VendorId != kNvidia) return;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> on(adapter);
+    std::thread([on] {
+        Microsoft::WRL::ComPtr<ID3D12Device> made;
+        if (FAILED(D3D12CreateDevice(on.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&made)))) return;
+        std::lock_guard<std::mutex> hold(warm_lock);
+        if (!warm_over) warm_device = made;
+    }).detach();
+}
+
+void PresentationReady()
+{
+    Microsoft::WRL::ComPtr<ID3D12Device> done;
+    std::lock_guard<std::mutex> hold(warm_lock);
+    warm_over = true;
+    done.Swap(warm_device);
+}
+
+}  // namespace vkl
+
 HRESULT nv2a_vulkan_create_device(IDXGIAdapter1 *adapter, ID3D11Device **device, ID3D11DeviceContext **context)
 {
+    vkl::WarmPresentation(adapter);
     vkl::Device *created = new vkl::Device();
     if (!created->Init(adapter)) {
         static_cast<ID3D11Device *>(created)->Release();

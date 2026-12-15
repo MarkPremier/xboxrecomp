@@ -124,6 +124,7 @@ bool SwapChain::Create(UINT width, UINT height, VkPresentModeKHR wanted)
     info.clipped = VK_TRUE;
     info.oldSwapchain = old;
     VkResult result = vkCreateSwapchainKHR(engine.device, &info, nullptr, &chain);
+    PresentationReady();
     if (old) vkDestroySwapchainKHR(engine.device, old, nullptr);
     if (result != VK_SUCCESS) {
         chain = VK_NULL_HANDLE;
