@@ -49,10 +49,16 @@ if(WIN32)
     # dxcompiler.dll ships beside the program (the Windows SDK's has no SPIR-V).
     set(XBOXRECOMP_DEPS_DIR "${XBOXRECOMP_SRC_DIR}/../../deps" CACHE PATH
         "Where Vulkan-Headers (Khronos, v1.4.304) and dxc (DirectXShaderCompiler v1.8.2505.1 release) are")
-    target_sources(xbox_kernel PRIVATE vulkan/nv2a_vulkan_shader.cpp vulkan/nv2a_vulkan_device.cpp
-        vulkan/nv2a_vulkan_context.cpp vulkan/nv2a_vulkan_swapchain.cpp)
-    target_include_directories(xbox_kernel PRIVATE "${XBOXRECOMP_DEPS_DIR}/Vulkan-Headers/include"
-        "${XBOXRECOMP_DEPS_DIR}/dxc/inc")
+    if(EXISTS "${XBOXRECOMP_DEPS_DIR}/Vulkan-Headers/include/vulkan/vulkan.h" AND
+       EXISTS "${XBOXRECOMP_DEPS_DIR}/dxc/inc/dxcapi.h")
+        target_sources(xbox_kernel PRIVATE vulkan/nv2a_vulkan_shader.cpp vulkan/nv2a_vulkan_device.cpp
+            vulkan/nv2a_vulkan_context.cpp vulkan/nv2a_vulkan_swapchain.cpp)
+        target_include_directories(xbox_kernel PRIVATE "${XBOXRECOMP_DEPS_DIR}/Vulkan-Headers/include"
+            "${XBOXRECOMP_DEPS_DIR}/dxc/inc")
+    else()
+        target_sources(xbox_kernel PRIVATE vulkan/nv2a_vulkan_none.cpp)
+        message(STATUS "Vulkan-Headers or dxc not found under ${XBOXRECOMP_DEPS_DIR}: built without the Vulkan renderer")
+    endif()
     target_compile_features(xbox_kernel PRIVATE cxx_std_17)
     target_link_libraries(xbox_kernel PRIVATE d3d11 d3d12 dxgi d3dcompiler)
     # platform is an INTERFACE target on Windows: it contributes the src/

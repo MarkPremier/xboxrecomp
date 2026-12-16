@@ -2060,6 +2060,7 @@ void PresentationReady()
 
 HRESULT nv2a_vulkan_create_device(IDXGIAdapter1 *adapter, ID3D11Device **device, ID3D11DeviceContext **context)
 {
+    if (!nv2a_vulkan_compiler_present()) return E_FAIL;
     vkl::WarmPresentation(adapter);
     vkl::Device *created = new vkl::Device();
     if (!created->Init(adapter)) {

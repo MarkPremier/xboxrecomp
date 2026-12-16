@@ -76,6 +76,10 @@ HRESULT nv2a_vulkan_compile(const void *source, size_t size, const char *name, c
                             const char *entry, const char *profile, unsigned flags, ID3DBlob **code,
                             ID3DBlob **errors);
 
+/* Whether DXC is there to make them: without it nv2a_vulkan_create_device fails,
+ * and the renderer starts on Direct3D 11. */
+bool nv2a_vulkan_compiler_present();
+
 /* Whether `code` is SPIR-V (rather than Direct3D bytecode). */
 bool nv2a_vulkan_is_spirv(const void *code, size_t size);
 

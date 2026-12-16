@@ -279,6 +279,8 @@ HRESULT compile_words(const void *source, size_t size, const char *name, const D
 
 }  // namespace
 
+bool nv2a_vulkan_compiler_present() { return dxc_create() != nullptr; }
+
 HRESULT nv2a_vulkan_compile(const void *source, size_t size, const char *name, const D3D_SHADER_MACRO *defines,
                             const char *entry, const char *profile, unsigned flags, ID3DBlob **code, ID3DBlob **errors)
 {
