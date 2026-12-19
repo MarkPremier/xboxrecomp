@@ -730,6 +730,12 @@ static std::atomic<int> pending_msaa{-1};
 
 static float wide_factor = 1.0f;
 static std::atomic<float> pending_wide_factor{-1.0f};
+/* Fill (nv2a_gpu_set_wide_fill): a 3D draw keeps its 4:3 view across the
+ * wider target and has the y row of its projection multiplied by the factor
+ * instead, so the view fills the width and loses some of its top and bottom
+ * rather than showing more at the sides -- for a scene built to end just
+ * past 4:3's edges, such as a menu's stage. */
+static std::atomic<bool> wide_fill{false};
 static bool wide_frames = true;             /* this frame's targets are wide */
 static unsigned frames_without_3d, screen_3d_draws;
 
@@ -3263,6 +3269,13 @@ extern "C" void nv2a_gpu_set_render_scale(float scale)
 extern "C" void nv2a_gpu_set_wide_factor(float factor)
 {
     pending_wide_factor.store(factor >= 1.0f && factor <= 4.0f ? factor : 1.0f);
+}
+
+/* 3D draws fill the wider screen by cropping their top and bottom (1) or
+ * see more at the sides (0, Hor+). From the next draw; any thread. */
+extern "C" void nv2a_gpu_set_wide_fill(int fill)
+{
+    wide_fill.store(fill != 0);
 }
 
 static void readback_failed(const char *kind, HRESULT result, const char *operation = "map")
@@ -7314,7 +7327,9 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     }
     bool squeeze_2d = false;
     if (widened > 1.001f) {
-        if (projection >= 0)
+        if (projection >= 0 && wide_fill.load(std::memory_order_relaxed))
+            for (int component = 0; component < 4; component++) constants.vertex_constants[projection + 1][component] *= widened;
+        else if (projection >= 0)
             for (int component = 0; component < 4; component++) constants.vertex_constants[projection][component] /= widened;
         else if (!nv2a_pb_exec_batch_spans(constants.viewport[0])) {
             constants.viewport[3] = 1.0f / widened;
