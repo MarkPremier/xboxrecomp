@@ -132,8 +132,22 @@ private:
     VkExtent2D render_extent_ = {};
     VkImageView render_views_[8] = {}, render_depth_ = VK_NULL_HANDLE;
     VkPipeline bound_pipeline_ = VK_NULL_HANDLE;
-    uint64_t pushed_hash_ = 0;
-    bool pushed_valid_ = false;
+    /* The pipeline for what is bound, found again only once something in its
+     * key changed. */
+    bool pipeline_dirty_ = true;
+    VkPipeline current_pipeline_ = VK_NULL_HANDLE;
+    /* The descriptors: images and samplers made again only when their
+     * bindings change; all pushed when any differs from the last push. */
+    bool views_dirty_ = true, samplers_dirty_ = true, pushed_valid_ = false;
+    VkDescriptorImageInfo images_[12] = {}, sampler_infos_[4] = {};
+    VkDescriptorBufferInfo pushed_buffers_[7] = {};
+    /* The vertex and index buffers the command buffer has. */
+    struct Sent {
+        bool valid = false;
+        VkBuffer vertices = VK_NULL_HANDLE, indices = VK_NULL_HANDLE;
+        VkDeviceSize vertex_offset = 0, vertex_stride = 0, index_offset = 0;
+        VkIndexType index_type = VK_INDEX_TYPE_UINT16;
+    } sent_;
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
     std::unordered_set<uint64_t> pipelines_pending_;
     bool background_ = false;

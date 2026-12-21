@@ -347,17 +347,23 @@ protected:
 
 ResourceData *DataOf(ID3D11Resource *resource);
 bool RenameDynamic(Engine &engine, ResourceData &data);
+uint64_t HashBytes(const void *data, size_t size, uint64_t seed = 0xCBF29CE484222325ull);
 
 template <class Stub, class Desc> class View : public Child<Stub> {
 public:
-    View(Device *device, ID3D11Resource *resource, const Desc &desc) : Child<Stub>(device), resource_(resource), desc_(desc) {}
+    View(Device *device, ID3D11Resource *resource, const Desc &desc)
+        : Child<Stub>(device), resource_(resource), desc_(desc), data_(DataOf(resource)) {}
     void STDMETHODCALLTYPE GetResource(ID3D11Resource **out) override { *out = resource_.Get(); resource_->AddRef(); }
     void STDMETHODCALLTYPE GetDesc(Desc *out) override { *out = desc_; }
     ID3D11Resource *resource() const { return resource_.Get(); }
     const Desc &desc() const { return desc_; }
+    /* DataOf(resource()), found once (a draw asks for a dozen); a back
+     * buffer's still brought up to the image to draw now. */
+    ResourceData *data() { return data_ && data_->chain ? DataOf(resource_.Get()) : data_; }
 protected:
     ComPtr<ID3D11Resource> resource_;
     Desc desc_;
+    ResourceData *data_;
 };
 
 class ShaderResourceView : public View<StubID3D11ShaderResourceView, D3D11_SHADER_RESOURCE_VIEW_DESC> {
@@ -408,11 +414,13 @@ protected:
 
 template <class Stub, class Desc> class StateObject : public Child<Stub> {
 public:
-    StateObject(Device *device, const Desc &desc) : Child<Stub>(device), desc_(desc) {}
+    StateObject(Device *device, const Desc &desc) : Child<Stub>(device), desc_(desc), hash(HashBytes(&desc, sizeof desc)) {}
     void STDMETHODCALLTYPE GetDesc(Desc *out) override { *out = desc_; }
     const Desc &desc() const { return desc_; }
 protected:
     Desc desc_;
+public:
+    uint64_t hash;   /* of the description, for pipeline keys */
 };
 
 class BlendState : public StateObject<StubID3D11BlendState, D3D11_BLEND_DESC> {
@@ -429,7 +437,13 @@ protected:
 };
 class RasterizerState : public StateObject<StubID3D11RasterizerState, D3D11_RASTERIZER_DESC> {
 public:
-    using StateObject::StateObject;
+    /* Its hash leaves out the scissor test, which is set per draw. */
+    RasterizerState(Device *device, const D3D11_RASTERIZER_DESC &desc) : StateObject(device, desc)
+    {
+        D3D11_RASTERIZER_DESC keyed = desc;
+        keyed.ScissorEnable = FALSE;
+        hash = HashBytes(&keyed, sizeof keyed);
+    }
 protected:
     bool Implements(REFIID iid) const override { return iid == __uuidof(ID3D11RasterizerState); }
 };
@@ -608,7 +622,6 @@ private:
 };
 
 /* Helpers */
-uint64_t HashBytes(const void *data, size_t size, uint64_t seed = 0xCBF29CE484222325ull);
 extern bool g_trace;
 extern std::atomic<int64_t> g_live_children;
 struct LiveKind {

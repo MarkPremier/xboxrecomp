@@ -36,6 +36,7 @@ void Context::OnBegin(void *self)
     c->targets_dirty_ = c->viewports_dirty_ = c->dynamic_dirty_ = true;
     c->bound_pipeline_ = VK_NULL_HANDLE;
     c->pushed_valid_ = false;
+    c->sent_.valid = false;
 }
 
 HRESULT Context::QueryInterface(REFIID iid, void **out)
@@ -103,25 +104,41 @@ void Context::EndRendering()
 
 /* ── State ──────────────────────────────────────────────────────────── */
 
-void Context::VSSetShader(ID3D11VertexShader *shader, ID3D11ClassInstance *const *, UINT) { vs_ = shader; }
-void Context::PSSetShader(ID3D11PixelShader *shader, ID3D11ClassInstance *const *, UINT) { ps_ = shader; }
-void Context::GSSetShader(ID3D11GeometryShader *shader, ID3D11ClassInstance *const *, UINT) { gs_ = shader; }
-void Context::CSSetShader(ID3D11ComputeShader *shader, ID3D11ClassInstance *const *, UINT) { cs_ = shader; }
-void Context::IASetInputLayout(ID3D11InputLayout *layout) { layout_ = layout; }
-void Context::IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY topology) { topology_ = topology; }
+/* The renderer sets every piece of state before each draw, mostly to what it
+ * was: a setter takes a reference, and marks what depends on it as changed,
+ * only when the value is new. */
+template <class T, class U> static bool change(ComPtr<T> &slot, U *value)
+{
+    if (slot.Get() == value) return false;
+    slot = value;
+    return true;
+}
+
+void Context::VSSetShader(ID3D11VertexShader *shader, ID3D11ClassInstance *const *, UINT)
+{ if (change(vs_, shader)) pipeline_dirty_ = true; }
+void Context::PSSetShader(ID3D11PixelShader *shader, ID3D11ClassInstance *const *, UINT)
+{ if (change(ps_, shader)) pipeline_dirty_ = true; }
+void Context::GSSetShader(ID3D11GeometryShader *shader, ID3D11ClassInstance *const *, UINT)
+{ if (change(gs_, shader)) pipeline_dirty_ = true; }
+void Context::CSSetShader(ID3D11ComputeShader *shader, ID3D11ClassInstance *const *, UINT) { change(cs_, shader); }
+void Context::IASetInputLayout(ID3D11InputLayout *layout) { if (change(layout_, layout)) pipeline_dirty_ = true; }
+void Context::IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY topology)
+{
+    if (topology != topology_) { topology_ = topology; pipeline_dirty_ = true; }
+}
 
 void Context::IASetVertexBuffers(UINT start, UINT count, ID3D11Buffer *const *buffers, const UINT *strides,
                                  const UINT *offsets)
 {
     if (start != 0 || !count) return;   /* the renderer uses slot 0 alone */
-    vertex_buffer_ = buffers[0];
+    change(vertex_buffer_, buffers[0]);
     vertex_stride_ = strides ? strides[0] : 0;
     vertex_offset_ = offsets ? offsets[0] : 0;
 }
 
 void Context::IASetIndexBuffer(ID3D11Buffer *buffer, DXGI_FORMAT format, UINT offset)
 {
-    index_buffer_ = buffer;
+    change(index_buffer_, buffer);
     index_format_ = format;
     index_offset_ = offset;
 }
@@ -130,7 +147,7 @@ static void set_constants(Context::ConstantSlot *slots, UINT capacity, UINT star
                           ID3D11Buffer *const *buffers, const UINT *first, const UINT *number)
 {
     for (UINT i = 0; i < count && start + i < capacity; i++) {
-        slots[start + i].buffer = buffers ? buffers[i] : nullptr;
+        change(slots[start + i].buffer, buffers ? buffers[i] : nullptr);
         slots[start + i].first = first ? first[i] : 0;
         slots[start + i].count = number ? number[i] : 0;
     }
@@ -161,21 +178,27 @@ bool Context::BoundAsTarget(ID3D11Resource *resource) const
 void Context::ForgetShaderResource(ID3D11Resource *resource)
 {
     for (auto &view : views_)
-        if (view && static_cast<ShaderResourceView *>(view.Get())->resource() == resource) view = nullptr;
+        if (view && static_cast<ShaderResourceView *>(view.Get())->resource() == resource) {
+            view = nullptr;
+            views_dirty_ = true;
+        }
 }
 
 void Context::PSSetShaderResources(UINT start, UINT count, ID3D11ShaderResourceView *const *views)
 {
     for (UINT i = 0; i < count && start + i < 12; i++) {
         ID3D11ShaderResourceView *view = views ? views[i] : nullptr;
+        /* One bound already is not a target (binding a target unbinds it). */
+        if (views_[start + i].Get() == view) continue;
         if (view && BoundAsTarget(static_cast<ShaderResourceView *>(view)->resource())) view = nullptr;
-        views_[start + i] = view;
+        if (change(views_[start + i], view)) views_dirty_ = true;
     }
 }
 
 void Context::PSSetSamplers(UINT start, UINT count, ID3D11SamplerState *const *samplers)
 {
-    for (UINT i = 0; i < count && start + i < 4; i++) samplers_[start + i] = samplers ? samplers[i] : nullptr;
+    for (UINT i = 0; i < count && start + i < 4; i++)
+        if (change(samplers_[start + i], samplers ? samplers[i] : nullptr)) samplers_dirty_ = true;
 }
 
 void Context::CSSetUnorderedAccessViews(UINT start, UINT count, ID3D11UnorderedAccessView *const *views, const UINT *)
@@ -185,9 +208,16 @@ void Context::CSSetUnorderedAccessViews(UINT start, UINT count, ID3D11UnorderedA
 
 void Context::OMSetRenderTargets(UINT count, ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth)
 {
-    for (UINT i = 0; i < 8; i++) targets_[i] = i < count && targets ? targets[i] : nullptr;
+    /* The same again: rendering goes on (their shader resources were
+     * unbound when they were bound). */
+    bool same = std::min(count, 8u) == target_count_ && depth == depth_.Get();
+    for (UINT i = 0; i < 8 && same; i++)
+        same = targets_[i].Get() == (i < count && targets ? targets[i] : nullptr);
+    if (same) return;
+    pipeline_dirty_ = true;
+    for (UINT i = 0; i < 8; i++) change(targets_[i], i < count && targets ? targets[i] : nullptr);
     target_count_ = std::min(count, 8u);
-    depth_ = depth;
+    change(depth_, depth);
     for (UINT i = 0; i < target_count_; i++)
         if (targets_[i]) ForgetShaderResource(static_cast<RenderTargetView *>(targets_[i].Get())->resource());
     if (depth_) ForgetShaderResource(static_cast<DepthStencilView *>(depth_.Get())->resource());
@@ -196,32 +226,43 @@ void Context::OMSetRenderTargets(UINT count, ID3D11RenderTargetView *const *targ
 
 void Context::OMSetBlendState(ID3D11BlendState *state, const FLOAT factor[4], UINT mask)
 {
-    blend_ = state;
-    if (factor) std::memcpy(blend_factor_, factor, sizeof blend_factor_);
-    else for (float &f : blend_factor_) f = 1.0f;
-    sample_mask_ = mask;
-    dynamic_dirty_ = true;
+    if (change(blend_, state)) pipeline_dirty_ = true;
+    FLOAT wanted[4] = {1, 1, 1, 1};
+    if (factor) std::memcpy(wanted, factor, sizeof wanted);
+    if (std::memcmp(wanted, blend_factor_, sizeof wanted)) {
+        std::memcpy(blend_factor_, wanted, sizeof wanted);
+        dynamic_dirty_ = true;
+    }
+    if (mask != sample_mask_) { sample_mask_ = mask; pipeline_dirty_ = true; }
 }
 
 void Context::OMSetDepthStencilState(ID3D11DepthStencilState *state, UINT reference)
 {
-    depth_state_ = state;
-    stencil_ref_ = reference;
-    dynamic_dirty_ = true;
+    if (change(depth_state_, state)) pipeline_dirty_ = true;
+    if (reference != stencil_ref_) { stencil_ref_ = reference; dynamic_dirty_ = true; }
 }
 
-void Context::RSSetState(ID3D11RasterizerState *state) { raster_ = state; viewports_dirty_ = true; }
+void Context::RSSetState(ID3D11RasterizerState *state)
+{
+    if (!change(raster_, state)) return;
+    pipeline_dirty_ = true;
+    viewports_dirty_ = true;   /* the scissor test may have changed */
+}
 
 void Context::RSSetViewports(UINT count, const D3D11_VIEWPORT *viewports)
 {
-    viewport_count_ = count ? 1 : 0;   /* the renderer uses one */
+    UINT wanted = count ? 1 : 0;   /* the renderer uses one */
+    if (wanted == viewport_count_ && (!count || !std::memcmp(&viewport_, viewports, sizeof viewport_))) return;
+    viewport_count_ = wanted;
     if (count) viewport_ = viewports[0];
     viewports_dirty_ = true;
 }
 
 void Context::RSSetScissorRects(UINT count, const D3D11_RECT *rects)
 {
-    scissor_count_ = count ? 1 : 0;
+    UINT wanted = count ? 1 : 0;
+    if (wanted == scissor_count_ && (!count || !std::memcmp(&scissor_, rects, sizeof scissor_))) return;
+    scissor_count_ = wanted;
     if (count) scissor_ = rects[0];
     viewports_dirty_ = true;
 }
@@ -239,7 +280,10 @@ void Context::ClearState()
     for (auto &t : targets_) t = nullptr;
     uav_ = nullptr; depth_ = nullptr; blend_ = nullptr; depth_state_ = nullptr; raster_ = nullptr;
     target_count_ = viewport_count_ = scissor_count_ = 0;
+    topology_ = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     targets_dirty_ = viewports_dirty_ = dynamic_dirty_ = true;
+    pipeline_dirty_ = views_dirty_ = samplers_dirty_ = true;
+    pushed_valid_ = false;
 }
 
 /* ── Pipelines ──────────────────────────────────────────────────────── */
@@ -447,18 +491,25 @@ VkPipeline Context::Pipeline()
         VkFormat formats[8], depth_format;
     } key;
     std::memset(&key, 0, sizeof key);
-    D3D11_BLEND_DESC blend = blend_ ? static_cast<BlendState *>(blend_.Get())->desc() : default_blend();
-    D3D11_RASTERIZER_DESC raster = raster_ ? static_cast<RasterizerState *>(raster_.Get())->desc() : default_raster();
-    D3D11_DEPTH_STENCIL_DESC depth = depth_state_ ? static_cast<DepthStencilState *>(depth_state_.Get())->desc()
-                                                  : default_depth();
-    raster.ScissorEnable = FALSE;
+    static const D3D11_BLEND_DESC blend_default = default_blend();
+    static const D3D11_RASTERIZER_DESC raster_default = default_raster();
+    static const D3D11_DEPTH_STENCIL_DESC depth_default = default_depth();
+    static const uint64_t blend_default_hash = HashBytes(&blend_default, sizeof blend_default);
+    static const uint64_t raster_default_hash = HashBytes(&raster_default, sizeof raster_default);
+    static const uint64_t depth_default_hash = HashBytes(&depth_default, sizeof depth_default);
+    BlendState *blend_state = static_cast<BlendState *>(blend_.Get());
+    RasterizerState *raster_state = static_cast<RasterizerState *>(raster_.Get());
+    DepthStencilState *depth_stencil = static_cast<DepthStencilState *>(depth_state_.Get());
+    const D3D11_BLEND_DESC &blend = blend_state ? blend_state->desc() : blend_default;
+    const D3D11_RASTERIZER_DESC &raster = raster_state ? raster_state->desc() : raster_default;
+    const D3D11_DEPTH_STENCIL_DESC &depth = depth_stencil ? depth_stencil->desc() : depth_default;
     key.vs = vs->id;
     key.ps = ps_ ? static_cast<PixelShader *>(ps_.Get())->id : 0;
     key.gs = gs_ ? static_cast<GeometryShader *>(gs_.Get())->id : 0;
     key.layout = layout_ ? static_cast<InputLayout *>(layout_.Get())->id : 0;
-    key.blend = HashBytes(&blend, sizeof blend);
-    key.raster = HashBytes(&raster, sizeof raster);
-    key.depth = HashBytes(&depth, sizeof depth);
+    key.blend = blend_state ? blend_state->hash : blend_default_hash;
+    key.raster = raster_state ? raster_state->hash : raster_default_hash;   /* without the scissor test */
+    key.depth = depth_stencil ? depth_stencil->hash : depth_default_hash;
     key.mask = sample_mask_;
     key.topology = (UINT)topology;
     key.samples = 1;
@@ -658,23 +709,29 @@ static VkDescriptorBufferInfo constants_info(const Context::ConstantSlot &slot, 
 
 void Context::PushDescriptors()
 {
+    /* A buffer's place is found each draw: a dynamic one moves when mapped. */
     VkDescriptorBufferInfo buffers[7];
     for (int i = 0; i < 3; i++) buffers[i] = constants_info(vs_constants_[i], engine);
     for (int i = 0; i < 3; i++) buffers[3 + i] = constants_info(ps_constants_[i], engine);
     buffers[6] = constants_info(gs_constants_[0], engine);
-    VkDescriptorImageInfo images[12], samplers[4];
-    for (int i = 0; i < 12; i++) {
-        ShaderResourceView *view = static_cast<ShaderResourceView *>(views_[i].Get());
-        images[i] = {VK_NULL_HANDLE, view && view->view ? view->view : engine.null_views[i], VK_IMAGE_LAYOUT_GENERAL};
+    bool changed = !pushed_valid_ || views_dirty_ || samplers_dirty_;
+    if (views_dirty_) {
+        for (int i = 0; i < 12; i++) {
+            ShaderResourceView *view = static_cast<ShaderResourceView *>(views_[i].Get());
+            images_[i] = {VK_NULL_HANDLE, view && view->view ? view->view : engine.null_views[i], VK_IMAGE_LAYOUT_GENERAL};
+        }
+        views_dirty_ = false;
     }
-    for (int i = 0; i < 4; i++) {
-        SamplerState *s = static_cast<SamplerState *>(samplers_[i].Get());
-        samplers[i] = {s && s->sampler ? s->sampler : engine.default_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    if (samplers_dirty_) {
+        for (int i = 0; i < 4; i++) {
+            SamplerState *s = static_cast<SamplerState *>(samplers_[i].Get());
+            sampler_infos_[i] = {s && s->sampler ? s->sampler : engine.default_sampler, VK_NULL_HANDLE,
+                                 VK_IMAGE_LAYOUT_UNDEFINED};
+        }
+        samplers_dirty_ = false;
     }
-    uint64_t hash = HashBytes(buffers, sizeof buffers);
-    hash = HashBytes(images, sizeof images, hash);
-    hash = HashBytes(samplers, sizeof samplers, hash);
-    if (pushed_valid_ && hash == pushed_hash_) return;
+    if (!changed && !std::memcmp(buffers, pushed_buffers_, sizeof buffers)) return;
+    VkDescriptorImageInfo *images = images_, *samplers = sampler_infos_;
     VkWriteDescriptorSet writes[3] = {};
     for (auto &w : writes) w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].dstBinding = 0;
@@ -690,7 +747,7 @@ void Context::PushDescriptors()
     writes[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     writes[2].pImageInfo = samplers;
     vkCmdPushDescriptorSetKHR(engine.cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, device->graphics_layout, 0, 3, writes);
-    pushed_hash_ = hash;
+    std::memcpy(pushed_buffers_, buffers, sizeof buffers);
     pushed_valid_ = true;
 }
 
@@ -701,10 +758,10 @@ bool Context::PrepareDraw()
         return false;
     }
     for (UINT i = 0; i < target_count_; i++)
-        if (targets_[i]) Transition(DataOf(static_cast<RenderTargetView *>(targets_[i].Get())->resource()), kColor);
-    if (depth_) Transition(DataOf(static_cast<DepthStencilView *>(depth_.Get())->resource()), kDepth);
+        if (targets_[i]) Transition(static_cast<RenderTargetView *>(targets_[i].Get())->data(), kColor);
+    if (depth_) Transition(static_cast<DepthStencilView *>(depth_.Get())->data(), kDepth);
     for (auto &view : views_)
-        if (view) Transition(DataOf(static_cast<ShaderResourceView *>(view.Get())->resource()), kRead);
+        if (view) Transition(static_cast<ShaderResourceView *>(view.Get())->data(), kRead);
     if (vertex_buffer_) Transition(&static_cast<Buffer *>(vertex_buffer_.Get())->data, kRead);
     if (index_buffer_) Transition(&static_cast<Buffer *>(index_buffer_.Get())->data, kRead);
     for (auto *slots : {vs_constants_, ps_constants_})
@@ -712,7 +769,11 @@ bool Context::PrepareDraw()
             if (slots[i].buffer) Transition(&static_cast<Buffer *>(slots[i].buffer.Get())->data, kRead);
     if (gs_constants_[0].buffer) Transition(&static_cast<Buffer *>(gs_constants_[0].buffer.Get())->data, kRead);
 
-    VkPipeline pipeline = Pipeline();
+    if (pipeline_dirty_ || !current_pipeline_) {
+        current_pipeline_ = Pipeline();
+        pipeline_dirty_ = false;
+    }
+    VkPipeline pipeline = current_pipeline_;
     if (!pipeline) { skipped_pipeline++; return false; }
     draws++;
     FlushBarriers();
@@ -743,25 +804,36 @@ bool Context::PrepareDraw()
         dynamic_dirty_ = false;
     }
     PushDescriptors();
+    /* The buffers, when they differ from what the command buffer has (a
+     * dynamic one's place found each draw). */
+    const bool fresh = !sent_.valid;
+    VkBuffer vertices = VK_NULL_HANDLE;
+    VkDeviceSize vertex_offset = 0, vertex_stride = 0;
     if (vertex_buffer_) {
-        Buffer *buffer = static_cast<Buffer *>(vertex_buffer_.Get());
-        VkDeviceSize offset = 0;
-        VkBuffer handle = buffer->Handle(offset);
-        offset += vertex_offset_;
-        VkDeviceSize stride = vertex_stride_;
-        if (handle) vkCmdBindVertexBuffers2(cmd, 0, 1, &handle, &offset, nullptr, &stride);
-    } else if (layout_) {
-        VkDeviceSize zero = 0, stride = 0;
-        vkCmdBindVertexBuffers2(cmd, 0, 1, &engine.zero_buffer, &zero, nullptr, &stride);
+        vertices = static_cast<Buffer *>(vertex_buffer_.Get())->Handle(vertex_offset);
+        vertex_offset += vertex_offset_;
+        vertex_stride = vertex_stride_;
+    } else if (layout_) vertices = engine.zero_buffer;
+    if (vertices && (fresh || vertices != sent_.vertices || vertex_offset != sent_.vertex_offset ||
+                     vertex_stride != sent_.vertex_stride)) {
+        vkCmdBindVertexBuffers2(cmd, 0, 1, &vertices, &vertex_offset, nullptr, &vertex_stride);
+        sent_.vertices = vertices;
+        sent_.vertex_offset = vertex_offset;
+        sent_.vertex_stride = vertex_stride;
     }
     if (index_buffer_) {
-        Buffer *buffer = static_cast<Buffer *>(index_buffer_.Get());
         VkDeviceSize offset = 0;
-        VkBuffer handle = buffer->Handle(offset);
-        if (handle)
-            vkCmdBindIndexBuffer(cmd, handle, offset + index_offset_,
-                                 index_format_ == DXGI_FORMAT_R32_UINT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+        VkBuffer handle = static_cast<Buffer *>(index_buffer_.Get())->Handle(offset);
+        offset += index_offset_;
+        VkIndexType type = index_format_ == DXGI_FORMAT_R32_UINT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+        if (handle && (fresh || handle != sent_.indices || offset != sent_.index_offset || type != sent_.index_type)) {
+            vkCmdBindIndexBuffer(cmd, handle, offset, type);
+            sent_.indices = handle;
+            sent_.index_offset = offset;
+            sent_.index_type = type;
+        }
     }
+    sent_.valid = true;
     return true;
 }
 
