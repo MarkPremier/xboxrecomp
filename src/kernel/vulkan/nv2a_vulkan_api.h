@@ -101,6 +101,13 @@ namespace vkl {
     X(vkCmdSetStencilReference)              \
     X(vkCmdDraw)                             \
     X(vkCmdDrawIndexed)                      \
+    X(vkCreateQueryPool)                     \
+    X(vkDestroyQueryPool)                    \
+    X(vkResetQueryPool)                      \
+    X(vkGetQueryPoolResults)                 \
+    X(vkCmdBeginQuery)                       \
+    X(vkCmdEndQuery)                         \
+    X(vkCmdWriteTimestamp2)                  \
     X(vkCmdDispatch)                         \
     X(vkCmdClearAttachments)                 \
     X(vkCmdClearColorImage)                  \

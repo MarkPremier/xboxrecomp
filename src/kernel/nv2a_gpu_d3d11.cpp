@@ -9,6 +9,8 @@
 #include <tlhelp32.h>
 #include "nv2a_gpu_shader.h"
 #include "nv2a_gfx_d3d11.h"
+#include "nv2a_gfx_d3d12.h"
+#include "nv2a_gfx_vulkan.h"
 #include "d3d12/nv2a_d3d12.h"
 #include "vulkan/nv2a_vulkan.h"
 #include "../d3d/d3d8_swizzle.h"
@@ -423,7 +425,7 @@ static GpuDrawSample *begin_gpu_sample(const Nv2aGpuDraw &state)
     sample.kind = (state.vertex_program ? 1u : 0u) |
                   (state.fixed_transform && state.lighting_enable ? 2u : 0u) |
                   (state.control0 & 0x10000u ? 4u : 0u);
-    if (!(sample.timer = gctx->timer_begin())) gpu_sample_failed("create");
+    if (!(sample.timer = gctx->timer_begin())) return nullptr;   /* no timers (none free, or none on this GPU) */
     return &sample;
 }
 
@@ -547,7 +549,7 @@ static void report_gpu_profile()
 
 static void report_gpu_samples()
 {
-    if (!gpu_sampling_enabled() || !context) return;
+    if (!gpu_sampling_enabled() || !gctx) return;
     for (auto &sample : gpu_draw_samples) collect_gpu_sample(sample);
     static std::array<GpuSampleBucket,8> previous;
     for (uint32_t kind = 0; kind < gpu_samples.buckets.size(); kind++) {
@@ -3349,7 +3351,7 @@ static bool abandoned_surface(SurfaceType &surface, uint32_t bytes)
 static void gpu_sync_impl(bool publish, const void *only = nullptr, size_t only_bytes = 0)
 {
     GpuTimer sync_timer(gpu_timing.sync);
-    if (!context) return;
+    if (!gctx) return;
     const uintptr_t only_begin = (uintptr_t)only;
     const uintptr_t only_end = only_begin + only_bytes;
     auto wanted = [&](const Surface &surface) {
@@ -5833,8 +5835,14 @@ static bool dlss_load()
         /* On the Direct3D 12 and Vulkan renderers the bridge records DLSS on
          * the layer's own list (nv2a_d3d12_access, nv2a_vulkan_access); on
          * Direct3D 11 it has its own way. */
-        const Nv2aD3D12Access *layer = nv2a_d3d12_access(device.Get());
-        const Nv2aVulkanAccess *vulkan = nv2a_vulkan_access(device.Get());
+        /* The native Direct3D 12 and Vulkan backends give the same views of
+         * themselves; their handles (device, context, textures) are their own
+         * objects. */
+        const Nv2aD3D12Access *layer = gfx::d3d12::is(gpu) ? gfx::d3d12::access(gpu)
+                                     : device ? nv2a_d3d12_access(device.Get()) : nullptr;
+        const Nv2aVulkanAccess *vulkan = gfx::vulkan::is(gpu) ? gfx::vulkan::access(gpu)
+                                       : device ? nv2a_vulkan_access(device.Get()) : nullptr;
+        ID3D11Device *handle = device ? device.Get() : reinterpret_cast<ID3D11Device *>(gpu);
         wchar_t path[MAX_PATH] = {}, directory[MAX_PATH] = {};
         DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
         if (!length || length >= MAX_PATH) return false;
@@ -5857,8 +5865,8 @@ static bool dlss_load()
             dlss.evaluate = nullptr;
             return false;
         }
-        if (!dlss.evaluate || !(vulkan ? init_vulkan(device.Get(), directory, vulkan) :
-                                layer ? init_layer(device.Get(), directory, layer) : init && init(device.Get(), directory))) {
+        if (!dlss.evaluate || !(vulkan ? init_vulkan(handle, directory, vulkan) :
+                                layer ? init_layer(handle, directory, layer) : init && init(handle, directory))) {
             std::fprintf(stderr, "[DLSS] unavailable: using TAA\n");
             dlss.evaluate = nullptr;
             return false;
@@ -5880,7 +5888,7 @@ static bool dlss_load()
 static void dlss_start()
 {
     int expected = 0;
-    if (!device || !dlss.state.compare_exchange_strong(expected, 2)) return;
+    if (!gpu || !dlss.state.compare_exchange_strong(expected, 2)) return;
     const char *d3d11 = std::getenv("RECOMP_DLSS_D3D11");
     if (d3d11 && std::atoi(d3d11) > 0) { dlss_load(); return; }
     std::thread(dlss_load).detach();
@@ -6442,9 +6450,14 @@ static void taa_resolve(Surface &surface, int at)
             dlss_watchdog_start();
             if (flush_around) gctx->flush();
             dlss_in_evaluate = 1;
-            namespace native = gfx::d3d11;
-            int evaluated = dlss.evaluate(native::immediate(gpu), native::resource(color), native::resource(depth),
-                                          native::resource(dlss_motion_texture), native::resource(taa.history[write].get()),
+            /* Direct3D 11's own objects, or the native backend's as handles. */
+            const bool own = gfx::d3d12::is(gpu) || gfx::vulkan::is(gpu);
+            auto handle = [&](gfx::Texture *texture) {
+                return own ? gfx::d3d12::handle(texture) : gfx::d3d11::resource(texture);   /* the same handle on Vulkan */
+            };
+            ID3D11DeviceContext *dlss_context = own ? reinterpret_cast<ID3D11DeviceContext *>(gctx) : gfx::d3d11::immediate(gpu);
+            int evaluated = dlss.evaluate(dlss_context, handle(color), handle(depth), handle(dlss_motion_texture),
+                                          handle(taa.history[write].get()),
                                           width, height, jitter_sign * taa_frame.jitter[0], jitter_sign * taa_frame.jitter[1],
                                           -(float)width, -(float)height, dlss_reset ? 1 : 0, frame_ms);
             dlss_in_evaluate = 0;
@@ -7454,18 +7467,52 @@ extern "C" int nv2a_gpu_available(void)
         D3D_FEATURE_LEVEL level = {};
         ComPtr<IDXGIAdapter1> adapter = high_performance_adapter();
         HRESULT result = E_FAIL;
-        /* RECOMP_RENDERER=d3d12: the same renderer, its Direct3D 11 calls run
-         * on Direct3D 12 (d3d12/nv2a_d3d12.h); Direct3D 11 if that fails. */
         const char *renderer = std::getenv("RECOMP_RENDERER");
-        if (renderer && !_stricmp(renderer, "d3d12")) {
+        /* RECOMP_RENDERER=d3d12: the renderer's own Direct3D 12 backend
+         * (nv2a_gfx_d3d12.cpp), no Direct3D 11 device at all. RECOMP_D3D12_LAYER=1:
+         * the Direct3D 11-on-12 layer instead, for comparison while it lasts.
+         * Direct3D 11 if either fails. */
+        const char *layered = std::getenv("RECOMP_D3D12_LAYER");
+        if (renderer && !_stricmp(renderer, "d3d12") && !(layered && *layered == '1')) {
+            gpu = gfx::create_d3d12(adapter.Get());
+            if (gpu) {
+                d3d12_layer = true;
+                gctx = &gpu->context();
+                const gfx::Capabilities &can = gpu->capabilities();
+                std::fprintf(stderr, "[GPU-D3D11] Direct3D 12: in use (native)\n");
+                std::fprintf(stderr, "[GPU-D3D11] adapter: %s, %u MB video memory, vendor %04X device %04X\n", can.name,
+                             (unsigned)(can.video_memory >> 20), can.vendor, can.device);
+                std::fprintf(stderr, "[GPU-D3D11] constant buffer offsetting: supported\n");
+                g_xbox_path_hook = nv2a_cloak_path_hook;
+                return 1;
+            }
+            std::fprintf(stderr, "[GPU-D3D11] Direct3D 12: unavailable, Direct3D 11\n");
+        } else if (renderer && !_stricmp(renderer, "d3d12")) {
             result = nv2a_d3d12_create_device(adapter.Get(), &device, &context);
             if (SUCCEEDED(result)) level = D3D_FEATURE_LEVEL_11_0;
             d3d12_layer = SUCCEEDED(result);
             std::fprintf(stderr, "[GPU-D3D11] Direct3D 12: %s\n", SUCCEEDED(result) ? "in use" : "unavailable, Direct3D 11");
         }
-        /* RECOMP_RENDERER=vulkan: on Vulkan (vulkan/nv2a_vulkan.h), its shaders
-         * SPIR-V from DXC; Direct3D 11 if that fails. */
-        if (renderer && !_stricmp(renderer, "vulkan")) {
+        /* RECOMP_RENDERER=vulkan: the renderer's own Vulkan backend
+         * (nv2a_gfx_vulkan.cpp), its shaders SPIR-V from DXC. RECOMP_VULKAN_LAYER=1:
+         * the Direct3D 11-on-Vulkan layer instead, for comparison while it
+         * lasts. Direct3D 11 if either fails. */
+        const char *vulkan_layered = std::getenv("RECOMP_VULKAN_LAYER");
+        if (renderer && !_stricmp(renderer, "vulkan") && !(vulkan_layered && *vulkan_layered == '1')) {
+            gpu = gfx::create_vulkan(adapter.Get());
+            if (gpu) {
+                vulkan_layer = vulkan_shaders = true;
+                gctx = &gpu->context();
+                const gfx::Capabilities &can = gpu->capabilities();
+                std::fprintf(stderr, "[GPU-D3D11] Vulkan: in use (native)\n");
+                std::fprintf(stderr, "[GPU-D3D11] adapter: %s, %u MB video memory, vendor %04X device %04X\n", can.name,
+                             (unsigned)(can.video_memory >> 20), can.vendor, can.device);
+                std::fprintf(stderr, "[GPU-D3D11] constant buffer offsetting: supported\n");
+                g_xbox_path_hook = nv2a_cloak_path_hook;
+                return 1;
+            }
+            std::fprintf(stderr, "[GPU-D3D11] Vulkan: unavailable, Direct3D 11\n");
+        } else if (renderer && !_stricmp(renderer, "vulkan")) {
             result = nv2a_vulkan_create_device(adapter.Get(), &device, &context);
             if (SUCCEEDED(result)) level = D3D_FEATURE_LEVEL_11_0;
             vulkan_layer = vulkan_shaders = SUCCEEDED(result);
@@ -7516,5 +7563,5 @@ extern "C" int nv2a_gpu_available(void)
                      gpu->capabilities().constant_offsets ? "supported" : "unavailable, one constant upload at a time");
         g_xbox_path_hook = nv2a_cloak_path_hook;
     }
-    return device != nullptr;
+    return gpu != nullptr;
 }
