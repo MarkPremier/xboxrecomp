@@ -1575,6 +1575,12 @@ static const std::wstring &shader_cache_directory()
     return directory;
 }
 
+/* The same folder for the other renderers' caches (empty: none). */
+extern "C" const wchar_t *nv2a_shader_cache_directory(void)
+{
+    return shader_cache_directory().c_str();
+}
+
 static void shader_key_mix(uint64_t key[2], const void *data, size_t size)
 {
     const unsigned char *bytes = (const unsigned char *)data;

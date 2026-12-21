@@ -252,6 +252,7 @@ HRESULT SwapChain::Present(UINT interval, UINT flags)
     report_stats(device);
     Engine &engine = device->engine;
     if (engine.lost) return DXGI_ERROR_DEVICE_REMOVED;
+    engine.SavePipelineCache(device->context->pipeline_count(), false);
     VkPresentModeKHR wanted = pick_mode(engine, surface, interval);
     if (!have_image) {   /* minimised, or the chain could not be made */
         engine.Submit();

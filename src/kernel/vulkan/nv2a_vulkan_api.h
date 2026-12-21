@@ -84,6 +84,7 @@ namespace vkl {
     X(vkDestroyPipelineLayout)               \
     X(vkCreatePipelineCache)                 \
     X(vkDestroyPipelineCache)                \
+    X(vkGetPipelineCacheData)                \
     X(vkCreateGraphicsPipelines)             \
     X(vkCreateComputePipelines)              \
     X(vkDestroyPipeline)                     \

@@ -510,6 +510,90 @@ static const char *const k_dlss_device_extensions[] = {
     VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME};
 static const uint32_t kNvidia = 0x10DE;
 
+/* The pipeline cache's file: in the shader cache folder, one per kind of
+ * GPU. The driver checks a cache it is given, but one of another GPU or
+ * driver is left out here before it gets that far. */
+extern "C" const wchar_t *nv2a_shader_cache_directory(void);
+
+static std::wstring pipeline_cache_path(const VkPhysicalDeviceProperties &properties)
+{
+    const char *setting = std::getenv("RECOMP_VULKAN_PIPELINE_CACHE");
+    const wchar_t *directory = nv2a_shader_cache_directory();
+    if ((setting && *setting == '0') || !directory || !*directory) return std::wstring();
+    wchar_t name[64];
+    std::swprintf(name, 64, L"\\vulkan_pipelines_%04x_%04x.bin", properties.vendorID, properties.deviceID);
+    return std::wstring(directory) + name;
+}
+
+static std::vector<uint8_t> load_pipeline_cache(const VkPhysicalDeviceProperties &properties)
+{
+    std::vector<uint8_t> data;
+    std::wstring path = pipeline_cache_path(properties);
+    if (path.empty()) return data;
+    FILE *file = _wfopen(path.c_str(), L"rb");
+    if (!file) return data;
+    std::fseek(file, 0, SEEK_END);
+    long size = std::ftell(file);
+    std::fseek(file, 0, SEEK_SET);
+    if (size >= 32 && size < (256l << 20)) {
+        data.resize((size_t)size);
+        if (std::fread(data.data(), 1, data.size(), file) != data.size()) data.clear();
+    }
+    std::fclose(file);
+    /* Its header: length, version 1, vendor, device, the driver's cache UUID. */
+    uint32_t header[4] = {};
+    if (data.size() >= 32) std::memcpy(header, data.data(), sizeof header);
+    if (data.size() < 32 || header[0] < 32 || header[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+            header[2] != properties.vendorID || header[3] != properties.deviceID ||
+            std::memcmp(data.data() + 16, properties.pipelineCacheUUID, VK_UUID_SIZE)) {
+        if (!data.empty()) std::fprintf(stderr, "[VULKAN] the saved pipeline cache is another GPU's or driver's; not used\n");
+        data.clear();
+        return data;
+    }
+    std::fprintf(stderr, "[VULKAN] pipeline cache: %zu KB loaded\n", data.size() / 1024);
+    return data;
+}
+
+void Engine::SavePipelineCache(size_t pipelines, bool now)
+{
+    static std::atomic<bool> saving{false};
+    static size_t saved_pipelines = 0;
+    static ULONGLONG next = 0;
+    if (!pipeline_cache || !device) return;
+    if (!now) {
+        ULONGLONG tick = GetTickCount64();
+        if (pipelines == saved_pipelines || tick < next) return;
+        next = tick + 10000;
+    }
+    std::wstring path = pipeline_cache_path(properties);
+    if (path.empty() || saving.exchange(true)) return;
+    saved_pipelines = pipelines;
+    /* The cache may be read while pipelines are made from it (the driver
+     * guards it); the writing is on a thread of its own, but for the last. */
+    VkDevice owner = device;
+    VkPipelineCache cache = pipeline_cache;
+    auto write = [owner, cache, path]() {
+        size_t size = 0;
+        std::vector<uint8_t> data;
+        if (vkGetPipelineCacheData(owner, cache, &size, nullptr) == VK_SUCCESS && size) {
+            data.resize(size);
+            if (vkGetPipelineCacheData(owner, cache, &size, data.data()) != VK_SUCCESS) data.clear();
+            else data.resize(size);
+        }
+        if (!data.empty()) {
+            std::wstring temporary = path + L".tmp";
+            FILE *file = _wfopen(temporary.c_str(), L"wb");
+            bool written = file && std::fwrite(data.data(), 1, data.size(), file) == data.size();
+            if (file) written = std::fclose(file) == 0 && written;
+            if (written) MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+            else DeleteFileW(temporary.c_str());
+        }
+        saving = false;
+    };
+    if (now) write();
+    else std::thread(write).detach();
+}
+
 bool Engine::Init(IDXGIAdapter1 *adapter)
 {
     if (!LoadGlobal()) { std::fprintf(stderr, "[VULKAN] no vulkan-1.dll\n"); return false; }
@@ -584,7 +668,15 @@ bool Engine::Init(IDXGIAdapter1 *adapter)
         init_cmds_[i] = two[1];
     }
     VkPipelineCacheCreateInfo cache = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    vkCreatePipelineCache(device, &cache, nullptr, &pipeline_cache);
+    std::vector<uint8_t> saved = load_pipeline_cache(properties);
+    cache.initialDataSize = saved.size();
+    cache.pInitialData = saved.empty() ? nullptr : saved.data();
+    if (vkCreatePipelineCache(device, &cache, nullptr, &pipeline_cache) != VK_SUCCESS && !saved.empty()) {
+        std::fprintf(stderr, "[VULKAN] the saved pipeline cache was refused; starting a new one\n");
+        cache.initialDataSize = 0;
+        cache.pInitialData = nullptr;
+        vkCreatePipelineCache(device, &cache, nullptr, &pipeline_cache);
+    }
     if (!CreateBuffer(kRingSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, ring_, ring_memory_))
@@ -815,6 +907,7 @@ bool Engine::CreateNullResources()
 void Engine::Shutdown()
 {
     if (!device) return;
+    SavePipelineCache(0, true);
     vkDeviceWaitIdle(device);
     Release(~0ull);
 }

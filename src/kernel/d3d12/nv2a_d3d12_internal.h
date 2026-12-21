@@ -280,19 +280,25 @@ protected:
 /* The ResourceData of one of this layer's resources (null for anything else),
  * a swap chain's back buffer brought up to the buffer to draw now. */
 ResourceData *DataOf(ID3D11Resource *resource);
+uint64_t HashBytes(const void *data, size_t size, uint64_t seed = 0xCBF29CE484222325ull);
 /* A dynamic buffer's next slice (a discard): `current` is fresh memory. */
 bool RenameDynamic(Engine &engine, ResourceData &data);
 
 template <class Stub, class Desc> class View : public Child<Stub> {
 public:
-    View(Device *device, ID3D11Resource *resource, const Desc &desc) : Child<Stub>(device), resource_(resource), desc_(desc) {}
+    View(Device *device, ID3D11Resource *resource, const Desc &desc)
+        : Child<Stub>(device), resource_(resource), desc_(desc), data_(DataOf(resource)) {}
     void STDMETHODCALLTYPE GetResource(ID3D11Resource **out) override { *out = resource_.Get(); resource_->AddRef(); }
     void STDMETHODCALLTYPE GetDesc(Desc *out) override { *out = desc_; }
     ID3D11Resource *resource() const { return resource_.Get(); }
     const Desc &desc() const { return desc_; }
+    /* DataOf(resource()), found once (a draw asks for a dozen); a back
+     * buffer's still brought up to the buffer to draw now. */
+    ResourceData *data() { return data_ && data_->chain ? DataOf(resource_.Get()) : data_; }
 protected:
     ComPtr<ID3D11Resource> resource_;
     Desc desc_;
+    ResourceData *data_;
 };
 
 class ShaderResourceView : public View<StubID3D11ShaderResourceView, D3D11_SHADER_RESOURCE_VIEW_DESC> {
@@ -340,11 +346,13 @@ protected:
 /* A state object: its description, and a hash of it for pipeline keys. */
 template <class Stub, class Desc> class StateObject : public Child<Stub> {
 public:
-    StateObject(Device *device, const Desc &desc) : Child<Stub>(device), desc_(desc) {}
+    StateObject(Device *device, const Desc &desc) : Child<Stub>(device), desc_(desc), hash(HashBytes(&desc, sizeof desc)) {}
     void STDMETHODCALLTYPE GetDesc(Desc *out) override { *out = desc_; }
     const Desc &desc() const { return desc_; }
 protected:
     Desc desc_;
+public:
+    uint64_t hash;   /* of the description, for pipeline keys */
 };
 
 class BlendState : public StateObject<StubID3D11BlendState, D3D11_BLEND_DESC> {
@@ -361,7 +369,13 @@ protected:
 };
 class RasterizerState : public StateObject<StubID3D11RasterizerState, D3D11_RASTERIZER_DESC> {
 public:
-    using StateObject::StateObject;
+    /* Its hash leaves out the scissor test, which is set per draw. */
+    RasterizerState(Device *device, const D3D11_RASTERIZER_DESC &desc) : StateObject(device, desc)
+    {
+        D3D11_RASTERIZER_DESC keyed = desc;
+        keyed.ScissorEnable = FALSE;
+        hash = HashBytes(&keyed, sizeof keyed);
+    }
 protected:
     bool Implements(REFIID iid) const override { return iid == __uuidof(ID3D11RasterizerState); }
 };
@@ -532,7 +546,6 @@ DXGI_FORMAT TypedDepthFormat(DXGI_FORMAT format);
 }  // namespace d12
 d12::Device *nv2a_d3d12_device(ID3D11Device *device);   /* null unless one of these */
 namespace d12 {
-uint64_t HashBytes(const void *data, size_t size, uint64_t seed = 0xCBF29CE484222325ull);
 extern bool g_trace;   /* RECOMP_D3D12_TRACE */
 extern std::atomic<int64_t> g_live_children;   /* objects the renderer holds, for the stats */
 /* The same by kind (Child's interface), a list made as kinds first appear. */

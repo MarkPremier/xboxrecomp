@@ -85,6 +85,12 @@ public:
     void BackgroundPipelines(bool on) { background_ = on; }
     size_t pipeline_count() const { return pipelines_.size(); }
     size_t sampler_table_count() const { return sampler_tables_.size(); }
+    /* Per-draw work, for the stats (RECOMP_D3D12_STATS). */
+    struct Counts {
+        uint64_t draws, pipeline_lookups, view_tables, sampler_tables, barriers;
+        uint64_t pipelines_made, draws_waited;
+        double pipeline_seconds, pipeline_longest;   /* making them, all threads */
+    } counts = {};
 
 private:
     static void NewList(void *self);
@@ -128,6 +134,22 @@ private:
     bool views_dirty_ = true, samplers_dirty_ = true, targets_dirty_ = true, viewports_dirty_ = true;
     bool graphics_root_ = false;
     ID3D12PipelineState *bound_pipeline_ = nullptr;
+    /* The pipeline state for what is bound, found again only once something
+     * in its key changed. */
+    bool pipeline_dirty_ = true;
+    ID3D12PipelineState *current_pipeline_ = nullptr;
+    /* What the list being recorded was given, so a draw sends only what
+     * changed (`valid` false: a new list, everything sent). */
+    struct Sent {
+        bool valid = false;
+        D3D12_GPU_VIRTUAL_ADDRESS constants[7] = {};
+        D3D12_GPU_DESCRIPTOR_HANDLE views = {}, samplers = {};
+        FLOAT blend_factor[4] = {};
+        UINT stencil_ref = 0;
+        D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        D3D12_VERTEX_BUFFER_VIEW vertices = {};
+        D3D12_INDEX_BUFFER_VIEW indices = {};
+    } sent_;
     D3D12_GPU_DESCRIPTOR_HANDLE view_table_ = {}, sampler_table_ = {};
     /* Pipeline states by key; sampler tables by their samplers. */
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pipelines_;
@@ -135,6 +157,10 @@ private:
     bool background_ = false;
     uint64_t pipelines_background_ = 0, draws_waited_ = 0;
     std::unordered_map<uint64_t, uint32_t> sampler_tables_;
+    /* View tables made on the list being recorded, by their views' ids: the
+     * renderer unbinds its textures after each draw and binds the same ones
+     * again, and its slots stay unused until the list is done. */
+    std::unordered_map<uint64_t, D3D12_GPU_DESCRIPTOR_HANDLE> view_tables_;
     uint32_t sampler_next_ = 0;
     D3D12_CPU_DESCRIPTOR_HANDLE default_sampler_ = {};
     ComPtr<ID3D12Resource> zero_constants_;

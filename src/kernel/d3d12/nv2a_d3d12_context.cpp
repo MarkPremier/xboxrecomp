@@ -5,6 +5,7 @@
 #include <vector>
 #include <thread>
 #include <condition_variable>
+#include <chrono>
 #include <cstdio>
 
 namespace d12 {
@@ -67,6 +68,8 @@ void Context::NewList(void *self)
     c->views_dirty_ = c->samplers_dirty_ = c->targets_dirty_ = c->viewports_dirty_ = true;
     c->graphics_root_ = false;
     c->bound_pipeline_ = nullptr;
+    c->sent_.valid = false;
+    c->view_tables_.clear();
 }
 
 HRESULT Context::QueryInterface(REFIID iid, void **out)
@@ -136,31 +139,60 @@ void Context::Restore()
 void Context::FlushBarriers()
 {
     if (barriers_.empty()) return;
+    counts.barriers += barriers_.size();
     engine.list()->ResourceBarrier((UINT)barriers_.size(), barriers_.data());
     barriers_.clear();
 }
 
 /* ── State ──────────────────────────────────────────────────────────── */
 
-void Context::VSSetShader(ID3D11VertexShader *shader, ID3D11ClassInstance *const *, UINT) { vs_ = shader; }
-void Context::PSSetShader(ID3D11PixelShader *shader, ID3D11ClassInstance *const *, UINT) { ps_ = shader; }
-void Context::GSSetShader(ID3D11GeometryShader *shader, ID3D11ClassInstance *const *, UINT) { gs_ = shader; }
-void Context::CSSetShader(ID3D11ComputeShader *shader, ID3D11ClassInstance *const *, UINT) { cs_ = shader; }
-void Context::IASetInputLayout(ID3D11InputLayout *layout) { layout_ = layout; }
-void Context::IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY topology) { topology_ = topology; }
+static D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type(D3D11_PRIMITIVE_TOPOLOGY topology)
+{
+    switch (topology) {
+    case D3D11_PRIMITIVE_TOPOLOGY_POINTLIST: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    case D3D11_PRIMITIVE_TOPOLOGY_LINELIST: case D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+    default: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    }
+}
+
+/* The renderer sets every piece of state before each draw, mostly to what it
+ * was: a setter takes a reference, and marks what depends on it as changed,
+ * only when the value is new. */
+template <class T, class U> static bool change(ComPtr<T> &slot, U *value)
+{
+    if (slot.Get() == value) return false;
+    slot = value;
+    return true;
+}
+
+void Context::VSSetShader(ID3D11VertexShader *shader, ID3D11ClassInstance *const *, UINT)
+{ if (change(vs_, shader)) pipeline_dirty_ = true; }
+void Context::PSSetShader(ID3D11PixelShader *shader, ID3D11ClassInstance *const *, UINT)
+{ if (change(ps_, shader)) pipeline_dirty_ = true; }
+void Context::GSSetShader(ID3D11GeometryShader *shader, ID3D11ClassInstance *const *, UINT)
+{ if (change(gs_, shader)) pipeline_dirty_ = true; }
+void Context::CSSetShader(ID3D11ComputeShader *shader, ID3D11ClassInstance *const *, UINT) { change(cs_, shader); }
+void Context::IASetInputLayout(ID3D11InputLayout *layout) { if (change(layout_, layout)) pipeline_dirty_ = true; }
+
+void Context::IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY topology)
+{
+    if (topology == topology_) return;
+    if (topology_type(topology) != topology_type(topology_)) pipeline_dirty_ = true;
+    topology_ = topology;
+}
 
 void Context::IASetVertexBuffers(UINT start, UINT count, ID3D11Buffer *const *buffers, const UINT *strides,
                                  const UINT *offsets)
 {
     if (start != 0 || !count) return;   /* the renderer uses slot 0 alone */
-    vertex_buffer_ = buffers[0];
+    change(vertex_buffer_, buffers[0]);
     vertex_stride_ = strides ? strides[0] : 0;
     vertex_offset_ = offsets ? offsets[0] : 0;
 }
 
 void Context::IASetIndexBuffer(ID3D11Buffer *buffer, DXGI_FORMAT format, UINT offset)
 {
-    index_buffer_ = buffer;
+    change(index_buffer_, buffer);
     index_format_ = format;
     index_offset_ = offset;
 }
@@ -169,7 +201,7 @@ static void set_constants(Context::ConstantSlot *slots, UINT capacity, UINT star
                           ID3D11Buffer *const *buffers, const UINT *first)
 {
     for (UINT i = 0; i < count && start + i < capacity; i++) {
-        slots[start + i].buffer = buffers ? buffers[i] : nullptr;
+        change(slots[start + i].buffer, buffers ? buffers[i] : nullptr);
         slots[start + i].first = first ? first[i] : 0;
     }
 }
@@ -210,6 +242,8 @@ void Context::PSSetShaderResources(UINT start, UINT count, ID3D11ShaderResourceV
 {
     for (UINT i = 0; i < count && start + i < 12; i++) {
         ID3D11ShaderResourceView *view = views ? views[i] : nullptr;
+        /* One bound already is not a target (binding a target unbinds it). */
+        if (views_[start + i].Get() == view) continue;
         /* and refuses one whose resource is a target now */
         if (view && BoundAsTarget(static_cast<ShaderResourceView *>(view)->resource())) view = nullptr;
         if (views_[start + i].Get() != view) { views_[start + i] = view; views_dirty_ = true; }
@@ -231,9 +265,14 @@ void Context::CSSetUnorderedAccessViews(UINT start, UINT count, ID3D11UnorderedA
 
 void Context::OMSetRenderTargets(UINT count, ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth)
 {
-    for (UINT i = 0; i < 8; i++) targets_[i] = i < count && targets ? targets[i] : nullptr;
+    bool same = count == target_count_ && depth == depth_.Get();
+    for (UINT i = 0; i < 8 && same; i++)
+        same = targets_[i].Get() == (i < count && targets ? targets[i] : nullptr);
+    if (same) return;   /* their shader resources were unbound when they were bound */
+    pipeline_dirty_ = true;
+    for (UINT i = 0; i < 8; i++) change(targets_[i], i < count && targets ? targets[i] : nullptr);
     target_count_ = count;
-    depth_ = depth;
+    change(depth_, depth);
     for (UINT i = 0; i < count; i++)
         if (targets_[i]) ForgetShaderResource(static_cast<RenderTargetView *>(targets_[i].Get())->resource());
     if (depth_) ForgetShaderResource(static_cast<DepthStencilView *>(depth_.Get())->resource());
@@ -242,30 +281,39 @@ void Context::OMSetRenderTargets(UINT count, ID3D11RenderTargetView *const *targ
 
 void Context::OMSetBlendState(ID3D11BlendState *state, const FLOAT factor[4], UINT mask)
 {
-    blend_ = state;
+    if (change(blend_, state)) pipeline_dirty_ = true;
     if (factor) std::memcpy(blend_factor_, factor, sizeof blend_factor_);
     else for (float &f : blend_factor_) f = 1.0f;
-    sample_mask_ = mask;
+    if (mask != sample_mask_) { sample_mask_ = mask; pipeline_dirty_ = true; }
 }
 
 void Context::OMSetDepthStencilState(ID3D11DepthStencilState *state, UINT reference)
 {
-    depth_state_ = state;
+    if (change(depth_state_, state)) pipeline_dirty_ = true;
     stencil_ref_ = reference;
 }
 
-void Context::RSSetState(ID3D11RasterizerState *state) { raster_ = state; viewports_dirty_ = true; }
+void Context::RSSetState(ID3D11RasterizerState *state)
+{
+    if (!change(raster_, state)) return;
+    pipeline_dirty_ = true;
+    viewports_dirty_ = true;   /* the scissor test may have changed */
+}
 
 void Context::RSSetViewports(UINT count, const D3D11_VIEWPORT *viewports)
 {
-    viewport_count_ = std::min(count, 8u);
+    count = std::min(count, 8u);
+    if (count == viewport_count_ && !std::memcmp(viewports_, viewports, count * sizeof *viewports)) return;
+    viewport_count_ = count;
     std::memcpy(viewports_, viewports, viewport_count_ * sizeof *viewports);   /* the same layout */
     viewports_dirty_ = true;
 }
 
 void Context::RSSetScissorRects(UINT count, const D3D11_RECT *rects)
 {
-    scissor_count_ = std::min(count, 8u);
+    count = std::min(count, 8u);
+    if (count == scissor_count_ && !std::memcmp(scissors_, rects, count * sizeof *rects)) return;
+    scissor_count_ = count;
     std::memcpy(scissors_, rects, scissor_count_ * sizeof *rects);
     viewports_dirty_ = true;
 }
@@ -283,19 +331,12 @@ void Context::ClearState()
     for (auto &t : targets_) t = nullptr;
     uav_ = nullptr; depth_ = nullptr; blend_ = nullptr; depth_state_ = nullptr; raster_ = nullptr;
     target_count_ = viewport_count_ = scissor_count_ = 0;
+    topology_ = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    pipeline_dirty_ = true;
     NewList(this);
 }
 
 /* ── Pipelines ──────────────────────────────────────────────────────── */
-
-static D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type(D3D11_PRIMITIVE_TOPOLOGY topology)
-{
-    switch (topology) {
-    case D3D11_PRIMITIVE_TOPOLOGY_POINTLIST: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
-    case D3D11_PRIMITIVE_TOPOLOGY_LINELIST: case D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
-    default: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    }
-}
 
 static D3D11_BLEND_DESC default_blend()
 {
@@ -343,6 +384,7 @@ struct PipelineJob {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12PipelineState> made;
     HRESULT result = S_OK;
+    double seconds = 0;
 };
 
 class PipelineThreads {
@@ -380,7 +422,9 @@ private:
                 job = std::move(queue_.front());
                 queue_.pop_front();
             }
+            auto started = std::chrono::steady_clock::now();
             job->result = job->device->CreateGraphicsPipelineState(&job->desc, IID_PPV_ARGS(&job->made));
+            job->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
             std::lock_guard<std::mutex> hold(lock_);
             done_.push_back(std::move(job));
             done_count_.store(done_.size(), std::memory_order_release);
@@ -418,18 +462,25 @@ ID3D12PipelineState *Context::Pipeline()
         DXGI_FORMAT formats[8], depth_format;
     } key;
     std::memset(&key, 0, sizeof key);
-    D3D11_BLEND_DESC blend = blend_ ? static_cast<BlendState *>(blend_.Get())->desc() : default_blend();
-    D3D11_RASTERIZER_DESC raster = raster_ ? static_cast<RasterizerState *>(raster_.Get())->desc() : default_raster();
-    D3D11_DEPTH_STENCIL_DESC depth = depth_state_ ? static_cast<DepthStencilState *>(depth_state_.Get())->desc()
-                                                  : default_depth();
+    static const D3D11_BLEND_DESC blend_default = default_blend();
+    static const D3D11_RASTERIZER_DESC raster_default = default_raster();
+    static const D3D11_DEPTH_STENCIL_DESC depth_default = default_depth();
+    static const uint64_t blend_default_hash = HashBytes(&blend_default, sizeof blend_default);
+    static const uint64_t raster_default_hash = HashBytes(&raster_default, sizeof raster_default);
+    static const uint64_t depth_default_hash = HashBytes(&depth_default, sizeof depth_default);
+    BlendState *blend_state = static_cast<BlendState *>(blend_.Get());
+    RasterizerState *raster_state = static_cast<RasterizerState *>(raster_.Get());
+    DepthStencilState *depth_stencil = static_cast<DepthStencilState *>(depth_state_.Get());
+    const D3D11_BLEND_DESC &blend = blend_state ? blend_state->desc() : blend_default;
+    const D3D11_RASTERIZER_DESC &raster = raster_state ? raster_state->desc() : raster_default;
+    const D3D11_DEPTH_STENCIL_DESC &depth = depth_stencil ? depth_stencil->desc() : depth_default;
     key.vs = vs_ ? static_cast<VertexShader *>(vs_.Get())->id : 0;
     key.ps = ps_ ? static_cast<PixelShader *>(ps_.Get())->id : 0;
     key.gs = gs_ ? static_cast<GeometryShader *>(gs_.Get())->id : 0;
     key.layout = layout_ ? static_cast<InputLayout *>(layout_.Get())->id : 0;
-    key.blend = HashBytes(&blend, sizeof blend);
-    raster.ScissorEnable = FALSE;   /* scissors are set per draw */
-    key.raster = HashBytes(&raster, sizeof raster);
-    key.depth = HashBytes(&depth, sizeof depth);
+    key.blend = blend_state ? blend_state->hash : blend_default_hash;
+    key.raster = raster_state ? raster_state->hash : raster_default_hash;   /* without the scissor test */
+    key.depth = depth_stencil ? depth_stencil->hash : depth_default_hash;
     key.mask = sample_mask_;
     key.type = topology_type(topology_);
     key.samples = 1;
@@ -461,6 +512,9 @@ ID3D12PipelineState *Context::Pipeline()
                                     (int)job->desc.DSVFormat);
         pipelines_[job->hash] = job->made;
         pipelines_pending_.erase(job->hash);
+        counts.pipelines_made++;
+        counts.pipeline_seconds += job->seconds;
+        counts.pipeline_longest = std::max(counts.pipeline_longest, job->seconds);
     }
     if (!made.empty() && g_trace)
         std::fprintf(stderr, "[D3D12] %llu pipeline states made in the background, %llu draws waited for one\n",
@@ -468,7 +522,7 @@ ID3D12PipelineState *Context::Pipeline()
     found = pipelines_.find(hash);
     if (found != pipelines_.end()) return found->second.Get();
     bool pending = pipelines_pending_.count(hash) != 0;
-    if (pending && background_) { draws_waited_++; return nullptr; }
+    if (pending && background_) { draws_waited_++; counts.draws_waited++; return nullptr; }
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
     d.pRootSignature = device->graphics_root.Get();
@@ -528,13 +582,19 @@ ID3D12PipelineState *Context::Pipeline()
         pipelines_pending_.insert(hash);
         pipelines_background_++;
         draws_waited_++;
+        counts.draws_waited++;
         pipeline_threads().Add(std::move(job));
         return nullptr;
     }
     /* Here and now (a pass of the renderer's own, which must not be
      * skipped: made again even when the threads have it in hand). */
     ComPtr<ID3D12PipelineState> pipeline;
+    auto started = std::chrono::steady_clock::now();
     HRESULT result = engine.device()->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pipeline));
+    double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    counts.pipelines_made++;
+    counts.pipeline_seconds += seconds;
+    counts.pipeline_longest = std::max(counts.pipeline_longest, seconds);
     if (FAILED(result)) report_pipeline_failure(result, key.vs, key.ps, key.gs, key.targets, (int)key.depth_format);
     pipelines_[hash] = pipeline;
     if (g_trace && pipelines_.size() % 100 == 0)
@@ -557,16 +617,15 @@ bool Context::PrepareDraw()
     /* Every resource the draw touches, in the state it needs. */
     for (UINT i = 0; i < target_count_; i++)
         if (targets_[i])
-            Transition(DataOf(static_cast<RenderTargetView *>(targets_[i].Get())->resource()),
-                       D3D12_RESOURCE_STATE_RENDER_TARGET);
+            Transition(static_cast<RenderTargetView *>(targets_[i].Get())->data(), D3D12_RESOURCE_STATE_RENDER_TARGET);
     if (depth_) {
         DepthStencilView *view = static_cast<DepthStencilView *>(depth_.Get());
-        Transition(DataOf(view->resource()), (view->desc().Flags & D3D11_DSV_READ_ONLY_DEPTH)
-                                                 ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        Transition(view->data(), (view->desc().Flags & D3D11_DSV_READ_ONLY_DEPTH)
+                                     ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE);
     }
     for (auto &view : views_)
         if (view)
-            Transition(DataOf(static_cast<ShaderResourceView *>(view.Get())->resource()),
+            Transition(static_cast<ShaderResourceView *>(view.Get())->data(),
                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     /* Buffers in one read state for any use: the renderer keeps vertices and
      * indices in one buffer. */
@@ -580,13 +639,20 @@ bool Context::PrepareDraw()
     if (gs_constants_[0].buffer) Transition(&static_cast<Buffer *>(gs_constants_[0].buffer.Get())->data, buffer_read);
     FlushBarriers();
 
-    ID3D12PipelineState *pipeline = Pipeline();
+    counts.draws++;
+    if (pipeline_dirty_ || !current_pipeline_) {
+        counts.pipeline_lookups++;
+        current_pipeline_ = Pipeline();
+        pipeline_dirty_ = false;
+    }
+    ID3D12PipelineState *pipeline = current_pipeline_;
     if (!pipeline) return false;
     /* The descriptor tables first: making room for one can submit the list
      * and begin another, which forgets everything set on the old one. The
      * samplers before the views: starting the sampler heap over waits for
      * the GPU, which begins a new list and asks for the views again. */
     if (samplers_dirty_) {
+        counts.sampler_tables++;
         uint64_t ids[4];
         for (int i = 0; i < 4; i++) ids[i] = samplers_[i] ? static_cast<SamplerState *>(samplers_[i].Get())->id : 0;
         uint64_t hash = HashBytes(ids, sizeof ids);
@@ -615,17 +681,27 @@ bool Context::PrepareDraw()
         samplers_dirty_ = false;
     }
     if (views_dirty_) {
-        uint32_t at = engine.AllocateViews(12);
-        D3D12_CPU_DESCRIPTOR_HANDLE sources[12];
-        UINT ones[12];
-        for (int i = 0; i < 12; i++) {
-            sources[i] = views_[i] ? static_cast<ShaderResourceView *>(views_[i].Get())->handle : engine.null_views[i];
-            ones[i] = 1;
+        uint64_t ids[12];
+        for (int i = 0; i < 12; i++) ids[i] = views_[i] ? static_cast<ShaderResourceView *>(views_[i].Get())->id : 0;
+        uint64_t hash = HashBytes(ids, sizeof ids);
+        auto found = view_tables_.find(hash);
+        if (found != view_tables_.end()) view_table_ = found->second;
+        else {
+            counts.view_tables++;
+            /* Making room can begin a new list, which forgets the tables. */
+            uint32_t at = engine.AllocateViews(12);
+            D3D12_CPU_DESCRIPTOR_HANDLE sources[12];
+            UINT ones[12];
+            for (int i = 0; i < 12; i++) {
+                sources[i] = views_[i] ? static_cast<ShaderResourceView *>(views_[i].Get())->handle : engine.null_views[i];
+                ones[i] = 1;
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE target = engine.ViewCpu(at);
+            UINT twelve = 12;
+            engine.device()->CopyDescriptors(1, &target, &twelve, 12, sources, ones, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            view_table_ = engine.ViewGpu(at);
+            view_tables_[hash] = view_table_;
         }
-        D3D12_CPU_DESCRIPTOR_HANDLE target = engine.ViewCpu(at);
-        UINT twelve = 12;
-        engine.device()->CopyDescriptors(1, &target, &twelve, 12, sources, ones, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        view_table_ = engine.ViewGpu(at);
         views_dirty_ = false;
     }
     if (!graphics_root_) {
@@ -633,12 +709,27 @@ bool Context::PrepareDraw()
         graphics_root_ = true;
     }
     if (pipeline != bound_pipeline_) { list->SetPipelineState(pipeline); bound_pipeline_ = pipeline; }
-    D3D12_GPU_VIRTUAL_ADDRESS zero = zero_constants_->GetGPUVirtualAddress();
-    for (int i = 0; i < 3; i++) list->SetGraphicsRootConstantBufferView(i, constants_at(vs_constants_[i], zero));
-    for (int i = 0; i < 3; i++) list->SetGraphicsRootConstantBufferView(3 + i, constants_at(ps_constants_[i], zero));
-    list->SetGraphicsRootConstantBufferView(6, constants_at(gs_constants_[0], zero));
-    list->SetGraphicsRootDescriptorTable(7, view_table_);
-    list->SetGraphicsRootDescriptorTable(8, sampler_table_);
+    /* What the list has not been given yet (all of it on a new list). A
+     * buffer's address is found each draw: a dynamic one moves when mapped. */
+    const bool fresh = !sent_.valid;
+    const D3D12_GPU_VIRTUAL_ADDRESS zero = zero_constants_->GetGPUVirtualAddress();
+    const ConstantSlot *slots[7] = {&vs_constants_[0], &vs_constants_[1], &vs_constants_[2],
+                                    &ps_constants_[0], &ps_constants_[1], &ps_constants_[2], &gs_constants_[0]};
+    for (UINT i = 0; i < 7; i++) {
+        D3D12_GPU_VIRTUAL_ADDRESS at = constants_at(*slots[i], zero);
+        if (fresh || at != sent_.constants[i]) {
+            list->SetGraphicsRootConstantBufferView(i, at);
+            sent_.constants[i] = at;
+        }
+    }
+    if (fresh || view_table_.ptr != sent_.views.ptr) {
+        list->SetGraphicsRootDescriptorTable(7, view_table_);
+        sent_.views = view_table_;
+    }
+    if (fresh || sampler_table_.ptr != sent_.samplers.ptr) {
+        list->SetGraphicsRootDescriptorTable(8, sampler_table_);
+        sent_.samplers = sampler_table_;
+    }
     if (targets_dirty_) {
         D3D12_CPU_DESCRIPTOR_HANDLE handles[8];
         UINT count = 0;
@@ -661,21 +752,37 @@ bool Context::PrepareDraw()
         }
         viewports_dirty_ = false;
     }
-    list->OMSetBlendFactor(blend_factor_);
-    list->OMSetStencilRef(stencil_ref_);
-    list->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)topology_);
+    if (fresh || std::memcmp(blend_factor_, sent_.blend_factor, sizeof blend_factor_)) {
+        list->OMSetBlendFactor(blend_factor_);
+        std::memcpy(sent_.blend_factor, blend_factor_, sizeof blend_factor_);
+    }
+    if (fresh || stencil_ref_ != sent_.stencil_ref) {
+        list->OMSetStencilRef(stencil_ref_);
+        sent_.stencil_ref = stencil_ref_;
+    }
+    if (fresh || topology_ != sent_.topology) {
+        list->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)topology_);
+        sent_.topology = topology_;
+    }
     if (vertex_buffer_) {
         Buffer *buffer = static_cast<Buffer *>(vertex_buffer_.Get());
         D3D12_VERTEX_BUFFER_VIEW view = {buffer->Address() + vertex_offset_, buffer->desc_.ByteWidth - vertex_offset_,
                                          vertex_stride_};
-        list->IASetVertexBuffers(0, 1, &view);
+        if (fresh || std::memcmp(&view, &sent_.vertices, sizeof view)) {
+            list->IASetVertexBuffers(0, 1, &view);
+            sent_.vertices = view;
+        }
     }
     if (index_buffer_) {
         Buffer *buffer = static_cast<Buffer *>(index_buffer_.Get());
         D3D12_INDEX_BUFFER_VIEW view = {buffer->Address() + index_offset_, buffer->desc_.ByteWidth - index_offset_,
                                         index_format_};
-        list->IASetIndexBuffer(&view);
+        if (fresh || std::memcmp(&view, &sent_.indices, sizeof view)) {
+            list->IASetIndexBuffer(&view);
+            sent_.indices = view;
+        }
     }
+    sent_.valid = true;
     return true;
 }
 

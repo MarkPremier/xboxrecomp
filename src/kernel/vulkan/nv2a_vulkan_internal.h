@@ -115,6 +115,10 @@ public:
     uint32_t family = 0;
     VkPhysicalDeviceProperties properties = {};
     VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+    /* The pipeline cache on disk (RECOMP_VULKAN_PIPELINE_CACHE=0: not):
+     * loaded at Init, saved now and then once `pipelines` has grown, and at
+     * Shutdown. */
+    void SavePipelineCache(size_t pipelines, bool now);
     Memory memory;
     bool custom_border = false, maintenance5 = false, d24s8 = false, a4r4g4b4 = false;
     float max_anisotropy = 1.0f;
