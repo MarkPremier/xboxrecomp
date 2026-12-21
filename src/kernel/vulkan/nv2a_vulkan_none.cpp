@@ -10,6 +10,7 @@ HRESULT nv2a_vulkan_create_swap_chain(ID3D11Device *, HWND, const DXGI_SWAP_CHAI
     return E_NOTIMPL;
 }
 void nv2a_vulkan_background_pipelines(ID3D11Device *, int) {}
+const Nv2aDirect *nv2a_vulkan_direct(ID3D11Device *) { return nullptr; }
 const Nv2aVulkanAccess *nv2a_vulkan_access(ID3D11Device *) { return nullptr; }
 HRESULT nv2a_vulkan_compile(const void *, size_t, const char *, const D3D_SHADER_MACRO *, const char *, const char *,
                             unsigned, ID3DBlob **, ID3DBlob **)

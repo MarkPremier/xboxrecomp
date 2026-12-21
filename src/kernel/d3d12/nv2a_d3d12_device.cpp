@@ -359,6 +359,19 @@ Upload Engine::Allocate(uint64_t size, uint64_t align)
     }
 }
 
+void Engine::Reserve(uint64_t size)
+{
+    for (;;) {
+        uint64_t position = ring_head_ % ring_size_;
+        /* Its pieces' alignment, and a wrap to the start. */
+        uint64_t need = size + 4 * 256;
+        if (position + need > ring_size_) need += ring_size_ - position;
+        if (ring_size_ - (ring_head_ - ring_tail_) >= need) return;
+        if (ring_marks_.empty()) Submit();
+        Wait(ring_marks_.front().first);
+    }
+}
+
 uint32_t Engine::AllocateViews(uint32_t count)
 {
     for (;;) {
@@ -685,6 +698,28 @@ bool Device::Init(IDXGIAdapter1 *chosen)
     };
     access.restore = [](void *self) { ((Device *)self)->context->Restore(); };
     access.idle = [](void *self) { ((Device *)self)->engine.WaitIdle(); };
+    direct.self = this;
+    direct.reserve = [](void *self, uint32_t bytes) -> int {
+        Engine &engine = ((Device *)self)->engine;
+        if (bytes > engine.ring_size() / 8) return 0;
+        engine.Reserve(bytes);
+        return 1;
+    };
+    direct.allocate = [](void *self, uint32_t bytes, uint32_t align, Nv2aDirectMemory *out) -> int {
+        Engine &engine = ((Device *)self)->engine;
+        if (!bytes || bytes > engine.ring_size() / 8) return 0;
+        Upload upload = engine.Allocate(bytes, align < 16 ? 16 : align);
+        if (!upload.cpu) return 0;
+        *out = {upload.cpu, upload.gpu, 0, upload.offset, engine.pending(), bytes};
+        return 1;
+    };
+    direct.serial = [](void *self) -> uint64_t { return ((Device *)self)->engine.pending(); };
+    direct.constants = [](void *self, uint32_t slot, uint32_t stages, const Nv2aDirectMemory *memory) {
+        ((Device *)self)->context->DirectConstants(slot, stages, *memory);
+    };
+    direct.geometry = [](void *self, const Nv2aDirectMemory *memory, uint32_t stride, uint32_t index_at) {
+        ((Device *)self)->context->DirectGeometry(*memory, stride, index_at);
+    };
     return true;
 }
 
@@ -1234,4 +1269,10 @@ const Nv2aD3D12Access *nv2a_d3d12_access(ID3D11Device *device)
 void nv2a_d3d12_background_pipelines(ID3D11Device *device, int on)
 {
     if (d12::Device *ours = nv2a_d3d12_device(device)) ours->context->BackgroundPipelines(on != 0);
+}
+
+const Nv2aDirect *nv2a_d3d12_direct(ID3D11Device *device)
+{
+    d12::Device *ours = nv2a_d3d12_device(device);
+    return ours ? &ours->direct : nullptr;
 }

@@ -185,6 +185,7 @@ void Context::IASetVertexBuffers(UINT start, UINT count, ID3D11Buffer *const *bu
                                  const UINT *offsets)
 {
     if (start != 0 || !count) return;   /* the renderer uses slot 0 alone */
+    direct_vertices_ = false;
     change(vertex_buffer_, buffers[0]);
     vertex_stride_ = strides ? strides[0] : 0;
     vertex_offset_ = offsets ? offsets[0] : 0;
@@ -192,6 +193,7 @@ void Context::IASetVertexBuffers(UINT start, UINT count, ID3D11Buffer *const *bu
 
 void Context::IASetIndexBuffer(ID3D11Buffer *buffer, DXGI_FORMAT format, UINT offset)
 {
+    direct_indices_ = false;
     change(index_buffer_, buffer);
     index_format_ = format;
     index_offset_ = offset;
@@ -203,6 +205,50 @@ static void set_constants(Context::ConstantSlot *slots, UINT capacity, UINT star
     for (UINT i = 0; i < count && start + i < capacity; i++) {
         change(slots[start + i].buffer, buffers ? buffers[i] : nullptr);
         slots[start + i].first = first ? first[i] : 0;
+        slots[start + i].direct = 0;
+    }
+}
+
+Nv2aDirectMemory Context::Current(const Nv2aDirectMemory &memory)
+{
+    if (memory.serial == engine.pending()) return memory;
+    /* Allocated before a list was submitted: its bytes into this list's
+     * memory (a slow read of write-combined memory, but rare). */
+    Upload upload = engine.Allocate(memory.size, 256);
+    if (!upload.cpu) return memory;
+    std::memcpy(upload.cpu, memory.cpu, memory.size);
+    counts.direct_copies++;
+    return {upload.cpu, upload.gpu, 0, upload.offset, engine.pending(), memory.size};
+}
+
+void Context::DirectConstants(uint32_t slot, uint32_t stages, Nv2aDirectMemory memory)
+{
+    memory = Current(memory);
+    ConstantSlot *bound[3] = {(stages & 1) && slot < 3 ? &vs_constants_[slot] : nullptr,
+                              (stages & 2) && slot < 3 ? &ps_constants_[slot] : nullptr,
+                              (stages & 4) && slot < 1 ? &gs_constants_[slot] : nullptr};
+    for (ConstantSlot *s : bound)
+        if (s) {
+            change(s->buffer, (ID3D11Buffer *)nullptr);
+            s->first = 0;
+            s->direct = memory.gpu;
+        }
+}
+
+void Context::DirectGeometry(Nv2aDirectMemory memory, uint32_t stride, uint32_t index_at)
+{
+    memory = Current(memory);
+    change(vertex_buffer_, (ID3D11Buffer *)nullptr);
+    direct_vertices_ = true;
+    uint32_t vertex_bytes = index_at != UINT32_MAX && index_at < memory.size ? index_at : memory.size;
+    direct_vertex_view_ = {memory.gpu, vertex_bytes, stride};
+    if (index_at != UINT32_MAX && index_at < memory.size) {
+        change(index_buffer_, (ID3D11Buffer *)nullptr);
+        direct_indices_ = true;
+        direct_index_view_ = {memory.gpu + index_at, memory.size - index_at, DXGI_FORMAT_R32_UINT};
+    } else {
+        change(index_buffer_, (ID3D11Buffer *)nullptr);
+        direct_indices_ = false;
     }
 }
 
@@ -322,6 +368,7 @@ void Context::ClearState()
 {
     vs_ = nullptr; ps_ = nullptr; gs_ = nullptr; cs_ = nullptr; layout_ = nullptr;
     vertex_buffer_ = nullptr; index_buffer_ = nullptr;
+    direct_vertices_ = direct_indices_ = false;
     for (auto &s : vs_constants_) s = ConstantSlot();
     for (auto &s : ps_constants_) s = ConstantSlot();
     for (auto &s : gs_constants_) s = ConstantSlot();
@@ -606,6 +653,7 @@ ID3D12PipelineState *Context::Pipeline()
 
 static D3D12_GPU_VIRTUAL_ADDRESS constants_at(const Context::ConstantSlot &slot, D3D12_GPU_VIRTUAL_ADDRESS zero)
 {
+    if (slot.direct) return slot.direct;
     if (!slot.buffer) return zero;
     D3D12_GPU_VIRTUAL_ADDRESS at = static_cast<Buffer *>(slot.buffer.Get())->Address();
     return at ? at + (UINT64)slot.first * 16 : zero;
@@ -764,19 +812,23 @@ bool Context::PrepareDraw()
         list->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)topology_);
         sent_.topology = topology_;
     }
-    if (vertex_buffer_) {
-        Buffer *buffer = static_cast<Buffer *>(vertex_buffer_.Get());
-        D3D12_VERTEX_BUFFER_VIEW view = {buffer->Address() + vertex_offset_, buffer->desc_.ByteWidth - vertex_offset_,
-                                         vertex_stride_};
+    if (vertex_buffer_ || direct_vertices_) {
+        D3D12_VERTEX_BUFFER_VIEW view = direct_vertex_view_;
+        if (!direct_vertices_) {
+            Buffer *buffer = static_cast<Buffer *>(vertex_buffer_.Get());
+            view = {buffer->Address() + vertex_offset_, buffer->desc_.ByteWidth - vertex_offset_, vertex_stride_};
+        }
         if (fresh || std::memcmp(&view, &sent_.vertices, sizeof view)) {
             list->IASetVertexBuffers(0, 1, &view);
             sent_.vertices = view;
         }
     }
-    if (index_buffer_) {
-        Buffer *buffer = static_cast<Buffer *>(index_buffer_.Get());
-        D3D12_INDEX_BUFFER_VIEW view = {buffer->Address() + index_offset_, buffer->desc_.ByteWidth - index_offset_,
-                                        index_format_};
+    if (index_buffer_ || direct_indices_) {
+        D3D12_INDEX_BUFFER_VIEW view = direct_index_view_;
+        if (!direct_indices_) {
+            Buffer *buffer = static_cast<Buffer *>(index_buffer_.Get());
+            view = {buffer->Address() + index_offset_, buffer->desc_.ByteWidth - index_offset_, index_format_};
+        }
         if (fresh || std::memcmp(&view, &sent_.indices, sizeof view)) {
             list->IASetIndexBuffer(&view);
             sent_.indices = view;

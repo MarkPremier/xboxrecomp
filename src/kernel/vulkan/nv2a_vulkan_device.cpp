@@ -1125,6 +1125,19 @@ Upload Engine::Allocate(VkDeviceSize size, VkDeviceSize align)
     }
 }
 
+void Engine::Reserve(VkDeviceSize size)
+{
+    for (;;) {
+        VkDeviceSize position = ring_head_ % ring_size_;
+        /* Its pieces' alignment, and a wrap to the start. */
+        VkDeviceSize need = size + 4 * 256;
+        if (position + need > ring_size_) need += ring_size_ - position;
+        if (ring_size_ - (ring_head_ - ring_tail_) >= need) return;
+        if (ring_marks_.empty()) { Submit(); continue; }
+        Wait(ring_marks_.front().first);
+    }
+}
+
 bool Engine::AllocatePooled(VkDeviceSize bytes, PoolSlot &slot, Upload &where)
 {
     if (!bytes || bytes > kPoolLargest) return false;
@@ -1556,6 +1569,28 @@ bool Device::Init(IDXGIAdapter1 *chosen)
     access.list = [](void *self) -> void * { return ((Device *)self)->engine.cmd(); };
     access.end = [](void *self) { ((Device *)self)->DlssEnd(); };
     access.idle = [](void *self) { ((Device *)self)->engine.WaitIdle(); };
+    direct.self = this;
+    direct.reserve = [](void *self, uint32_t bytes) -> int {
+        Engine &engine = ((Device *)self)->engine;
+        if (bytes > engine.ring_size() / 8) return 0;
+        engine.Reserve(bytes);
+        return 1;
+    };
+    direct.allocate = [](void *self, uint32_t bytes, uint32_t align, Nv2aDirectMemory *out) -> int {
+        Engine &engine = ((Device *)self)->engine;
+        if (!bytes || bytes > engine.ring_size() / 8) return 0;   /* the ring's own buffer, which binds as anything */
+        Upload upload = engine.Allocate(bytes, align < 16 ? 16 : align);
+        if (!upload.cpu) return 0;
+        *out = {upload.cpu, 0, (uint64_t)upload.buffer, upload.offset, engine.pending(), bytes};
+        return 1;
+    };
+    direct.serial = [](void *self) -> uint64_t { return ((Device *)self)->engine.pending(); };
+    direct.constants = [](void *self, uint32_t slot, uint32_t stages, const Nv2aDirectMemory *memory) {
+        ((Device *)self)->context->DirectConstants(slot, stages, *memory);
+    };
+    direct.geometry = [](void *self, const Nv2aDirectMemory *memory, uint32_t stride, uint32_t index_at) {
+        ((Device *)self)->context->DirectGeometry(*memory, stride, index_at);
+    };
     return true;
 }
 
@@ -2184,4 +2219,10 @@ const Nv2aVulkanAccess *nv2a_vulkan_access(ID3D11Device *device)
 void nv2a_vulkan_background_pipelines(ID3D11Device *device, int on)
 {
     if (vkl::Device *ours = nv2a_vulkan_device(device)) ours->context->BackgroundPipelines(on != 0);
+}
+
+const Nv2aDirect *nv2a_vulkan_direct(ID3D11Device *device)
+{
+    vkl::Device *ours = nv2a_vulkan_device(device);
+    return ours ? &ours->direct : nullptr;
 }

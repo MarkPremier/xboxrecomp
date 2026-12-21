@@ -7,7 +7,14 @@ namespace vkl {
 
 class Context : public StubID3D11DeviceContext1 {
 public:
-    struct ConstantSlot { ComPtr<ID3D11Buffer> buffer; UINT first = 0, count = 0; };
+    /* A buffer bound through Direct3D 11, or memory bound directly
+     * (`direct`, at `direct_offset`, `direct_size` bytes). */
+    struct ConstantSlot {
+        ComPtr<ID3D11Buffer> buffer;
+        UINT first = 0, count = 0;
+        VkBuffer direct = VK_NULL_HANDLE;
+        VkDeviceSize direct_offset = 0, direct_size = 0;
+    };
     explicit Context(Device *device);
     Device *device;
     Engine &engine;
@@ -78,6 +85,10 @@ public:
      * again before the next draw. */
     void Restore() { OnBegin(this); }
     void BackgroundPipelines(bool on) { background_ = on; }
+    /* The renderer's direct path (nv2a_direct.h). */
+    void DirectConstants(uint32_t slot, uint32_t stages, Nv2aDirectMemory memory);
+    void DirectGeometry(Nv2aDirectMemory memory, uint32_t stride, uint32_t index_at);
+    uint64_t direct_copies = 0;   /* memory of an earlier list copied to this one */
     size_t pipeline_count() const { return pipelines_.size(); }
     /* Draws recorded, and skipped: no viewport or target, no pipeline (yet). */
     uint64_t draws = 0, skipped_state = 0, skipped_pipeline = 0;
@@ -110,6 +121,12 @@ private:
     ComPtr<ID3D11Buffer> index_buffer_;
     DXGI_FORMAT index_format_ = DXGI_FORMAT_R16_UINT;
     UINT index_offset_ = 0;
+    /* Vertices and indices bound directly, in place of the buffers. */
+    bool direct_vertices_ = false, direct_indices_ = false;
+    VkBuffer direct_buffer_ = VK_NULL_HANDLE;
+    VkDeviceSize direct_vertex_offset_ = 0, direct_index_offset_ = 0;
+    UINT direct_stride_ = 0;
+    Nv2aDirectMemory Current(const Nv2aDirectMemory &memory);
     ConstantSlot vs_constants_[3], ps_constants_[3], gs_constants_[1], cs_constants_[2];
     ComPtr<ID3D11ShaderResourceView> views_[12];
     ComPtr<ID3D11SamplerState> samplers_[4];

@@ -148,6 +148,10 @@ public:
 
     /* `size` bytes of upload memory for what is recorded now. */
     Upload Allocate(VkDeviceSize size, VkDeviceSize align = 256);
+    /* Room in the ring for `size` bytes of Allocate calls (256-byte aligned at
+     * most) that then do not wait: any waiting is done here. */
+    void Reserve(VkDeviceSize size);
+    VkDeviceSize ring_size() const { return ring_size_; }
     /* Run once the GPU is past what is recorded now (a destroy). */
     void Retire(std::function<void()> release);
 
@@ -525,6 +529,8 @@ public:
     VkPipelineLayout graphics_layout = VK_NULL_HANDLE, compute_layout = VK_NULL_HANDLE;
     /* The DLSS bridge's view of this device. */
     Nv2aVulkanAccess access = {};
+    /* The renderer's direct path (nv2a_direct.h). */
+    Nv2aDirect direct = {};
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override;
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }

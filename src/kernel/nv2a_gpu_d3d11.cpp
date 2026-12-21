@@ -978,6 +978,14 @@ struct DynamicStream {
 static bool constant_no_overwrite;
 static bool d3d12_layer;   /* the device is the Direct3D 12 layer's (RECOMP_RENDERER=d3d12) */
 static bool vulkan_layer;  /* the device is the Vulkan layer's (RECOMP_RENDERER=vulkan) */
+/* On either layer: game draws write their vertices, indices and constants
+ * straight into the layer's upload memory and bind it there (nv2a_direct.h).
+ * RECOMP_DIRECT_UPLOAD=0 keeps them on the Direct3D 11 calls. */
+static const Nv2aDirect *direct;
+/* Whether uploaded_constants is in direct memory (`direct_constants`), not
+ * constant_stream. */
+static bool uploaded_direct;
+static Nv2aDirectMemory direct_constants;
 /* constant_stream.generation when uploaded_constants was written. */
 static uint64_t constant_upload_generation;
 static std::array<DynamicStream,2> vertex_streams;
@@ -3393,7 +3401,11 @@ static void wait_ordering_completion(void)
     static int lag = -1;
     if (lag < 0) {
         const char *value = std::getenv("RECOMP_SYNC_LAG");
-        lag = value ? std::atoi(value) : 16;
+        /* The Direct3D 12 and Vulkan layers submit and wait on their own
+         * fences, cheaply: there the render thread may run further ahead
+         * (lag 31, submit each 16th: 336/340/368 -> 345/347/399 fps at the
+         * test spot, half the time waited). */
+        lag = value ? std::atoi(value) : d3d12_layer || vulkan_layer ? 31 : 16;
         if (lag < 0) lag = 0;
         if (lag > 31) lag = 31;
     }
@@ -3407,7 +3419,7 @@ static void wait_ordering_completion(void)
     static unsigned flushed;   /* events submitted so far */
     if (flush_every < 0) {
         const char *value = std::getenv("RECOMP_SYNC_FLUSH");
-        flush_every = value ? std::atoi(value) : 8;
+        flush_every = value ? std::atoi(value) : d3d12_layer || vulkan_layer ? 16 : 8;
         if (flush_every < 1) flush_every = 1;
     }
     unsigned slot = produced++ & 31u;
@@ -4797,6 +4809,7 @@ static bool initialize_pipeline()
     if (FAILED(device->CreateBuffer(&buffer, nullptr, &constant_buffer)) ||
         FAILED(device->CreateRasterizerState(&raster, &rasterizer))) return false;
     uploaded_constants_valid = false;
+    uploaded_direct = false;
     return SUCCEEDED(device->CreateInputLayout(elements, (UINT)(sizeof elements / sizeof elements[0]),
         vertex_code->GetBufferPointer(), vertex_code->GetBufferSize(), &input_layout));
 }
@@ -7158,9 +7171,12 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             }
         }
     }
-    ComPtr<ID3D11BlendState> blending;
+    /* The draw's state objects and views are kept from draw to draw: the same
+     * object again (most draws) is then no AddRef and Release, here or in the
+     * Direct3D 12 and Vulkan layers. Every draw sets every one of them. */
+    static ComPtr<ID3D11BlendState> blending;
     if (!make_blend(*state, blending)) return reject("blend state");
-    ComPtr<ID3D11RasterizerState> raster_state;
+    static ComPtr<ID3D11RasterizerState> raster_state;
     if (!make_rasterizer(*state, raster_state)) return reject("culling, front face or polygon fill");
     for (uint32_t vertex = 0; !state->vertex_program && !state->fixed_transform && vertex < count; vertex++)
         if (!nv_cpu_finite(vertices[vertex].position[0]) || !nv_cpu_finite(vertices[vertex].position[1]) ||
@@ -7203,11 +7219,13 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         depth_description.StencilReadMask, depth_description.StencilWriteMask,
         (uint32_t)depth_description.FrontFace.StencilFailOp, (uint32_t)depth_description.FrontFace.StencilDepthFailOp,
         (uint32_t)depth_description.FrontFace.StencilPassOp};
-    ComPtr<ID3D11DepthStencilState> depth_state;
-    if (!state->stencil_enable) depth_state = depth_states[depth_key];
+    static ComPtr<ID3D11DepthStencilState> depth_state;
+    ID3D11DepthStencilState *found_depth_state = nullptr;
+    if (!state->stencil_enable) found_depth_state = depth_states[depth_key].Get();
     else for (const auto &entry : stencil_states)
-        if (entry.key == stencil_key) { depth_state = entry.state; break; }
-    if (!depth_state) {
+        if (entry.key == stencil_key) { found_depth_state = entry.state.Get(); break; }
+    if (found_depth_state) depth_state = found_depth_state;
+    else {
         if (FAILED(device->CreateDepthStencilState(&depth_description, &depth_state))) return 0;
         if (!state->stencil_enable) depth_states[depth_key] = depth_state;
         else {
@@ -7216,8 +7234,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         }
         gpu_timing.depth_created++;
     }
-    std::array<ComPtr<ID3D11ShaderResourceView>,4> views;
-    std::array<ComPtr<ID3D11SamplerState>,4> samplers;
+    static std::array<ComPtr<ID3D11ShaderResourceView>,4> views;
+    static std::array<ComPtr<ID3D11SamplerState>,4> samplers;
     uint32_t signed_texture_stages = 0, packed_texture_stages = 0;
     Constants constants = {};
     D3D11_RECT clip = {(LONG)std::min(state->clip_x, state->width), (LONG)std::min(state->clip_y, state->height),
@@ -7444,7 +7462,11 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
                     return reject("diffuse reflection look-ahead has no color result");
             }
         }
-        if (!nv2a_gpu_texture_mode_samples(mode)) continue;
+        if (!nv2a_gpu_texture_mode_samples(mode)) {
+            views[stage] = nullptr;
+            samplers[stage] = nullptr;
+            continue;
+        }
         const auto &binding = state->textures[stage];
         if (binding.disabled || !nv2a_gpu_texture_enabled(&binding)) {
             /* See gpu_raster_batch: a disabled texture sampled by the shader
@@ -7453,6 +7475,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             ID3D11ShaderResourceView *white = default_white_view();
             if (!white) return reject("default white texture");
             views[stage] = white;
+            samplers[stage] = nullptr;
             constants.texture_info[stage][0] = 1.0f;
             constants.texture_info[stage][1] = 1.0f;
             constants.texture_info[stage][2] = 0.0f;
@@ -7584,6 +7607,13 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     UINT index_bytes = state->indices ? state->index_count * sizeof(uint32_t) : 0;
     UINT vertex_offset = 0, index_offset = 0;
     ID3D11Buffer *geometry_buffer = vertex_stream.buffer.Get();
+    /* Room for all of this draw's direct uploads at once, so none of them
+     * waits (and starts another command list) between the others. */
+    const bool direct_draw = direct &&
+        direct->reserve(direct->self, (cached_geometry ? 0u : vertex_bytes + index_bytes) + kConstantSlot +
+                                      (taa_draw && taa_before ? 3072u : 0u));
+    Nv2aDirectMemory direct_geometry = {};
+    bool direct_geometry_bound = false;
     if (cached_geometry) {
         if (cached_geometry->stride != vertex_stride ||
             cached_geometry->index_count != (state->indices ? state->index_count : 0u))
@@ -7597,13 +7627,23 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         static std::vector<uint8_t> keep;
         const bool keeping = geometry_mode == 2 && vertex_bytes + index_bytes <= (64u << 20);
         /* Vertex and index data share one dynamic buffer, appended and unmapped
-         * before the draw (see map_stream). */
-        if (!map_stream(vertex_stream, vertex_bytes + index_bytes,
-                        D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER, "geometry", vertex_offset))
-            return 0;
-        geometry_buffer = vertex_stream.buffer.Get();
+         * before the draw (see map_stream) -- or one piece of direct memory. */
+        uint8_t *stream_destination;
+        if (direct_draw) {
+            if (!direct->allocate(direct->self, vertex_bytes + index_bytes, 16, &direct_geometry))
+                return reject("direct geometry");
+            stream_destination = direct_geometry.cpu;
+            direct_geometry_bound = true;
+            gpu_timing.stream_appends++;
+        } else {
+            if (!map_stream(vertex_stream, vertex_bytes + index_bytes,
+                            D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER, "geometry", vertex_offset))
+                return 0;
+            geometry_buffer = vertex_stream.buffer.Get();
+            stream_destination = (uint8_t *)vertex_stream.mapped.pData + vertex_offset;
+        }
         if (keeping) keep.resize(vertex_bytes + index_bytes);
-        uint8_t *vertex_destination = keeping ? keep.data() : (uint8_t *)vertex_stream.mapped.pData + vertex_offset;
+        uint8_t *vertex_destination = keeping ? keep.data() : stream_destination;
         if (state->vertex_program) for (uint32_t vertex = 0; vertex < count; vertex++) {
             uint8_t *packed = vertex_destination + vertex * vertex_stride;
             for (uint32_t a = 0; a < packed_count; a++)
@@ -7612,10 +7652,9 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         else for (uint32_t vertex = 0; vertex < count; vertex++)
             std::memcpy(vertex_destination + vertex * vertex_stride, &vertices[vertex], offsetof(Nv2aGpuVertex, attributes));
         if (state->indices) std::memcpy(vertex_destination + vertex_bytes, state->indices, index_bytes);
-        if (keeping)
-            std::memcpy((uint8_t *)vertex_stream.mapped.pData + vertex_offset, keep.data(), vertex_bytes + index_bytes);
+        if (keeping) std::memcpy(stream_destination, keep.data(), vertex_bytes + index_bytes);
         if (state->indices) index_offset = vertex_offset + vertex_bytes;
-        release_stream(vertex_stream);
+        if (!direct_draw) release_stream(vertex_stream);
         if (keeping) {
             D3D11_BUFFER_DESC description = {};
             description.ByteWidth = vertex_bytes + index_bytes;
@@ -7639,12 +7678,18 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             }
         }
     }
-    if (state->indices) context->IASetIndexBuffer(geometry_buffer, DXGI_FORMAT_R32_UINT, index_offset);
+    if (direct_geometry_bound) {}   /* bound with the vertices below */
+    else if (state->indices) context->IASetIndexBuffer(geometry_buffer, DXGI_FORMAT_R32_UINT, index_offset);
     else context->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
     /* A temporal-AA draw's constants of the frame before (cbuffer b2). */
     ID3D11Buffer *previous_buffer = nullptr;
     UINT previous_first = 0;
-    if (taa_draw && taa_before) {
+    Nv2aDirectMemory direct_previous = {};
+    if (taa_draw && taa_before && direct_draw) {
+        if (direct->allocate(direct->self, 3072, 256, &direct_previous))
+            std::memcpy(direct_previous.cpu, taa_before, 3072);
+        else constants.taa[2] = 0.0f;
+    } else if (taa_draw && taa_before) {
         UINT offset = 0;
         if (map_stream(taa.previous_stream, 3072, D3D11_BIND_CONSTANT_BUFFER, "TAA constants", offset)) {
             std::memcpy((uint8_t *)taa.previous_stream.mapped.pData + offset, taa_before, 3072);
@@ -7657,7 +7702,21 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     bool constants_ring = false;
     {
         GpuTimer constants_timer(gpu_timing.constants);
-        if (context1 && uploaded_constants_valid && constant_stream.buffer &&
+        if (direct_draw) {
+            /* Reused only on the same command list: memory of an earlier one
+             * would be copied to this one at the bind. */
+            if (uploaded_constants_valid && uploaded_direct && direct_constants.serial == direct->serial(direct->self) &&
+                    !std::memcmp(&uploaded_constants, &constants, sizeof constants)) {
+                gpu_timing.constant_reuses++;
+            } else {
+                if (!direct->allocate(direct->self, kConstantSlot, 256, &direct_constants))
+                    return reject("direct constants");
+                std::memcpy(direct_constants.cpu, &constants, sizeof constants);
+                uploaded_constants = constants;
+                uploaded_constants_valid = uploaded_direct = true;
+                gpu_timing.constant_uploads++;
+            }
+        } else if (context1 && uploaded_constants_valid && !uploaded_direct && constant_stream.buffer &&
                 constant_upload_generation == constant_stream.generation &&
                 !std::memcmp(&uploaded_constants, &constants, sizeof constants)) {
             /* Same constants as the last upload this frame: rebind its offset. */
@@ -7673,6 +7732,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             constant_upload_offset = constants_offset;
             uploaded_constants = constants;
             uploaded_constants_valid = true;
+            uploaded_direct = false;
             gpu_timing.constant_uploads++;
             constants_ring = true;
         } else {
@@ -7683,6 +7743,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             context->Unmap(constant_buffer.Get(), 0);
             uploaded_constants = constants;
             uploaded_constants_valid = true;
+            uploaded_direct = false;
             gpu_timing.constant_uploads++;
         }
     }
@@ -7768,7 +7829,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         taa_frame.motion_draws++;
     } else context->OMSetRenderTargets(1, &target, depth_target);
     context->OMSetDepthStencilState(depth_state.Get(), state->stencil_reference & 255u); context->OMSetBlendState(blending.Get(), blend_color, ~0u);
-    context->IASetInputLayout(guest_vertex ? guest_vertex->layout.Get() : input_layout.Get()); context->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
+    context->IASetInputLayout(guest_vertex ? guest_vertex->layout.Get() : input_layout.Get());
+    if (direct_geometry_bound)
+        direct->geometry(direct->self, &direct_geometry, stride, state->indices ? vertex_bytes : UINT32_MAX);
+    else context->IASetVertexBuffers(0, 1, buffers, &stride, &offset);
     context->IASetPrimitiveTopology(state->topology == NV2A_GPU_TOPOLOGY_LINES ? D3D11_PRIMITIVE_TOPOLOGY_LINELIST :
                                     state->topology == NV2A_GPU_TOPOLOGY_POINTS ? D3D11_PRIMITIVE_TOPOLOGY_POINTLIST :
                                     D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -7779,7 +7843,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         guest_vertex || state->fixed_transform || state->flat_shading || squeeze_2d ? geometry_shader.Get() : nullptr;
     context->GSSetShader(geometry, nullptr, 0);
     context->PSSetShader(program, nullptr, 0);
-    if (constants_ring && context1) {
+    if (direct_draw) {
+        direct->constants(direct->self, 0, 1 | 2 | 4, &direct_constants);
+        if (direct_previous.cpu) direct->constants(direct->self, 2, 1, &direct_previous);
+    } else if (constants_ring && context1) {
         UINT first = constants_offset / 16u, num = kConstantCount;
         context1->VSSetConstantBuffers1(0, 1, &constant_ring_buffer, &first, &num);
         context1->PSSetConstantBuffers1(0, 1, &constant_ring_buffer, &first, &num);
@@ -7849,8 +7916,14 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     bool stencil_writes = state->stencil_enable && (state->stencil_write_mask & 255u) &&
         (state->stencil_fail != 0x1E00 || state->stencil_depth_fail != 0x1E00 || state->stencil_pass != 0x1E00);
     if (depth && ((state->depth_enable && state->depth_mask) || stencil_writes) && writes) mark_written_region(*depth, region);
-    ID3D11ShaderResourceView *empty[12] = {};
-    context->PSSetShaderResources(0, 12, empty);
+    /* Direct3D 11 would unbind these itself when one became a target, with a
+     * warning; unbinding after every draw avoids that. The layers unbind and
+     * refuse alike without a word (Context::ForgetShaderResource), and leaving
+     * the views bound lets the next draw's same views cost nothing there. */
+    if (!d3d12_layer && !vulkan_layer) {
+        ID3D11ShaderResourceView *empty[12] = {};
+        context->PSSetShaderResources(0, 12, empty);
+    }
     return 1;
 }
 
@@ -7972,6 +8045,12 @@ extern "C" int nv2a_gpu_available(void)
             if (SUCCEEDED(result)) level = D3D_FEATURE_LEVEL_11_0;
             vulkan_layer = vulkan_shaders = SUCCEEDED(result);
             std::fprintf(stderr, "[GPU-D3D11] Vulkan: %s\n", SUCCEEDED(result) ? "in use" : "unavailable, Direct3D 11");
+        }
+        if (SUCCEEDED(result) && (d3d12_layer || vulkan_layer)) {
+            const char *upload = std::getenv("RECOMP_DIRECT_UPLOAD");
+            if (!upload || std::strcmp(upload, "0"))
+                direct = d3d12_layer ? nv2a_d3d12_direct(device.Get()) : nv2a_vulkan_direct(device.Get());
+            std::fprintf(stderr, "[GPU-D3D11] direct uploads: %s\n", direct ? "on" : "off");
         }
         if (FAILED(result) && adapter)
             result = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,

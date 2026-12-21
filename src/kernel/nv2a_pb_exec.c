@@ -3001,7 +3001,27 @@ static void geometry_hash_bytes(GeometryHash *h, const uint8_t *p, size_t n)
 {
     uint64_t a = h->a, b = h->b, w;
     size_t i = 0;
-    /* Two independent lanes over alternating words keep the CRC unit busy. */
+    /* Independent lanes over successive words keep the CRC unit busy: it
+     * takes a word a cycle but gives the result three later, so four lanes
+     * run at its full rate where two ran at two thirds of it. */
+    if (n >= 64) {
+        /* The new lanes start from constants and are folded in through a
+         * multiply: CRC is linear, so lanes seeded from a and b and folded in
+         * by CRC alone cancel everything hashed into a and b before (the
+         * layout words), and same-bytes geometry of another layout collided. */
+        uint64_t c = 0x452821E638D01377ull, e = 0xBE5466CF34E90C6Cull;
+        for (; i + 32 <= n; i += 32) {
+            uint64_t w0, w1, w2, w3;
+            memcpy(&w0, p + i, 8); memcpy(&w1, p + i + 8, 8);
+            memcpy(&w2, p + i + 16, 8); memcpy(&w3, p + i + 24, 8);
+            a = _mm_crc32_u64(a, w0);
+            b = _mm_crc32_u64(b, w1);
+            c = _mm_crc32_u64(c, w2);
+            e = _mm_crc32_u64(e, w3);
+        }
+        a = _mm_crc32_u64(a, c * 0x9E3779B97F4A7C15ull);
+        b = _mm_crc32_u64(b, e * 0xC2B2AE3D27D4EB4Full);
+    }
     for (; i + 16 <= n; i += 16) {
         uint64_t w0, w1;
         memcpy(&w0, p + i, 8); memcpy(&w1, p + i + 8, 8);

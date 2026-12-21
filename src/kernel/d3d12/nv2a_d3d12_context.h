@@ -7,7 +7,9 @@ namespace d12 {
 
 class Context : public StubID3D11DeviceContext1 {
 public:
-    struct ConstantSlot { ComPtr<ID3D11Buffer> buffer; UINT first = 0; };
+    /* A buffer bound through Direct3D 11, or memory bound directly (`direct`,
+     * its GPU address). */
+    struct ConstantSlot { ComPtr<ID3D11Buffer> buffer; UINT first = 0; D3D12_GPU_VIRTUAL_ADDRESS direct = 0; };
     explicit Context(Device *device);
     Device *device;
     Engine &engine;
@@ -72,6 +74,10 @@ public:
     void STDMETHODCALLTYPE Flush() override;
     void STDMETHODCALLTYPE ClearState() override;
 
+    /* The renderer's direct path (nv2a_direct.h). */
+    void DirectConstants(uint32_t slot, uint32_t stages, Nv2aDirectMemory memory);
+    void DirectGeometry(Nv2aDirectMemory memory, uint32_t stride, uint32_t index_at);
+
     /* For the swap chain and the DLSS bridge. */
     void Transition(ResourceData *data, D3D12_RESOURCE_STATES state);
     void FlushBarriers();
@@ -87,7 +93,7 @@ public:
     size_t sampler_table_count() const { return sampler_tables_.size(); }
     /* Per-draw work, for the stats (RECOMP_D3D12_STATS). */
     struct Counts {
-        uint64_t draws, pipeline_lookups, view_tables, sampler_tables, barriers;
+        uint64_t draws, pipeline_lookups, view_tables, sampler_tables, barriers, direct_copies;
         uint64_t pipelines_made, draws_waited;
         double pipeline_seconds, pipeline_longest;   /* making them, all threads */
     } counts = {};
@@ -113,6 +119,12 @@ private:
     ComPtr<ID3D11Buffer> index_buffer_;
     DXGI_FORMAT index_format_ = DXGI_FORMAT_R16_UINT;
     UINT index_offset_ = 0;
+    /* Vertices and indices bound directly, in place of the buffers. */
+    bool direct_vertices_ = false, direct_indices_ = false;
+    D3D12_VERTEX_BUFFER_VIEW direct_vertex_view_ = {};
+    D3D12_INDEX_BUFFER_VIEW direct_index_view_ = {};
+    /* Direct memory of an earlier list, copied to this one. */
+    Nv2aDirectMemory Current(const Nv2aDirectMemory &memory);
     ConstantSlot vs_constants_[3], ps_constants_[3], gs_constants_[1], cs_constants_[2];
     ComPtr<ID3D11ShaderResourceView> views_[12];
     ComPtr<ID3D11SamplerState> samplers_[4];

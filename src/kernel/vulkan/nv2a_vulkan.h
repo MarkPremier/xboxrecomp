@@ -14,6 +14,7 @@
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
+#include "../nv2a_direct.h"
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -31,6 +32,8 @@ HRESULT nv2a_vulkan_create_swap_chain(ID3D11Device *device, HWND window, const D
 
 /* As nv2a_d3d12_background_pipelines. */
 void nv2a_vulkan_background_pipelines(ID3D11Device *device, int on);
+/* As nv2a_d3d12_direct. */
+const Nv2aDirect *nv2a_vulkan_direct(ID3D11Device *device);
 
 /* For NVIDIA DLSS (dlss_bridge.dll, which declares the same structs: keep the
  * two alike), as nv2a_d3d12_access: its work recorded in the renderer's own

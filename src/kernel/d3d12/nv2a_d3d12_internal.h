@@ -94,6 +94,10 @@ public:
 
     /* `size` bytes of upload memory for the list being recorded. */
     Upload Allocate(uint64_t size, uint64_t align = 256);
+    /* Room in the ring for `size` bytes of Allocate calls (256-byte aligned at
+     * most) that then do not wait: any waiting is done here. */
+    void Reserve(uint64_t size);
+    uint64_t ring_size() const { return ring_size_; }
     /* Kept alive until the GPU is past what is recorded now. */
     void Retire(ComPtr<ID3D12Resource> resource);
 
@@ -455,6 +459,8 @@ public:
     ComPtr<ID3D12RootSignature> graphics_root, compute_root;
     /* The DLSS bridge's view of this device. */
     Nv2aD3D12Access access = {};
+    /* The renderer's direct path (nv2a_direct.h). */
+    Nv2aDirect direct = {};
 
     /* IUnknown, shared by both interfaces */
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override;

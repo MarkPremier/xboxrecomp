@@ -13,6 +13,7 @@
 #pragma once
 #include <d3d11_1.h>
 #include <dxgi1_6.h>
+#include "../nv2a_direct.h"
 
 /* A Direct3D 11 device and immediate context on a Direct3D 12 device made on
  * `adapter` (null: the default). */
@@ -56,3 +57,7 @@ const Nv2aD3D12Access *nv2a_d3d12_access(ID3D11Device *device);
  * whose shaders already wait the same way, and leaves it off for its own
  * passes. Nothing on another device. */
 void nv2a_d3d12_background_pipelines(ID3D11Device *device, int on);
+
+/* The renderer's direct path on `device` (see nv2a_direct.h); null when
+ * `device` is not one of these. */
+const Nv2aDirect *nv2a_d3d12_direct(ID3D11Device *device);

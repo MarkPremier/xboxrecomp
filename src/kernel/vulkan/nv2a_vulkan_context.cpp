@@ -131,6 +131,7 @@ void Context::IASetVertexBuffers(UINT start, UINT count, ID3D11Buffer *const *bu
                                  const UINT *offsets)
 {
     if (start != 0 || !count) return;   /* the renderer uses slot 0 alone */
+    direct_vertices_ = false;
     change(vertex_buffer_, buffers[0]);
     vertex_stride_ = strides ? strides[0] : 0;
     vertex_offset_ = offsets ? offsets[0] : 0;
@@ -138,6 +139,7 @@ void Context::IASetVertexBuffers(UINT start, UINT count, ID3D11Buffer *const *bu
 
 void Context::IASetIndexBuffer(ID3D11Buffer *buffer, DXGI_FORMAT format, UINT offset)
 {
+    direct_indices_ = false;
     change(index_buffer_, buffer);
     index_format_ = format;
     index_offset_ = offset;
@@ -150,6 +152,53 @@ static void set_constants(Context::ConstantSlot *slots, UINT capacity, UINT star
         change(slots[start + i].buffer, buffers ? buffers[i] : nullptr);
         slots[start + i].first = first ? first[i] : 0;
         slots[start + i].count = number ? number[i] : 0;
+        slots[start + i].direct = VK_NULL_HANDLE;
+    }
+}
+
+Nv2aDirectMemory Context::Current(const Nv2aDirectMemory &memory)
+{
+    if (memory.serial == engine.pending()) return memory;
+    /* Allocated before the command buffer was submitted: its bytes into this
+     * one's memory (a slow read of write-combined memory, but rare). */
+    Upload upload = engine.Allocate(memory.size, 256);
+    if (!upload.cpu) return memory;
+    std::memcpy(upload.cpu, memory.cpu, memory.size);
+    direct_copies++;
+    return {upload.cpu, 0, (uint64_t)upload.buffer, upload.offset, engine.pending(), memory.size};
+}
+
+void Context::DirectConstants(uint32_t slot, uint32_t stages, Nv2aDirectMemory memory)
+{
+    memory = Current(memory);
+    ConstantSlot *bound[3] = {(stages & 1) && slot < 3 ? &vs_constants_[slot] : nullptr,
+                              (stages & 2) && slot < 3 ? &ps_constants_[slot] : nullptr,
+                              (stages & 4) && slot < 1 ? &gs_constants_[slot] : nullptr};
+    for (ConstantSlot *s : bound)
+        if (s) {
+            change(s->buffer, (ID3D11Buffer *)nullptr);
+            s->first = s->count = 0;
+            s->direct = (VkBuffer)memory.buffer;
+            s->direct_offset = memory.offset;
+            s->direct_size = memory.size;
+        }
+}
+
+void Context::DirectGeometry(Nv2aDirectMemory memory, uint32_t stride, uint32_t index_at)
+{
+    memory = Current(memory);
+    change(vertex_buffer_, (ID3D11Buffer *)nullptr);
+    direct_vertices_ = true;
+    direct_buffer_ = (VkBuffer)memory.buffer;
+    direct_vertex_offset_ = memory.offset;
+    direct_stride_ = stride;
+    if (index_at != UINT32_MAX && index_at < memory.size) {
+        change(index_buffer_, (ID3D11Buffer *)nullptr);
+        direct_indices_ = true;
+        direct_index_offset_ = memory.offset + index_at;
+    } else {
+        change(index_buffer_, (ID3D11Buffer *)nullptr);
+        direct_indices_ = false;
     }
 }
 
@@ -271,6 +320,7 @@ void Context::ClearState()
 {
     vs_ = nullptr; ps_ = nullptr; gs_ = nullptr; cs_ = nullptr; layout_ = nullptr;
     vertex_buffer_ = nullptr; index_buffer_ = nullptr;
+    direct_vertices_ = direct_indices_ = false;
     for (auto &s : vs_constants_) s = ConstantSlot();
     for (auto &s : ps_constants_) s = ConstantSlot();
     for (auto &s : gs_constants_) s = ConstantSlot();
@@ -696,6 +746,7 @@ void Context::BeginRendering()
 static VkDescriptorBufferInfo constants_info(const Context::ConstantSlot &slot, Engine &engine)
 {
     VkDeviceSize limit = engine.properties.limits.maxUniformBufferRange;
+    if (slot.direct) return {slot.direct, slot.direct_offset, std::min(slot.direct_size, limit)};
     Buffer *buffer = static_cast<Buffer *>(slot.buffer.Get());
     if (!buffer) return {engine.zero_buffer, 0, 65536};
     VkDeviceSize base = 0;
@@ -809,7 +860,11 @@ bool Context::PrepareDraw()
     const bool fresh = !sent_.valid;
     VkBuffer vertices = VK_NULL_HANDLE;
     VkDeviceSize vertex_offset = 0, vertex_stride = 0;
-    if (vertex_buffer_) {
+    if (direct_vertices_) {
+        vertices = direct_buffer_;
+        vertex_offset = direct_vertex_offset_;
+        vertex_stride = direct_stride_;
+    } else if (vertex_buffer_) {
         vertices = static_cast<Buffer *>(vertex_buffer_.Get())->Handle(vertex_offset);
         vertex_offset += vertex_offset_;
         vertex_stride = vertex_stride_;
@@ -821,11 +876,19 @@ bool Context::PrepareDraw()
         sent_.vertex_offset = vertex_offset;
         sent_.vertex_stride = vertex_stride;
     }
-    if (index_buffer_) {
+    if (index_buffer_ || direct_indices_) {
         VkDeviceSize offset = 0;
-        VkBuffer handle = static_cast<Buffer *>(index_buffer_.Get())->Handle(offset);
-        offset += index_offset_;
-        VkIndexType type = index_format_ == DXGI_FORMAT_R32_UINT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+        VkBuffer handle;
+        VkIndexType type;
+        if (direct_indices_) {
+            handle = direct_buffer_;
+            offset = direct_index_offset_;
+            type = VK_INDEX_TYPE_UINT32;
+        } else {
+            handle = static_cast<Buffer *>(index_buffer_.Get())->Handle(offset);
+            offset += index_offset_;
+            type = index_format_ == DXGI_FORMAT_R32_UINT ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+        }
         if (handle && (fresh || handle != sent_.indices || offset != sent_.index_offset || type != sent_.index_type)) {
             vkCmdBindIndexBuffer(cmd, handle, offset, type);
             sent_.indices = handle;
@@ -844,7 +907,7 @@ void Context::Draw(UINT count, UINT start)
 
 void Context::DrawIndexed(UINT count, UINT start, INT base)
 {
-    if (index_buffer_ && PrepareDraw()) vkCmdDrawIndexed(engine.cmd(), count, 1, start, base, 0);
+    if ((index_buffer_ || direct_indices_) && PrepareDraw()) vkCmdDrawIndexed(engine.cmd(), count, 1, start, base, 0);
 }
 
 void Context::Dispatch(UINT x, UINT y, UINT z)

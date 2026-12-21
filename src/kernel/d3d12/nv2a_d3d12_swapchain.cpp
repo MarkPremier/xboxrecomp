@@ -118,12 +118,13 @@ static void report_stats(Device *device)
     static Context::Counts before = {};
     const Context::Counts &counts = device->context->counts;
     std::fprintf(stderr, "[D3D12]   per period: %llu draws, %llu pipeline lookups, %llu view tables, %llu sampler tables, "
-                 "%llu barriers; %llu pipeline states made in %.0f ms (longest %.0f ms), %llu draws waited for one\n",
+                 "%llu barriers, %llu direct copies; %llu pipeline states made in %.0f ms (longest %.0f ms), %llu draws waited for one\n",
                  (unsigned long long)(counts.draws - before.draws),
                  (unsigned long long)(counts.pipeline_lookups - before.pipeline_lookups),
                  (unsigned long long)(counts.view_tables - before.view_tables),
                  (unsigned long long)(counts.sampler_tables - before.sampler_tables),
                  (unsigned long long)(counts.barriers - before.barriers),
+                 (unsigned long long)(counts.direct_copies - before.direct_copies),
                  (unsigned long long)(counts.pipelines_made - before.pipelines_made),
                  (counts.pipeline_seconds - before.pipeline_seconds) * 1e3, counts.pipeline_longest * 1e3,
                  (unsigned long long)(counts.draws_waited - before.draws_waited));
