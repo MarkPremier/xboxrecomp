@@ -42,6 +42,8 @@ target_include_directories(xbox_kernel PUBLIC
 
 if(WIN32)
     target_sources(xbox_kernel PRIVATE nv2a_gpu_d3d11.cpp
+        # The renderer's GPU interface (nv2a_gfx.h) on Direct3D 11.
+        nv2a_gfx_d3d11.cpp
         # The renderer's Direct3D 11 calls on Direct3D 12 (RECOMP_RENDERER=d3d12).
         d3d12/nv2a_d3d12_device.cpp d3d12/nv2a_d3d12_context.cpp d3d12/nv2a_d3d12_swapchain.cpp)
     # ... and on Vulkan (RECOMP_RENDERER=vulkan): vulkan-1.dll is loaded at run
