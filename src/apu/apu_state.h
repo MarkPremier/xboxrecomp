@@ -100,6 +100,11 @@ static inline float run_svf(sv_filter *sv, float in) {
 #define HRTF_MAX_DELAY_SAMPLES  42
 #define HRTF_BUFLEN             (HRTF_NUM_TAPS + HRTF_MAX_DELAY_SAMPLES)
 #define HRTF_PARAM_SMOOTH_ALPHA 0.01f
+/* One scale for both ears and every direction: the title's filters hold the
+ * difference in level between the ears (3 to 5 dB for a sound at the side),
+ * which bringing each to unity gain threw away. This one leaves a sound ahead
+ * of the listener as loud as that did. The hardware's own is not known. */
+#define HRTF_COEFF_SCALE        (1.0f / 6.0f)
 
 typedef struct {
     int buf_pos;
@@ -128,15 +133,8 @@ hrtf_filter_set_target_params(HrtfFilter *f, float hrir_coeff[2][HRTF_NUM_TAPS],
     f->itd_tar = fmaxf(-(float)HRTF_MAX_DELAY_SAMPLES,
                         fminf(itd, (float)HRTF_MAX_DELAY_SAMPLES));
     for (int ch = 0; ch < 2; ch++) {
-        float *coeff = f->ch[ch].hrir_coeff_tar;
-        memcpy(coeff, hrir_coeff[ch], sizeof(f->ch[ch].hrir_coeff_tar));
-        float s = 0.0f;
         for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-            s += fabsf(coeff[k]);
-        }
-        if (s == 0.0f || s == 1.0f) break;
-        for (int k = 0; k < HRTF_NUM_TAPS; k++) {
-            coeff[k] /= s;
+            f->ch[ch].hrir_coeff_tar[k] = hrir_coeff[ch][k] * HRTF_COEFF_SCALE;
         }
     }
 }

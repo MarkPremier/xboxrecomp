@@ -276,12 +276,17 @@ void mcpx_apu_voice_idle_end(MCPXAPUState *d, uint32_t voice)
  * HRIR coefficient setter
  * ============================================================ */
 
+/* The coefficients are sign and magnitude, not two's complement: the title's
+ * read "13 11 -3 -5 -1 -5 -6 2 10" that way and "13 11 -125 -123 -127 -123
+ * -122 2 10" the other, which made every small negative one nearly full scale
+ * and each 3D sound's filter a noise (issue #51: muddy, garbled). */
 static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
-                               int8_t value)
+                               uint8_t value)
 {
     int entry = d->vp.hrtf.current_entry;
     if (out_of_range("HRTF entry", (unsigned int)entry, HRTF_ENTRY_COUNT)) return;
-    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
+    d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] =
+        (value & 0x80 ? -1.0f : 1.0f) * (value & 0x7F) / 128.0f;
 }
 
 /* ============================================================
@@ -673,10 +678,10 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         /* Handle range-based cases that can't use case ranges in MSVC */
         if (method >= NV1BA0_PIO_SET_HRIR && method < NV1BA0_PIO_SET_HRIR_X) {
             slot = (method - NV1BA0_PIO_SET_HRIR) / 4;   /* set_hrir_coeff_tar checks the entry */
-            int8_t left0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
-            int8_t right0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
-            int8_t left1 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT1);
-            int8_t right1 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT1);
+            uint8_t left0 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
+            uint8_t right0 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
+            uint8_t left1 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT1);
+            uint8_t right1 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT1);
             int coeff_idx = slot * 2;
             set_hrir_coeff_tar(d, 0, coeff_idx, left0);
             set_hrir_coeff_tar(d, 1, coeff_idx, right0);
@@ -684,8 +689,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             set_hrir_coeff_tar(d, 1, coeff_idx + 1, right1);
         } else if (method == NV1BA0_PIO_SET_HRIR_X) {
             if (out_of_range("HRTF entry", d->vp.hrtf.current_entry, HRTF_ENTRY_COUNT)) break;
-            int8_t left30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
-            int8_t right30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
+            uint8_t left30 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
+            uint8_t right30 = (uint8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
             int16_t itd = (int16_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
             set_hrir_coeff_tar(d, 0, 30, left30);
             set_hrir_coeff_tar(d, 1, 30, right30);
@@ -1377,13 +1382,15 @@ static void voice_process(MCPXAPUState *d,
         }
     }
 
-    /* HRTF processing for 3D voices */
+    /* HRTF processing for 3D voices: one sound in, an ear's each out */
+    bool placed = false;
     if (v < MCPX_HW_MAX_3D_VOICES && apu_hrtf_enabled()) {
         uint16_t hrtf_handle =
             (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
                                      NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
         if (hrtf_handle != HRTF_NULL_HANDLE) {
             hrtf_filter_process(&d->vp.filters[v].hrtf, samples, samples);
+            placed = true;
         }
     }
 
@@ -1399,12 +1406,21 @@ static void voice_process(MCPXAPUState *d,
             hr = (float)(1 << d->vp.submix_headroom[bin[b]]);
         }
         g *= attenuate(vol[b]) / hr;
-        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            mixbins[bin[b]][i] += g * samples[i][b % channels];
+        /* A placed voice's first four volumes go to the submixes DirectSound
+         * sets as front left, back left, front right, back right (6 8 7 9):
+         * two for the left ear, two for the right. All four used to get the
+         * left one, as the voice is mono, and every 3D sound came from the
+         * middle. The rest (the reverb's send) take both ears'. */
+        float left = b % channels ? 0.0f : g, right = b % channels ? g : 0.0f;
+        if (placed && channels == 1) {
+            left = b < 2 ? g : b < 4 ? 0.0f : g * 0.5f;
+            right = g - left;
         }
-        if (tracing)
-            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
-                trace_peak = fmaxf(trace_peak, fabsf(g * samples[i][b % channels]));
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+            float out = left * samples[i][0] + right * samples[i][1];
+            mixbins[bin[b]][i] += out;
+            if (tracing) trace_peak = fmaxf(trace_peak, fabsf(out));
+        }
     }
     if (voice_trace_pending[v] && trace_peak > 0.0f) {
         trace_voice_event(d, v, "mixed");
@@ -1628,6 +1644,24 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
                                 voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V6BIN),
                                 voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V7BIN));
                     }
+                    if (v < MCPX_HW_MAX_3D_VOICES) {
+                        /* Its place: the title's filter for each ear (gain at
+                         * DC and overall) and the delay between them. */
+                        unsigned handle = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
+                                                         NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
+                        if (handle < HRTF_ENTRY_COUNT) {
+                            float sum[2] = {0}, size[2] = {0}, energy[2] = {0};
+                            for (int ear = 0; ear < 2; ear++)
+                                for (int k = 0; k < HRTF_NUM_TAPS; k++) {
+                                    float c = d->vp.hrtf.entries[handle].hrir[ear][k];
+                                    sum[ear] += c; size[ear] += fabsf(c); energy[ear] += c * c;
+                                }
+                            fprintf(stderr, "[VOICE]   v%u hrtf %u itd %.2f sum %.3f %.3f size %.3f %.3f rms %.3f %.3f submixes %u %u %u %u\n",
+                                    v, handle, d->vp.hrtf.entries[handle].itd, sum[0], sum[1], size[0], size[1],
+                                    sqrtf(energy[0]), sqrtf(energy[1]), d->vp.hrtf_submix[0], d->vp.hrtf_submix[1],
+                                    d->vp.hrtf_submix[2], d->vp.hrtf_submix[3]);
+                        }
+                    }
                     if (list == 0 && i == 0) {
                         int f;
                         for (f = 0; f < 4; f++)
@@ -1660,8 +1694,9 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
              * being started read as idle, and the ISR retired it -- a playing
              * voice on DirectSound's finished list, freed later while still
              * there. The per-voice guard makes this check and processing
-             * indivisible with granting the title's lock; locked active
-             * voices wait too, until their data and filters are consistent. */
+             * indivisible with granting the title's lock. A locked active
+             * voice is played after the others (voice_process_waiting), when
+             * its data and filters are consistent again. */
             qemu_mutex_lock(&d->vp.voice_guard[v]);
             bool locked_now = is_voice_locked(d, v);
             if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
