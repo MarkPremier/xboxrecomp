@@ -55,7 +55,9 @@ bool Engine::Init(IDXGIAdapter1 *adapter)
 {
     if (std::getenv("RECOMP_D3D12_DEBUG")) {
         ComPtr<ID3D12Debug> debug;
-        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+        bool found = SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
+        if (found) debug->EnableDebugLayer();
+        std::fprintf(stderr, "[D3D12] debug layer: %s\n", found ? "on" : "not installed (Windows' Graphics Tools has it)");
     }
     if (FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_)))) return false;
     D3D12_COMMAND_QUEUE_DESC queue = {};

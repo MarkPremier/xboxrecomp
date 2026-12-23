@@ -1462,6 +1462,7 @@ static int gpu_clear_surface(uint32_t param)
             fprintf(stderr, "  [GPU] native depth clear failed: flags 0x%08X, depth 0x%08X\n",
                     param, s_gpu.depth_offset);
             fflush(stderr);
+            nv2a_gpu_check_lost();   /* the usual cause: it tells the player */
             exit(EXIT_FAILURE);
         }
         return result > 0 ? 2 : 0;
@@ -1486,6 +1487,7 @@ static int gpu_clear_surface(uint32_t param)
         fprintf(stderr, "  [GPU] native clear failed: flags 0x%08X, color 0x%08X, depth 0x%08X\n",
                 param, s_gpu.color_offset, s_gpu.depth_offset);
         fflush(stderr);
+        nv2a_gpu_check_lost();
         exit(EXIT_FAILURE);
     }
     return result;
@@ -5323,6 +5325,9 @@ state_switch:
         /* And this is a completed swap, which is what a title's own swap
          * counter counts -- see xbox_Nv2aFrameCounterFlip. */
         xbox_Nv2aFrameCounterFlip();
+#ifdef _WIN32
+        nv2a_gpu_check_lost();
+#endif
         /* Hand the window a copy of the frame just finished.
          *
          * The buffer the title has finished is the one the last batch drew

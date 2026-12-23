@@ -99,6 +99,13 @@ namespace vkl {
     X(vkCmdSetScissor)                       \
     X(vkCmdSetBlendConstants)                \
     X(vkCmdSetStencilReference)              \
+    X(vkCmdSetDepthTestEnable)               \
+    X(vkCmdSetDepthWriteEnable)              \
+    X(vkCmdSetDepthCompareOp)                \
+    X(vkCmdSetStencilTestEnable)             \
+    X(vkCmdSetStencilOp)                     \
+    X(vkCmdSetStencilCompareMask)            \
+    X(vkCmdSetStencilWriteMask)              \
     X(vkCmdDraw)                             \
     X(vkCmdDrawIndexed)                      \
     X(vkCreateQueryPool)                     \

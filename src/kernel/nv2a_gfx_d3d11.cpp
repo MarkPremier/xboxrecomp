@@ -999,7 +999,10 @@ public:
 
     void stats(char *text, size_t size) override { if (size) *text = 0; }
 
-    bool lost() override { return FAILED(device_->GetDeviceRemovedReason()); }
+    bool lost() override { return lost_for_test_ || FAILED(device_->GetDeviceRemovedReason()); }
+    uint32_t lost_code() override { return (uint32_t)device_->GetDeviceRemovedReason(); }
+    void lose() override { lost_for_test_ = true; }   /* Direct3D 11 cannot be made to */
+    bool lost_for_test_ = false;
 
     ID3D11Device *native() const { return device_.Get(); }
     ID3D11DeviceContext *native_context() { return context_.native(); }

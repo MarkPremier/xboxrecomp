@@ -400,6 +400,9 @@ bool Memory::Allocate(const VkMemoryRequirements &needs, VkMemoryPropertyFlags w
             for (int index = 0; index < (int)blocks_.size(); index++) {
                 Block &b = blocks_[index];
                 if (b.type != type || b.image != image || !b.memory) continue;
+                /* A GPU with one kind of memory for everything (integrated ones,
+                 * software) has blocks of this type made for the GPU alone. */
+                if (host && !b.cpu) continue;
                 VkDeviceSize offset;
                 if (Carve(b, needs.size, align, offset)) {
                     out = Allocation();
@@ -727,9 +730,14 @@ bool Engine::CreateDevice()
         }
     custom_border = has_extension(available, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     maintenance5 = has_extension(available, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    const char *library_setting = std::getenv("RECOMP_VULKAN_PIPELINE_LIBRARY");
+    pipeline_library = !(library_setting && *library_setting == '0') &&
+                       has_extension(available, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+                       has_extension(available, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     VkPhysicalDeviceMaintenance5FeaturesKHR m5 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT library = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     VkPhysicalDeviceVulkan13Features v13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features v12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
     VkPhysicalDeviceVulkan11Features v11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &v12};
@@ -737,6 +745,7 @@ bool Engine::CreateDevice()
     void **tail = &v13.pNext;
     if (custom_border) { *tail = &border; tail = &border.pNext; }
     if (maintenance5) { *tail = &m5; tail = &m5.pNext; }
+    if (pipeline_library) { *tail = &library; tail = &library.pNext; }
     vkGetPhysicalDeviceFeatures2(physical, &features);
     if (!v13.dynamicRendering || !v13.synchronization2 || !v12.timelineSemaphore || !features.features.geometryShader) {
         std::fprintf(stderr, "[VULKAN] the GPU lacks dynamic rendering, synchronization2, timeline semaphores or geometry shaders\n");
@@ -746,6 +755,11 @@ bool Engine::CreateDevice()
     maintenance5 = maintenance5 && m5.maintenance5;
     if (custom_border) extensions.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     if (maintenance5) extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    pipeline_library = pipeline_library && library.graphicsPipelineLibrary;
+    if (pipeline_library) {
+        extensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        extensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    }
     bool nvidia = properties.vendorID == kNvidia;
     if (nvidia)
         for (const char *name : k_dlss_device_extensions)
@@ -808,6 +822,9 @@ bool Engine::CreateDevice()
     tail = &e13.pNext;
     if (custom_border) { *tail = &e_border; tail = &e_border.pNext; }
     if (maintenance5) { *tail = &e_m5; tail = &e_m5.pNext; }
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT e_library = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    e_library.graphicsPipelineLibrary = VK_TRUE;
+    if (pipeline_library) { *tail = &e_library; tail = &e_library.pNext; }
     max_anisotropy = on.samplerAnisotropy ? properties.limits.maxSamplerAnisotropy : 1.0f;
 
     float priority = 1.0f;
@@ -832,8 +849,9 @@ bool Engine::CreateDevice()
     d24s8 = (format.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_A4R4G4B4_UNORM_PACK16, &format);
     a4r4g4b4 = (format.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
-    std::fprintf(stderr, "[VULKAN] device ready: D24S8 %s, custom border colours %s, maintenance5 %s\n",
-                 d24s8 ? "yes" : "no (D32S8 instead)", custom_border ? "yes" : "no", maintenance5 ? "yes" : "no");
+    std::fprintf(stderr, "[VULKAN] device ready: D24S8 %s, custom border colours %s, maintenance5 %s, pipeline libraries %s\n",
+                 d24s8 ? "yes" : "no (D32S8 instead)", custom_border ? "yes" : "no", maintenance5 ? "yes" : "no",
+                 pipeline_library ? "yes" : "no");
     return true;
 }
 
