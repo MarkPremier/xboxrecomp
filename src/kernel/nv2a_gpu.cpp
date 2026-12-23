@@ -698,7 +698,8 @@ static float render_scale()
  *   - a 3D draw has the x row of its projection divided by the factor, which
  *     widens the view instead (Hor+). Turok's rigid programs project through
  *     c[96], its skinned ones through c[187] (their bone palette is at
- *     c[96] + a0), and the fixed-function transform through c[0];
+ *     c[96] + a0), and the fixed-function transform through c[0], about its
+ *     view's centre (scale_fixed_projection);
  *   - a 2D draw (a program that projects through neither) is squeezed back to
  *     the middle 4:3 by the geometry shader, triangle by triangle, unless the
  *     triangle reaches the left or right edge: backdrops, fades and edge
@@ -1493,6 +1494,43 @@ static int projection_register(const Nv2aGpuDraw &state)
         cached_registers = projection_registers_serial;
     }
     return cached_projection;
+}
+
+/* Widescreen on a fixed-function draw. Its composite matrix ends in the
+ * title's pixels, the viewport's centre already in it (x = right * scale + cx
+ * * w), where a vertex program's row is the bare projection, the centre added
+ * after. Scaling the whole row moved the picture towards the left edge (Turok
+ * Evolution's bullet sparks: 3/8 across the screen instead of at the
+ * crosshair), so only the part beside the centre is scaled. `axis` 0 is x, 1
+ * is y. The centre is the row's component along the w row, where the view's
+ * right and up are square to its forward; a matrix that is not such a view
+ * takes the screen's. */
+static void scale_fixed_projection(float (*rows)[4], int axis, float factor, const float *viewport)
+{
+    const float *w = rows[3];
+    const auto dot = [](const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    float forward = dot(w, w), centre[2], beside[2][3];
+    bool view = forward > 0.0f;
+    for (int row = 0; row < 2 && view; row++) {
+        centre[row] = dot(rows[row], w) / forward;
+        for (int component = 0; component < 3; component++)
+            beside[row][component] = rows[row][component] - centre[row] * w[component];
+        float at = centre[row] + rows[59][row];
+        view = std::isfinite(at) && at >= 0.0f && at <= viewport[row];
+    }
+    if (view) {
+        float across = dot(beside[0], beside[0]), up = dot(beside[1], beside[1]), skew = dot(beside[0], beside[1]);
+        view = across > 0.0f && up > 0.0f && skew * skew <= 1e-4f * across * up;
+    }
+    float middle = view ? centre[axis] : viewport[axis] * 0.5f - rows[59][axis];
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        std::fprintf(stderr, "[GPU] widescreen: first fixed-function draw, centre %.2f of %.0f (%s), factor %.3f\n",
+                     middle + rows[59][axis], viewport[axis], view ? "its view's" : "the screen's", factor);
+    }
+    for (int component = 0; component < 4; component++)
+        rows[axis][component] = (rows[axis][component] - middle * w[component]) * factor + middle * w[component];
 }
 
 /* Compiled shaders persist on disk: each guest shader variant costs fxc
@@ -6999,7 +7037,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     }
     bool squeeze_2d = false;
     if (widened > 1.001f) {
-        if (projection >= 0 && wide_fill.load(std::memory_order_relaxed))
+        if (state->fixed_transform) {
+            bool fill = wide_fill.load(std::memory_order_relaxed);
+            scale_fixed_projection(constants.vertex_constants, fill ? 1 : 0, fill ? widened : 1.0f / widened, constants.viewport);
+        } else if (projection >= 0 && wide_fill.load(std::memory_order_relaxed))
             for (int component = 0; component < 4; component++) constants.vertex_constants[projection + 1][component] *= widened;
         else if (projection >= 0)
             for (int component = 0; component < 4; component++) constants.vertex_constants[projection][component] /= widened;
