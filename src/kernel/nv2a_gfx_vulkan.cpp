@@ -15,25 +15,25 @@
  * 7-18, s0-s3 at 19-22; compute b0-b1 at 0-1, u0 at 2). Pipelines are cached
  * by key and made on worker threads while the renderer asks for that. */
 #include "nv2a_gfx_vulkan.h"
+#include "nv2a_gfx_pipelines.h"
 #include "vulkan/nv2a_vulkan_engine.h"
 #include "vulkan/nv2a_vulkan_shader.h"
 #include <psapi.h>
 #include <algorithm>
 #include <chrono>
 #include <climits>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 int nv2a_spirv_location(const char *semantic, UINT index);
+
+extern "C" const wchar_t *nv2a_shader_cache_directory(void);   /* nv2a_gpu.cpp */
 
 namespace vkl {
 namespace native {
@@ -193,12 +193,13 @@ public:
             return false;
         }
         entry = nv2a_spirv_entry_name(code, size);
+        content = HashBytes(code, size);
         VkShaderModuleCreateInfo info = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         info.codeSize = size;
         info.pCode = (const uint32_t *)code;
         return vkCreateShaderModule(engine_->device, &info, nullptr, &module) == VK_SUCCESS;
     }
-    const uint64_t id = NextId();
+    uint64_t content = 0;   /* of its SPIR-V (and a vertex input's attributes): the same in every run */
     VkShaderModule module = VK_NULL_HANDLE;
     std::string entry;
     VkPipeline compute = VK_NULL_HANDLE;   /* a compute shader's, made at its first dispatch */
@@ -223,6 +224,22 @@ VTexture *of(gfx::Texture *texture) { return static_cast<VTexture *>(texture); }
 VBuffer *of(gfx::Buffer *buffer) { return static_cast<VBuffer *>(buffer); }
 
 /* ---- pipelines on worker threads ----------------------------------------- */
+
+/* What a pipeline is made of, by content: the same in every run. */
+struct PipelineKey {
+    uint64_t input, pixel, geometry, blend, raster, depth;
+    uint32_t topology, targets, samples, stencil;
+    VkFormat formats[8], depth_format;
+};
+
+/* The same with the state itself: a pipeline to note, and to make again. */
+struct PipelineRecord {
+    uint64_t hash;
+    PipelineKey key;
+    gfx::BlendDesc blend;
+    gfx::RasterDesc raster;
+    gfx::DepthDesc depth;
+};
 
 /* Everything a pipeline's creation points to, in one place that does not
  * move (made on the heap, never copied). */
@@ -265,57 +282,9 @@ struct PipelineBuild {
     }
 };
 
-class PipelineThreads {
-public:
-    void add(std::unique_ptr<PipelineBuild> job)
-    {
-        {
-            std::lock_guard<std::mutex> hold(lock_);
-            if (!started_) {
-                started_ = true;
-                unsigned count = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 3u);
-                for (unsigned i = 0; i < count; i++) std::thread([this] { run(); }).detach();
-            }
-            queue_.push_back(std::move(job));
-        }
-        wake_.notify_one();
-    }
-    void take(std::vector<std::unique_ptr<PipelineBuild>> &out)
-    {
-        if (!done_count_.load(std::memory_order_acquire)) return;
-        std::lock_guard<std::mutex> hold(lock_);
-        for (auto &job : done_) out.push_back(std::move(job));
-        done_.clear();
-        done_count_.store(0, std::memory_order_release);
-    }
-private:
-    void run()
-    {
-        for (;;) {
-            std::unique_ptr<PipelineBuild> job;
-            {
-                std::unique_lock<std::mutex> hold(lock_);
-                wake_.wait(hold, [this] { return !queue_.empty(); });
-                job = std::move(queue_.front());
-                queue_.pop_front();
-            }
-            job->make();
-            std::lock_guard<std::mutex> hold(lock_);
-            done_.push_back(std::move(job));
-            done_count_.store(done_.size(), std::memory_order_release);
-        }
-    }
-    std::mutex lock_;
-    std::condition_variable wake_;
-    bool started_ = false;
-    std::deque<std::unique_ptr<PipelineBuild>> queue_;
-    std::vector<std::unique_ptr<PipelineBuild>> done_;
-    std::atomic<size_t> done_count_{0};
-};
-
-PipelineThreads &pipeline_threads()
+gfx::PipelineThreads<PipelineBuild> &pipeline_threads()
 {
-    static PipelineThreads *threads = new PipelineThreads();   /* never destroyed: its threads outlive exit */
+    static auto *threads = new gfx::PipelineThreads<PipelineBuild>();   /* never destroyed: its threads outlive exit */
     return *threads;
 }
 
@@ -1040,6 +1009,14 @@ public:
     }
 
     void background(bool on) { background_ = on; }
+    /* Those earlier runs used, made ahead: before any shader is created. */
+    void open_notes()
+    {
+        notes_.open(nv2a_shader_cache_directory(), L"vulkan", "VULKAN",
+                    [this](const PipelineRecord &r, const gfx::Ref<VInput> &input, const gfx::Ref<VShader> &pixel,
+                           const gfx::Ref<VShader> &geometry) { pipeline_threads().add(pipeline_build(r, input, pixel, geometry), true); });
+    }
+    template <class Object> void arrived(const gfx::Ref<Object> &object) { notes_.arrived(object->code.content, object); }
     size_t pipeline_count() const { return pipelines_.size(); }
 
     struct Counts {
@@ -1251,63 +1228,18 @@ private:
              : topology_ == gfx::Topology::Lines ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     }
 
-    VkPipeline pipeline()
+    /* A pipeline's description from its record and shaders. */
+    std::unique_ptr<PipelineBuild> pipeline_build(const PipelineRecord &r, const gfx::Ref<VInput> &input,
+                                                  const gfx::Ref<VShader> &pixel, const gfx::Ref<VShader> &geometry) const
     {
-        VInput *input = input_.get();
-        if (!input || !input->code.module) return VK_NULL_HANDLE;
-        struct Key {
-            uint64_t input, pixel, geometry, blend, raster, depth;
-            uint32_t topology, targets, samples, stencil;
-            VkFormat formats[8], depth_format;
-        } key;
-        std::memset(&key, 0, sizeof key);
-        key.input = input->code.id;
-        key.pixel = pixel_ ? pixel_->code.id : 0;
-        key.geometry = geometry_ ? geometry_->code.id : 0;
-        key.blend = blend_hash_; key.raster = raster_hash_; key.depth = depth_hash_;
-        key.topology = (uint32_t)topology_of();
-        key.samples = 1;
-        for (uint32_t i = 0; i < target_count_; i++)
-            if (targets_[i]) {
-                key.formats[i] = targets_[i]->data.format.format;
-                key.samples = targets_[i]->data.samples;
-            }
-        key.targets = target_count_;
-        if (depth_) {
-            key.depth_format = depth_->data.format.format;
-            key.samples = depth_->data.samples;
-            key.stencil = depth_->stencil;
-        }
-        uint64_t hash = HashBytes(&key, sizeof key);
-        auto found = pipelines_.find(hash);
-        if (found != pipelines_.end()) return found->second;
-        std::vector<std::unique_ptr<PipelineBuild>> made;
-        pipeline_threads().take(made);
-        for (auto &job : made) {
-            if (job->result != VK_SUCCESS) report_pipeline_failure(job->result, job->input ? job->input->code.id : 0,
-                                                                   job->pixel ? job->pixel->code.id : 0);
-            pipelines_pending_.erase(job->hash);
-            counts.pipelines_made++;
-            counts.pipeline_seconds += job->seconds;
-            counts.pipeline_longest = std::max(counts.pipeline_longest, job->seconds);
-            if (pipelines_.count(job->hash)) {   /* made here meanwhile */
-                if (job->made) vkDestroyPipeline(engine_.device, job->made, nullptr);
-                continue;
-            }
-            pipelines_[job->hash] = job->made;
-        }
-        found = pipelines_.find(hash);
-        if (found != pipelines_.end()) return found->second;
-        bool pending = pipelines_pending_.count(hash) != 0;
-        if (pending && background_) { counts.draws_waited++; return VK_NULL_HANDLE; }
-
+        const PipelineKey &key = r.key;
         std::unique_ptr<PipelineBuild> b(new PipelineBuild());
-        b->hash = hash;
+        b->hash = own_hash(r.hash);
         b->device = engine_.device;
         b->cache = engine_.pipeline_cache;
         b->input = input;
-        b->pixel = pixel_;
-        b->geometry = geometry_;
+        b->pixel = pixel;
+        b->geometry = geometry;
         auto stage = [&](VkShaderStageFlagBits kind, const VModule &code) {
             VkPipelineShaderStageCreateInfo &s = b->stages[b->stage_count++];
             s = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -1316,8 +1248,8 @@ private:
             s.pName = code.entry.c_str();
         };
         stage(VK_SHADER_STAGE_VERTEX_BIT, input->code);
-        if (geometry_ && geometry_->code.module) stage(VK_SHADER_STAGE_GEOMETRY_BIT, geometry_->code);
-        if (pixel_ && pixel_->code.module) stage(VK_SHADER_STAGE_FRAGMENT_BIT, pixel_->code);
+        if (geometry && geometry->code.module) stage(VK_SHADER_STAGE_GEOMETRY_BIT, geometry->code);
+        if (pixel && pixel->code.module) stage(VK_SHADER_STAGE_FRAGMENT_BIT, pixel->code);
         if (!input->attributes.empty()) {
             b->attributes = input->attributes;
             b->binding = {0, 0, VK_VERTEX_INPUT_RATE_VERTEX};
@@ -1329,43 +1261,43 @@ private:
         b->assembly.topology = (VkPrimitiveTopology)key.topology;
         b->viewport.viewportCount = 1;
         b->viewport.scissorCount = 1;
-        b->raster.depthClampEnable = !raster_.depth_clip;
-        b->raster.polygonMode = raster_.wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
-        b->raster.cullMode = (VkCullModeFlags)raster_.cull;
-        b->raster.frontFace = raster_.front_counter_clockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-        b->raster.depthBiasEnable = raster_.depth_bias != 0 || raster_.slope_scaled_depth_bias != 0.0f;
-        b->raster.depthBiasConstantFactor = (float)raster_.depth_bias;
-        b->raster.depthBiasClamp = raster_.depth_bias_clamp;
-        b->raster.depthBiasSlopeFactor = raster_.slope_scaled_depth_bias;
+        b->raster.depthClampEnable = !r.raster.depth_clip;
+        b->raster.polygonMode = r.raster.wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+        b->raster.cullMode = (VkCullModeFlags)r.raster.cull;
+        b->raster.frontFace = r.raster.front_counter_clockwise ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+        b->raster.depthBiasEnable = r.raster.depth_bias != 0 || r.raster.slope_scaled_depth_bias != 0.0f;
+        b->raster.depthBiasConstantFactor = (float)r.raster.depth_bias;
+        b->raster.depthBiasClamp = r.raster.depth_bias_clamp;
+        b->raster.depthBiasSlopeFactor = r.raster.slope_scaled_depth_bias;
         b->raster.lineWidth = 1.0f;
         b->multisample.rasterizationSamples = (VkSampleCountFlagBits)key.samples;
         b->multisample.pSampleMask = &b->mask;
-        b->multisample.alphaToCoverageEnable = blend_.alpha_to_coverage;
-        bool have_depth = depth_ != nullptr;
-        b->depth.depthTestEnable = have_depth && depth_state_.depth_enable;
-        b->depth.depthWriteEnable = have_depth && depth_state_.depth_enable && depth_state_.depth_write;
-        b->depth.depthCompareOp = compare_of(depth_state_.depth_compare);
-        b->depth.stencilTestEnable = have_depth && key.stencil && depth_state_.stencil_enable;
-        const gfx::StencilFace *faces[2] = {&depth_state_.front, &depth_state_.back};
+        b->multisample.alphaToCoverageEnable = r.blend.alpha_to_coverage;
+        bool have_depth = key.depth_format != VK_FORMAT_UNDEFINED;
+        b->depth.depthTestEnable = have_depth && r.depth.depth_enable;
+        b->depth.depthWriteEnable = have_depth && r.depth.depth_enable && r.depth.depth_write;
+        b->depth.depthCompareOp = compare_of(r.depth.depth_compare);
+        b->depth.stencilTestEnable = have_depth && key.stencil && r.depth.stencil_enable;
+        const gfx::StencilFace *faces[2] = {&r.depth.front, &r.depth.back};
         VkStencilOpState *to[2] = {&b->depth.front, &b->depth.back};
         for (int i = 0; i < 2; i++) {
             to[i]->failOp = stencil_of(faces[i]->fail);
             to[i]->depthFailOp = stencil_of(faces[i]->depth_fail);
             to[i]->passOp = stencil_of(faces[i]->pass);
             to[i]->compareOp = compare_of(faces[i]->compare);
-            to[i]->compareMask = depth_state_.stencil_read_mask;
-            to[i]->writeMask = depth_state_.stencil_write_mask;
+            to[i]->compareMask = r.depth.stencil_read_mask;
+            to[i]->writeMask = r.depth.stencil_write_mask;
         }
         for (uint32_t i = 0; i < key.targets; i++) {
             VkPipelineColorBlendAttachmentState &t = b->blends[i];
-            t.blendEnable = blend_.enable;
-            t.srcColorBlendFactor = blend_of(blend_.source);
-            t.dstColorBlendFactor = blend_of(blend_.destination);
-            t.colorBlendOp = (VkBlendOp)blend_.operation;
-            t.srcAlphaBlendFactor = blend_of(blend_.source_alpha);
-            t.dstAlphaBlendFactor = blend_of(blend_.destination_alpha);
-            t.alphaBlendOp = (VkBlendOp)blend_.operation_alpha;
-            t.colorWriteMask = blend_.write_mask & 15;
+            t.blendEnable = r.blend.enable;
+            t.srcColorBlendFactor = blend_of(r.blend.source);
+            t.dstColorBlendFactor = blend_of(r.blend.destination);
+            t.colorBlendOp = (VkBlendOp)r.blend.operation;
+            t.srcAlphaBlendFactor = blend_of(r.blend.source_alpha);
+            t.dstAlphaBlendFactor = blend_of(r.blend.destination_alpha);
+            t.alphaBlendOp = (VkBlendOp)r.blend.operation_alpha;
+            t.colorWriteMask = r.blend.write_mask & 15;
             b->colors[i] = key.formats[i];
         }
         b->blend.attachmentCount = key.targets;
@@ -1389,20 +1321,78 @@ private:
         info.pColorBlendState = &b->blend;
         info.pDynamicState = &b->dynamic;
         info.layout = graphics_layout_;
-        if (background_ && !pending) {
-            pipelines_pending_.insert(hash);
+        return b;
+    }
+
+    /* The worker threads serve every device there is, each with its own. */
+    uint64_t own_hash(uint64_t hash) const { return hash ^ (serial_ * 0x9E3779B97F4A7C15ull); }
+
+    VkPipeline pipeline()
+    {
+        VInput *input = input_.get();
+        if (!input || !input->code.module) return VK_NULL_HANDLE;
+        PipelineKey key;
+        std::memset(&key, 0, sizeof key);
+        key.input = input->code.content;
+        key.pixel = pixel_ ? pixel_->code.content : 0;
+        key.geometry = geometry_ ? geometry_->code.content : 0;
+        key.blend = blend_hash_; key.raster = raster_hash_; key.depth = depth_hash_;
+        key.topology = (uint32_t)topology_of();
+        key.samples = 1;
+        for (uint32_t i = 0; i < target_count_; i++)
+            if (targets_[i]) {
+                key.formats[i] = targets_[i]->data.format.format;
+                key.samples = targets_[i]->data.samples;
+            }
+        key.targets = target_count_;
+        if (depth_) {
+            key.depth_format = depth_->data.format.format;
+            key.samples = depth_->data.samples;
+            key.stencil = depth_->stencil;
+        }
+        const uint64_t content = HashBytes(&key, sizeof key), hash = own_hash(content);
+        auto record = [&] {
+            PipelineRecord r;
+            std::memset((void *)&r, 0, sizeof r);
+            r.hash = content; r.key = key;
+            r.blend = blend_; r.raster = raster_; r.depth = depth_state_;
+            return r;
+        };
+        auto use = [&](MadePipeline &one) {
+            if (!one.noted && one.pipeline) { one.noted = true; notes_.note(record()); }
+            return one.pipeline;
+        };
+        auto found = pipelines_.find(hash);
+        if (found != pipelines_.end()) return use(found->second);
+        std::vector<std::unique_ptr<PipelineBuild>> made;
+        pipeline_threads().take(made);
+        for (auto &job : made) {
+            if (job->result != VK_SUCCESS) report_pipeline_failure(job->result, job->input ? job->input->code.content : 0,
+                                                                   job->pixel ? job->pixel->code.content : 0);
+            count_made(job->seconds);
+            if (!pipelines_.emplace(job->hash, MadePipeline{job->made}).second && job->made)   /* made here meanwhile */
+                vkDestroyPipeline(engine_.device, job->made, nullptr);
+        }
+        found = pipelines_.find(hash);
+        if (found != pipelines_.end()) return use(found->second);
+        if (background_) {
             counts.draws_waited++;
-            pipeline_threads().add(std::move(b));
+            if (!pipeline_threads().want(hash)) pipeline_threads().add(pipeline_build(record(), input_, pixel_, geometry_), false);
             return VK_NULL_HANDLE;
         }
         /* Here and now (a pass of the renderer's own, which must not be
          * skipped: made again even when the threads have it in hand). */
+        auto b = pipeline_build(record(), input_, pixel_, geometry_);
         if (b->make() != VK_SUCCESS) report_pipeline_failure(b->result, key.input, key.pixel);
+        count_made(b->seconds);
+        return use(pipelines_[hash] = MadePipeline{b->made});
+    }
+
+    void count_made(double seconds)
+    {
         counts.pipelines_made++;
-        counts.pipeline_seconds += b->seconds;
-        counts.pipeline_longest = std::max(counts.pipeline_longest, b->seconds);
-        pipelines_[hash] = b->made;
-        return b->made;
+        counts.pipeline_seconds += seconds;
+        counts.pipeline_longest = std::max(counts.pipeline_longest, seconds);
     }
 
     void begin_rendering()
@@ -1635,8 +1625,13 @@ private:
         VkBuffer vertices = VK_NULL_HANDLE, indices = VK_NULL_HANDLE;
         VkDeviceSize vertex_offset = 0, vertex_stride = 0, index_offset = 0;
     } sent_;
-    std::unordered_map<uint64_t, VkPipeline> pipelines_;
-    std::unordered_set<uint64_t> pipelines_pending_;
+    struct MadePipeline {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        bool noted = false;   /* used in this run, and in its notes */
+    };
+    std::unordered_map<uint64_t, MadePipeline> pipelines_;
+    const uint64_t serial_ = NextId();
+    gfx::PipelineNotes<PipelineRecord, VInput, VShader> notes_;
     bool background_ = false;
 };
 
@@ -1892,6 +1887,7 @@ public:
         }
         if (!engine_.Init(adapter_.Get()) || !make_layouts()) return false;
         context_.reset(new VContext(engine_, graphics_layout_, compute_layout_));
+        context_->open_notes();
         capabilities_.vendor = engine_.properties.vendorID;
         capabilities_.device = engine_.properties.deviceID;
         std::snprintf(capabilities_.name, sizeof capabilities_.name, "%s", engine_.device_name.c_str());
@@ -2048,6 +2044,7 @@ public:
         if (!code || !size) return nullptr;
         auto shader = gfx::Ref<VShader>::adopt(new VShader(&engine_, stage));
         if (!shader->code.make(code, size)) return nullptr;
+        if (stage != gfx::Stage::Compute) context_->arrived(shader);
         return shader;
     }
 
@@ -2069,6 +2066,9 @@ public:
             uint32_t components = std::min<uint32_t>(std::max<uint32_t>(attributes[i].components, 1), 4);
             input->attributes.push_back({(uint32_t)location, 0, formats[components - 1], attributes[i].offset});
         }
+        for (const VkVertexInputAttributeDescription &a : input->attributes)
+            input->code.content = HashBytes(&a, sizeof a, input->code.content);
+        context_->arrived(input);
         return input;
     }
 

@@ -8,31 +8,32 @@
  * Fixed-function state and shaders become pipeline states, cached by key and
  * made on worker threads while the renderer asks for that around the game's
  * draws (draws waiting on one are skipped, as the game's shaders already
- * are); the renderer's own passes make theirs at once. Resource states are
+ * are); the renderer's own passes make theirs at once. Those earlier runs
+ * used are made ahead (nv2a_gfx_pipelines.h). Resource states are
  * tracked per resource and changed by barriers before the work that needs
  * them. One root signature serves every draw: vertex b0-b2, pixel b0-b2 and
  * geometry b0 as root constant buffers, the pixel shader's t0-t11 and s0-s3
  * as tables; compute has b0-b1 and u0 at the root. */
 #include "nv2a_gfx_d3d12.h"
+#include "nv2a_gfx_pipelines.h"
 #include "d3d12/nv2a_d3d12_engine.h"
 #include <psapi.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
+
+extern "C" const wchar_t *nv2a_shader_cache_directory(void);   /* nv2a_gpu.cpp */
 
 namespace gfx {
 namespace {
@@ -248,15 +249,15 @@ public:
 class D12Shader final : public Shader {
 public:
     D12Shader(Stage stage, const void *code, size_t size)
-        : bytecode((const uint8_t *)code, (const uint8_t *)code + size) { stage_ = stage; }
-    const uint64_t id = next_id++;
+        : bytecode((const uint8_t *)code, (const uint8_t *)code + size), content(d12::HashBytes(code, size)) { stage_ = stage; }
     std::vector<uint8_t> bytecode;
+    const uint64_t content;   /* of its bytecode: the same in every run */
     ComPtr<ID3D12PipelineState> compute;   /* a compute shader's, made at its first dispatch */
 };
 
 class D12VertexInput final : public VertexInput {
 public:
-    const uint64_t id = next_id++;
+    uint64_t content = 0;   /* of its bytecode and elements: the same in every run */
     std::vector<uint8_t> bytecode;
     std::vector<std::string> names;   /* what the elements' semantics point to */
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
@@ -270,6 +271,22 @@ D12Buffer *of(Buffer *buffer) { return static_cast<D12Buffer *>(buffer); }
 /* A new pipeline state costs the driver a compile of its shaders, tens of
  * milliseconds: on the renderer's thread, a hitch whenever the game drew
  * something new. */
+/* What a pipeline state is made of, by content: the same in every run. */
+struct PipelineKey {
+    uint64_t input, pixel, geometry, blend, raster, depth;
+    uint32_t type, targets, samples;
+    DXGI_FORMAT formats[8], depth_format;
+};
+
+/* The same with the state itself: a pipeline to note, and to make again. */
+struct PipelineRecord {
+    uint64_t hash;
+    PipelineKey key;
+    BlendDesc blend;
+    RasterDesc raster;
+    DepthDesc depth;
+};
+
 struct PipelineJob {
     uint64_t hash = 0;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
@@ -281,62 +298,18 @@ struct PipelineJob {
     ComPtr<ID3D12PipelineState> made;
     HRESULT result = S_OK;
     double seconds = 0;
+
+    void make()
+    {
+        auto started = std::chrono::steady_clock::now();
+        result = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&made));
+        seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    }
 };
 
-class PipelineThreads {
-public:
-    void add(std::unique_ptr<PipelineJob> job)
-    {
-        {
-            std::lock_guard<std::mutex> hold(lock_);
-            if (!started_) {
-                started_ = true;
-                unsigned count = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 3u);
-                for (unsigned i = 0; i < count; i++) std::thread([this] { run(); }).detach();
-            }
-            queue_.push_back(std::move(job));
-        }
-        wake_.notify_one();
-    }
-    /* Those made since the last call. */
-    void take(std::vector<std::unique_ptr<PipelineJob>> &out)
-    {
-        if (!done_count_.load(std::memory_order_acquire)) return;
-        std::lock_guard<std::mutex> hold(lock_);
-        for (auto &job : done_) out.push_back(std::move(job));
-        done_.clear();
-        done_count_.store(0, std::memory_order_release);
-    }
-private:
-    void run()
-    {
-        for (;;) {
-            std::unique_ptr<PipelineJob> job;
-            {
-                std::unique_lock<std::mutex> hold(lock_);
-                wake_.wait(hold, [this] { return !queue_.empty(); });
-                job = std::move(queue_.front());
-                queue_.pop_front();
-            }
-            auto started = std::chrono::steady_clock::now();
-            job->result = job->device->CreateGraphicsPipelineState(&job->desc, IID_PPV_ARGS(&job->made));
-            job->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-            std::lock_guard<std::mutex> hold(lock_);
-            done_.push_back(std::move(job));
-            done_count_.store(done_.size(), std::memory_order_release);
-        }
-    }
-    std::mutex lock_;
-    std::condition_variable wake_;
-    bool started_ = false;
-    std::deque<std::unique_ptr<PipelineJob>> queue_;
-    std::vector<std::unique_ptr<PipelineJob>> done_;
-    std::atomic<size_t> done_count_{0};
-};
-
-PipelineThreads &pipeline_threads()
+PipelineThreads<PipelineJob> &pipeline_threads()
 {
-    static PipelineThreads *threads = new PipelineThreads();   /* never destroyed: its threads outlive exit */
+    static auto *threads = new PipelineThreads<PipelineJob>();   /* never destroyed: its threads outlive exit */
     return *threads;
 }
 
@@ -996,6 +969,14 @@ public:
     }
 
     void background(bool on) { background_ = on; }
+    /* Those earlier runs used, made ahead: before any shader is created. */
+    void open_notes()
+    {
+        notes_.open(nv2a_shader_cache_directory(), L"d3d12", "D3D12",
+                    [this](const PipelineRecord &r, const Ref<D12VertexInput> &input, const Ref<D12Shader> &pixel,
+                           const Ref<D12Shader> &geometry) { pipeline_threads().add(pipeline_job(r, input, pixel, geometry), true); });
+    }
+    template <class Object> void arrived(const Ref<Object> &object) { notes_.arrived(object->content, object); }
     size_t pipeline_count() const { return pipelines_.size(); }
     size_t sampler_table_count() const { return sampler_tables_.size(); }
 
@@ -1130,84 +1111,56 @@ private:
              : topology_ == Topology::Lines ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     }
 
-    ID3D12PipelineState *pipeline()
+    /* A pipeline's description from its record and shaders. */
+    std::unique_ptr<PipelineJob> pipeline_job(const PipelineRecord &r, const Ref<D12VertexInput> &input,
+                                              const Ref<D12Shader> &pixel, const Ref<D12Shader> &geometry) const
     {
-        struct Key {
-            uint64_t input, pixel, geometry, blend, raster, depth;
-            uint32_t type, targets, samples;
-            DXGI_FORMAT formats[8], depth_format;
-        } key;
-        std::memset(&key, 0, sizeof key);
-        key.input = input_ ? input_->id : 0;
-        key.pixel = pixel_ ? pixel_->id : 0;
-        key.geometry = geometry_ ? geometry_->id : 0;
-        key.blend = blend_hash_; key.raster = raster_hash_; key.depth = depth_hash_;
-        key.type = topology_type();
-        key.samples = 1;
-        for (uint32_t i = 0; i < target_count_; i++)
-            if (targets_[i]) {
-                key.formats[i] = targets_[i]->rtv_format;
-                key.targets = i + 1;
-                key.samples = targets_[i]->desc().samples;
-            }
-        if (depth_) { key.depth_format = depth_->dsv_format; key.samples = depth_->desc().samples; }
-        uint64_t hash = d12::HashBytes(&key, sizeof key);
-        auto found = pipelines_.find(hash);
-        if (found != pipelines_.end()) return found->second.Get();
-        /* Any the threads have made, into the cache. */
-        std::vector<std::unique_ptr<PipelineJob>> made;
-        pipeline_threads().take(made);
-        for (auto &job : made) {
-            if (FAILED(job->result)) report_pipeline_failure(job->result, job->desc.NumRenderTargets, (int)job->desc.DSVFormat);
-            pipelines_[job->hash] = job->made;
-            pipelines_pending_.erase(job->hash);
-            counts.pipelines_made++;
-            counts.pipeline_seconds += job->seconds;
-            counts.pipeline_longest = std::max(counts.pipeline_longest, job->seconds);
-        }
-        found = pipelines_.find(hash);
-        if (found != pipelines_.end()) return found->second.Get();
-        bool pending = pipelines_pending_.count(hash) != 0;
-        if (pending && background_) { counts.draws_waited++; return nullptr; }
-
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
+        const PipelineKey &key = r.key;
+        std::unique_ptr<PipelineJob> job(new PipelineJob());
+        job->hash = own_hash(r.hash);
+        job->input = input;
+        job->pixel = pixel;
+        job->geometry = geometry;
+        job->root = graphics_root_sig_;
+        job->device = engine_.device();
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC &d = job->desc;
         d.pRootSignature = graphics_root_sig_;
-        if (input_) {
-            d.VS = {input_->bytecode.data(), input_->bytecode.size()};
-            d.InputLayout = {input_->elements.data(), (UINT)input_->elements.size()};
+        if (input) {
+            d.VS = {input->bytecode.data(), input->bytecode.size()};
+            d.InputLayout = {input->elements.data(), (UINT)input->elements.size()};
         }
-        if (pixel_) d.PS = {pixel_->bytecode.data(), pixel_->bytecode.size()};
-        if (geometry_) d.GS = {geometry_->bytecode.data(), geometry_->bytecode.size()};
-        d.BlendState.AlphaToCoverageEnable = blend_.alpha_to_coverage;
+        if (pixel) d.PS = {pixel->bytecode.data(), pixel->bytecode.size()};
+        if (geometry) d.GS = {geometry->bytecode.data(), geometry->bytecode.size()};
+        d.BlendState.AlphaToCoverageEnable = r.blend.alpha_to_coverage;
         for (int i = 0; i < 8; i++) {
             D3D12_RENDER_TARGET_BLEND_DESC &t = d.BlendState.RenderTarget[i];
-            t.BlendEnable = blend_.enable;
-            t.SrcBlend = blend_of(blend_.source); t.DestBlend = blend_of(blend_.destination);
-            t.BlendOp = blend_op_of(blend_.operation);
-            t.SrcBlendAlpha = blend_of(blend_.source_alpha); t.DestBlendAlpha = blend_of(blend_.destination_alpha);
-            t.BlendOpAlpha = blend_op_of(blend_.operation_alpha);
+            t.BlendEnable = r.blend.enable;
+            t.SrcBlend = blend_of(r.blend.source); t.DestBlend = blend_of(r.blend.destination);
+            t.BlendOp = blend_op_of(r.blend.operation);
+            t.SrcBlendAlpha = blend_of(r.blend.source_alpha); t.DestBlendAlpha = blend_of(r.blend.destination_alpha);
+            t.BlendOpAlpha = blend_op_of(r.blend.operation_alpha);
             t.LogicOp = D3D12_LOGIC_OP_NOOP;
-            t.RenderTargetWriteMask = blend_.write_mask;
+            t.RenderTargetWriteMask = r.blend.write_mask;
         }
         d.SampleMask = UINT_MAX;
-        d.RasterizerState.FillMode = raster_.wireframe ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
-        d.RasterizerState.CullMode = raster_.cull == Cull::Front ? D3D12_CULL_MODE_FRONT
-                                   : raster_.cull == Cull::Back ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
-        d.RasterizerState.FrontCounterClockwise = raster_.front_counter_clockwise;
-        d.RasterizerState.DepthBias = raster_.depth_bias;
-        d.RasterizerState.DepthBiasClamp = raster_.depth_bias_clamp;
-        d.RasterizerState.SlopeScaledDepthBias = raster_.slope_scaled_depth_bias;
-        d.RasterizerState.DepthClipEnable = raster_.depth_clip;
-        d.RasterizerState.MultisampleEnable = raster_.multisample;
-        d.RasterizerState.AntialiasedLineEnable = raster_.line_antialias;
-        if (depth_) {
-            d.DepthStencilState.DepthEnable = depth_state_.depth_enable;
-            d.DepthStencilState.DepthWriteMask = depth_state_.depth_write ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-            d.DepthStencilState.DepthFunc = compare_of(depth_state_.depth_compare);
-            d.DepthStencilState.StencilEnable = depth_state_.stencil_enable;
-            d.DepthStencilState.StencilReadMask = depth_state_.stencil_read_mask;
-            d.DepthStencilState.StencilWriteMask = depth_state_.stencil_write_mask;
-            const StencilFace *faces[2] = {&depth_state_.front, &depth_state_.back};
+        d.RasterizerState.FillMode = r.raster.wireframe ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = r.raster.cull == Cull::Front ? D3D12_CULL_MODE_FRONT
+                                   : r.raster.cull == Cull::Back ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
+        d.RasterizerState.FrontCounterClockwise = r.raster.front_counter_clockwise;
+        d.RasterizerState.DepthBias = r.raster.depth_bias;
+        d.RasterizerState.DepthBiasClamp = r.raster.depth_bias_clamp;
+        d.RasterizerState.SlopeScaledDepthBias = r.raster.slope_scaled_depth_bias;
+        d.RasterizerState.DepthClipEnable = r.raster.depth_clip;
+        d.RasterizerState.MultisampleEnable = r.raster.multisample;
+        d.RasterizerState.AntialiasedLineEnable = r.raster.line_antialias;
+        if (key.depth_format != DXGI_FORMAT_UNKNOWN) {
+            d.DepthStencilState.DepthEnable = r.depth.depth_enable;
+            d.DepthStencilState.DepthWriteMask = r.depth.depth_write ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+            d.DepthStencilState.DepthFunc = compare_of(r.depth.depth_compare);
+            d.DepthStencilState.StencilEnable = r.depth.stencil_enable;
+            d.DepthStencilState.StencilReadMask = r.depth.stencil_read_mask;
+            d.DepthStencilState.StencilWriteMask = r.depth.stencil_write_mask;
+            const StencilFace *faces[2] = {&r.depth.front, &r.depth.back};
             D3D12_DEPTH_STENCILOP_DESC *to[2] = {&d.DepthStencilState.FrontFace, &d.DepthStencilState.BackFace};
             for (int i = 0; i < 2; i++)
                 *to[i] = {stencil_of(faces[i]->fail), stencil_of(faces[i]->depth_fail), stencil_of(faces[i]->pass),
@@ -1218,32 +1171,72 @@ private:
         for (uint32_t i = 0; i < key.targets; i++) d.RTVFormats[i] = key.formats[i];
         d.DSVFormat = key.depth_format;
         d.SampleDesc.Count = key.samples;
-        if (background_ && !pending) {
-            std::unique_ptr<PipelineJob> job(new PipelineJob());
-            job->hash = hash;
-            job->desc = d;
-            job->input = input_;
-            job->pixel = pixel_;
-            job->geometry = geometry_;
-            job->root = graphics_root_sig_;
-            job->device = engine_.device();
-            pipelines_pending_.insert(hash);
+        return job;
+    }
+
+    /* The worker threads serve every device there is, each with its own. */
+    uint64_t own_hash(uint64_t hash) const { return hash ^ (serial_ * 0x9E3779B97F4A7C15ull); }
+
+    ID3D12PipelineState *pipeline()
+    {
+        PipelineKey key;
+        std::memset(&key, 0, sizeof key);
+        key.input = input_ ? input_->content : 0;
+        key.pixel = pixel_ ? pixel_->content : 0;
+        key.geometry = geometry_ ? geometry_->content : 0;
+        key.blend = blend_hash_; key.raster = raster_hash_; key.depth = depth_hash_;
+        key.type = topology_type();
+        key.samples = 1;
+        for (uint32_t i = 0; i < target_count_; i++)
+            if (targets_[i]) {
+                key.formats[i] = targets_[i]->rtv_format;
+                key.targets = i + 1;
+                key.samples = targets_[i]->desc().samples;
+            }
+        if (depth_) { key.depth_format = depth_->dsv_format; key.samples = depth_->desc().samples; }
+        const uint64_t content = d12::HashBytes(&key, sizeof key), hash = own_hash(content);
+        auto record = [&] {
+            PipelineRecord r;
+            std::memset((void *)&r, 0, sizeof r);
+            r.hash = content; r.key = key;
+            r.blend = blend_; r.raster = raster_; r.depth = depth_state_;
+            return r;
+        };
+        auto use = [&](MadePipeline &one) {
+            if (!one.noted && one.state) { one.noted = true; notes_.note(record()); }
+            return one.state.Get();
+        };
+        auto found = pipelines_.find(hash);
+        if (found != pipelines_.end()) return use(found->second);
+        /* Any the threads have made, into the cache. */
+        std::vector<std::unique_ptr<PipelineJob>> made;
+        pipeline_threads().take(made);
+        for (auto &job : made) {
+            if (FAILED(job->result)) report_pipeline_failure(job->result, job->desc.NumRenderTargets, (int)job->desc.DSVFormat);
+            pipelines_.emplace(job->hash, MadePipeline{job->made});   /* kept, one made here meanwhile: the GPU may be at it */
+            count_made(job->seconds);
+        }
+        found = pipelines_.find(hash);
+        if (found != pipelines_.end()) return use(found->second);
+        if (background_) {
             counts.draws_waited++;
-            pipeline_threads().add(std::move(job));
+            if (!pipeline_threads().want(hash)) pipeline_threads().add(pipeline_job(record(), input_, pixel_, geometry_), false);
             return nullptr;
         }
         /* Here and now (a pass of the renderer's own, which must not be
          * skipped: made again even when the threads have it in hand). */
-        ComPtr<ID3D12PipelineState> made_now;
-        auto started = std::chrono::steady_clock::now();
-        HRESULT result = engine_.device()->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&made_now));
-        double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        auto job = pipeline_job(record(), input_, pixel_, geometry_);
+        job->make();
+        count_made(job->seconds);
+        if (FAILED(job->result)) report_pipeline_failure(job->result, key.targets, (int)key.depth_format);
+        return use(pipelines_[hash] = MadePipeline{job->made});
+    }
+
+    void count_made(double seconds)
+    {
         counts.pipelines_made++;
         counts.pipeline_seconds += seconds;
         counts.pipeline_longest = std::max(counts.pipeline_longest, seconds);
-        if (FAILED(result)) report_pipeline_failure(result, key.targets, (int)key.depth_format);
-        pipelines_[hash] = made_now;
-        return made_now.Get();
     }
 
     bool prepare_draw()
@@ -1440,8 +1433,13 @@ private:
         D3D12_INDEX_BUFFER_VIEW indices = {};
     } sent_;
     D3D12_GPU_DESCRIPTOR_HANDLE view_table_ = {}, sampler_table_ = {};
-    std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pipelines_;
-    std::unordered_set<uint64_t> pipelines_pending_;
+    struct MadePipeline {
+        ComPtr<ID3D12PipelineState> state;
+        bool noted = false;   /* used in this run, and in its notes */
+    };
+    std::unordered_map<uint64_t, MadePipeline> pipelines_;
+    const uint64_t serial_ = next_id++;
+    PipelineNotes<PipelineRecord, D12VertexInput, D12Shader> notes_;
     bool background_ = false;
     std::unordered_map<uint64_t, uint32_t> sampler_tables_;
     /* View tables made on the list being recorded, by their textures' ids. */
@@ -1561,6 +1559,7 @@ public:
         }
         if (!engine_.Init(adapter_.Get()) || !make_root_signatures()) return false;
         context_.reset(new D12Context(engine_, graphics_root_.Get(), compute_root_.Get()));
+        context_->open_notes();
         DXGI_ADAPTER_DESC1 desc = {};
         if (SUCCEEDED(adapter_->GetDesc1(&desc))) {
             capabilities_.vendor = desc.VendorId;
@@ -1742,7 +1741,9 @@ public:
     Ref<Shader> create_shader(Stage stage, const void *code, size_t size) override
     {
         if (!code || !size) return nullptr;
-        return Ref<D12Shader>::adopt(new D12Shader(stage, code, size));
+        auto shader = Ref<D12Shader>::adopt(new D12Shader(stage, code, size));
+        if (stage != Stage::Compute) context_->arrived(shader);
+        return shader;
     }
 
     Ref<VertexInput> create_input(const void *code, size_t size, const VertexAttribute *attributes, uint32_t count,
@@ -1764,6 +1765,13 @@ public:
             e.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
             input->elements.push_back(e);
         }
+        input->content = d12::HashBytes(code, size);
+        for (const D3D12_INPUT_ELEMENT_DESC &e : input->elements) {
+            const uint32_t layout[] = {e.SemanticIndex, (uint32_t)e.Format, e.AlignedByteOffset};
+            input->content = d12::HashBytes(e.SemanticName, std::strlen(e.SemanticName) + 1, input->content);
+            input->content = d12::HashBytes(layout, sizeof layout, input->content);
+        }
+        context_->arrived(input);
         return input;
     }
 
