@@ -102,9 +102,11 @@ static inline float run_svf(sv_filter *sv, float in) {
 #define HRTF_PARAM_SMOOTH_ALPHA 0.01f
 /* One scale for both ears and every direction: the title's filters hold the
  * difference in level between the ears (3 to 5 dB for a sound at the side),
- * which bringing each to unity gain threw away. This one leaves a sound ahead
- * of the listener as loud as that did. The hardware's own is not known. */
-#define HRTF_COEFF_SCALE        (1.0f / 6.0f)
+ * which bringing each to unity gain threw away. The hardware's own is not
+ * known; an eighth, a plain shift, keeps 3D sounds on average as loud beside
+ * the music as they were with that (measured on Turok Evolution's own sounds
+ * in two levels, as heard). A sixth had them 2.5 to 3 dB louder, over it. */
+#define HRTF_COEFF_SCALE        (1.0f / 8.0f)
 
 typedef struct {
     int buf_pos;
@@ -285,7 +287,17 @@ typedef struct MCPXAPUVoiceFilter {
     int resampler_type;            /* its SRC_SINC_* converter */
     sv_filter svf[2];
     HrtfFilter hrtf;
+    float gain[8];                 /* what each of the voice's volumes has reached */
+    bool gain_set;                 /* false until its first block */
 } MCPXAPUVoiceFilter;
+
+/* Where a voice's sound stood at the end of the last block it was played in. */
+typedef struct MCPXAPUVoiceEnd {
+    float level[8];
+    uint8_t bin[8];
+    uint8_t list;
+    bool heard, now;               /* heard and not yet let go of; played in this block */
+} MCPXAPUVoiceEnd;
 
 typedef struct VoiceWorkItem {
     int voice;
@@ -317,6 +329,8 @@ typedef struct MCPXAPUVPState {
     MemoryRegion mmio;
     VoiceWorkDispatch voice_work_dispatch;
     MCPXAPUVoiceFilter filters[MCPX_HW_MAX_VOICES];
+    MCPXAPUVoiceEnd ends[MCPX_HW_MAX_VOICES];
+    float tails[NUM_MIXBINS];      /* what is left of the sounds that stopped */
 
     int ssl_base_page;
     MCPXAPUVPSSLData ssl[MCPX_HW_MAX_VOICES];

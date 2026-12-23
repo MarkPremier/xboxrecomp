@@ -109,6 +109,7 @@ static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
     if (out_of_range("voice", v, MCPX_HW_MAX_VOICES)) return;
     memset(&d->vp.filters[v].svf, 0, sizeof(d->vp.filters[v].svf));
     hrtf_filter_clear_history(&d->vp.filters[v].hrtf);
+    d->vp.filters[v].gain_set = false;     /* it starts at its volume */
     if (d->vp.filters[v].resampler &&
         d->vp.filters[v].resampler_type != voice_resampler_type()) {
         /* The quality changed: the voice starts on the new converter. */
@@ -1220,6 +1221,68 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
  * Voice processing (main per-voice function)
  * ============================================================ */
 
+/* Two things a title does to a sound that is playing used to cut its wave off
+ * mid-swing, a tick each time:
+ *
+ * - A new volume. The registers hold a target (TAR_VOL), and the voice now
+ *   gets there over the block.
+ * - A stop (or a restart, a pause). Turok Evolution stops a swing or a step to
+ *   play the next one, a few times a second in a fight, some at a quarter of
+ *   full scale. The level the voice had reached now dies away in a
+ *   millisecond or so; its data is not read again, as the title may free it.
+ *
+ * Whether the hardware's own output softens a stop is not known.
+ * RECOMP_APU_VOLUME_RAMP=0 has both at once. */
+static bool volume_ramp_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_APU_VOLUME_RAMP");
+        on = !e || !*e || atoi(e) != 0;
+    }
+    return on != 0;
+}
+
+#define TAIL_KEEP (1.0f - 1.0f / 64.0f)   /* a sample */
+
+/* The sounds that stopped in earlier blocks, into this one. */
+static void voice_tails_play(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+{
+    for (int b = 0; b < NUM_MIXBINS; b++) {
+        float level = d->vp.tails[b];
+        if (level == 0.0f) continue;
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) mixbins[b][i] += level *= TAIL_KEEP;
+        d->vp.tails[b] = fabsf(level) < 1e-6f ? 0.0f : level;
+    }
+}
+
+/* A voice that played in the last block and is not carrying on from there. */
+static void voice_tail_begin(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], uint16_t v)
+{
+    MCPXAPUVoiceEnd *end = &d->vp.ends[v];
+    if (!end->heard) return;
+    end->heard = false;
+    if (!volume_ramp_enabled()) return;
+    for (int b = 0; b < 8; b++) {
+        float level = end->level[b];
+        if (level == 0.0f) continue;
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) mixbins[end->bin[b]][i] += level *= TAIL_KEEP;
+        d->vp.tails[end->bin[b]] += level;
+    }
+}
+
+/* Once the lists `first` to `last` have been played: the voices last heard in
+ * them that were not played this time. Once a block for each list. */
+static void voice_tails_begin(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], int first, int last)
+{
+    for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
+        MCPXAPUVoiceEnd *end = &d->vp.ends[v];
+        if (end->list < first || end->list > last) continue;
+        if (!end->now) voice_tail_begin(d, mixbins, (uint16_t)v);
+        end->now = false;
+    }
+}
+
 static void voice_process(MCPXAPUState *d,
                           float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
                           float sample_buf[NUM_SAMPLES_PER_FRAME][2],
@@ -1397,6 +1460,9 @@ static void voice_process(MCPXAPUState *d,
     /* Mix into bins */
     float trace_peak = 0.0f;
     bool tracing = voice_trace_pending[v];
+    MCPXAPUVoiceFilter *state = &d->vp.filters[v];
+    MCPXAPUVoiceEnd *end = &d->vp.ends[v];
+    if (!state->gain_set) voice_tail_begin(d, mixbins, v);   /* restarted while it played */
     for (int b = 0; b < 8; b++) {
         float g = ea_value;
         float hr;
@@ -1411,17 +1477,25 @@ static void voice_process(MCPXAPUState *d,
          * two for the left ear, two for the right. All four used to get the
          * left one, as the voice is mono, and every 3D sound came from the
          * middle. The rest (the reverb's send) take both ears'. */
-        float left = b % channels ? 0.0f : g, right = b % channels ? g : 0.0f;
+        float left = b % channels ? 0.0f : 1.0f;
         if (placed && channels == 1) {
-            left = b < 2 ? g : b < 4 ? 0.0f : g * 0.5f;
-            right = g - left;
+            left = b < 2 ? 1.0f : b < 4 ? 0.0f : 0.5f;
         }
+        float right = 1.0f - left;
+        float from = state->gain_set && volume_ramp_enabled() ? state->gain[b] : g;
+        state->gain[b] = g;
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            float out = left * samples[i][0] + right * samples[i][1];
+            float gain = from + (g - from) * (float)(i + 1) / NUM_SAMPLES_PER_FRAME;
+            float out = gain * (left * samples[i][0] + right * samples[i][1]);
             mixbins[bin[b]][i] += out;
+            end->level[b] = out;
             if (tracing) trace_peak = fmaxf(trace_peak, fabsf(out));
         }
+        end->bin[b] = (uint8_t)bin[b];
     }
+    state->gain_set = true;
+    end->heard = end->now = true;
+    end->list = (uint8_t)voice_list;
     if (voice_trace_pending[v] && trace_peak > 0.0f) {
         trace_voice_event(d, v, "mixed");
         voice_trace_pending[v] = false;
@@ -1547,6 +1621,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
     VoiceLockWait wait = {0};
 
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
+    voice_tails_play(d, mixbins);
 
     for (int list = 0; list < 3; list++) {
         hwaddr top, current, next;
@@ -1559,6 +1634,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
         if (list == 2) {
             voice_process_waiting(d, mixbins, waiting, waiting_list, waiting_count, &wait);
             waiting_count = 0;
+            voice_tails_begin(d, mixbins, 0, 1);
         }
 
         d->regs[current] = d->regs[top];
@@ -1728,6 +1804,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
     }
 
     voice_process_waiting(d, mixbins, waiting, waiting_list, waiting_count, &wait);
+    voice_tails_begin(d, mixbins, 2, 2);
     voice_lock_wait_report(&wait);
 
     /* One idle voice is reported a frame, through the front end's trap: the
@@ -1786,6 +1863,8 @@ void mcpx_apu_vp_reset(MCPXAPUState *d)
     memset(d->vp.hrtf_submix, 0, sizeof(d->vp.hrtf_submix));
     memset(d->vp.submix_headroom, 0, sizeof(d->vp.submix_headroom));
     memset(d->vp.voice_locked, 0, sizeof(d->vp.voice_locked));
+    memset(d->vp.ends, 0, sizeof(d->vp.ends));
+    memset(d->vp.tails, 0, sizeof(d->vp.tails));
     for (int v = 0; v < MCPX_HW_MAX_VOICES; v++) {
         hrtf_filter_init(&d->vp.filters[v].hrtf);
     }
