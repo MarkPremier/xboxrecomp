@@ -41,7 +41,7 @@ target_include_directories(xbox_kernel PUBLIC
 )
 
 if(WIN32)
-    target_sources(xbox_kernel PRIVATE nv2a_gpu_d3d11.cpp
+    target_sources(xbox_kernel PRIVATE nv2a_gpu.cpp
         # The renderer's GPU interface (nv2a_gfx.h) on Direct3D 11 and Direct3D 12.
         nv2a_gfx_d3d11.cpp nv2a_gfx_d3d12.cpp d3d12/nv2a_d3d12_engine.cpp)
     # ... and on Vulkan (RECOMP_RENDERER=vulkan): vulkan-1.dll is loaded at run
@@ -73,9 +73,9 @@ endif()
 if(MSVC)
     target_compile_options(xbox_kernel PRIVATE /W4 /WX- /GS- /Gy)
     target_compile_definitions(xbox_kernel PRIVATE _CRT_SECURE_NO_WARNINGS)
-    set_property(SOURCE nv2a_pb_exec.c nv2a_gpu_d3d11.cpp APPEND PROPERTY
+    set_property(SOURCE nv2a_pb_exec.c nv2a_gpu.cpp APPEND PROPERTY
         COMPILE_OPTIONS "$<$<CONFIG:Debug>:/O2>" "$<$<CONFIG:Debug>:/Ob2>")
-    set_property(SOURCE nv2a_pb_exec.c nv2a_gpu_d3d11.cpp APPEND PROPERTY
+    set_property(SOURCE nv2a_pb_exec.c nv2a_gpu.cpp APPEND PROPERTY
         VS_SETTINGS "BasicRuntimeChecks=Default")
 else()
     target_compile_options(xbox_kernel PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)

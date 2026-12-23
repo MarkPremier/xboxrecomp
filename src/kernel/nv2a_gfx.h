@@ -1,6 +1,6 @@
 /* nv2a_gfx.h -- the renderer's GPU interface.
  *
- * The NV2A renderer (nv2a_gpu_d3d11.cpp) draws through this, not through a
+ * The NV2A renderer (nv2a_gpu.cpp) draws through this, not through a
  * graphics API: three backends implement it -- Direct3D 11, Direct3D 12 and
  * Vulkan -- each on its own API. It is shaped by what the renderer needs:
  *

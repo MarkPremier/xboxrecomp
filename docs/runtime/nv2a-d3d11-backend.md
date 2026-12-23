@@ -59,7 +59,8 @@ All paths below are relative to the XboxRecomp repository.
 | [nv2a_pb_scan.c](../../src/kernel/nv2a_pb_scan.c) | Walks the submitted command stream and dispatches method parameters |
 | [nv2a_pb_exec.c](../../src/kernel/nv2a_pb_exec.c) | Retains NV097 state, decodes vertices/textures, assembles native batches and reports unsupported methods |
 | [nv2a_gpu.h](../../src/kernel/nv2a_gpu.h) | C/C++ interface between command execution and native rendering |
-| [nv2a_gpu_d3d11.cpp](../../src/kernel/nv2a_gpu_d3d11.cpp) | D3D11 device, resources, caches, generated shaders, draw submission and readback |
+| [nv2a_gpu.cpp](../../src/kernel/nv2a_gpu.cpp) | The renderer: resources, caches, generated shaders, draw submission and readback, through nv2a_gfx.h |
+| [nv2a_gfx.h](../../src/kernel/nv2a_gfx.h) | The renderer's GPU interface, implemented on Direct3D 11, Direct3D 12 and Vulkan (nv2a_gfx_*.cpp) |
 | [nv2a_gpu_shader.h](../../src/kernel/nv2a_gpu_shader.h) | Shared embedded HLSL for fixed transforms, lighting, texture stages, combiners, clipping and depth |
 | [nv2a_shader_cpu.h](../../src/d3d/nv2a_shader_cpu.h) | Shared NV2A descriptor definitions and numerical/decoding helpers; also used by the separate CPU path |
 | [d3d8_swizzle.h](../../src/d3d/d3d8_swizzle.h) | Shared swizzle, packed-format and DXT decoding |

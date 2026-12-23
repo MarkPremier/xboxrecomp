@@ -56,7 +56,7 @@ void nv2a_pb_exec_flush(void)
  *
  * Safe because the texture path no longer re-uploads a dirty surface from guest
  * RAM: refresh_surface is skipped while the surface holds unpublishsed GPU
- * content (nv2a_gpu_d3d11.cpp, the "direct" branch). Without that this stalled
+ * content (nv2a_gpu.cpp, the "direct" branch). Without that this stalled
  * the title at the video->menu transition; with it, the menu runs ~30-35 FPS
  * instead of ~12-18. Set RECOMP_SYNC_LIGHT=0 to restore full publication on
  * every ordering event. */
@@ -852,7 +852,7 @@ static Nv2aImageBlit s_blit;
 static unsigned s_blit_shown;
 static uint64_t s_blit_runs, s_blit_big;   /* total / >=1920-wide (back-buffer refraction) */
 
-/* Cloak ability marker. nv2a_gpu_d3d11.cpp calls xbox_CloakMarker() when a
+/* Cloak ability marker. nv2a_gpu.cpp calls xbox_CloakMarker() when a
  * cloak*.xvu/.xpu shader is loaded (only happens when the ability engages).
  * Edge-latched so a test can wait for "[CLOAK] active" after triggering it;
  * "[CLOAK] idle" follows a couple of flips later (shaders load once, so idle
@@ -2950,7 +2950,7 @@ static double gpu_clock_seconds(void)
         return 0.0;
     if ((!frequency.QuadPart && (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0)) ||
         !QueryPerformanceCounter(&counter)) {
-        fprintf(stderr, "[GPU-D3D11] native performance clock failed (win32 %lu)\n", GetLastError());
+        fprintf(stderr, "[GPU] native performance clock failed (win32 %lu)\n", GetLastError());
         fflush(stderr);
         _Exit(EXIT_FAILURE);
     }
@@ -3268,13 +3268,13 @@ static int gpu_append_triangle(Nv2aGpuDraw *state, uint32_t *count, uint32_t fir
 
 static int gpu_batch_rejected(const char *reason)
 {
-    fprintf(stderr, "[GPU-D3D11] rejected batch: %s; format %X stages %X surface %X pitch %u clip %u,%u %ux%u\n",
+    fprintf(stderr, "[GPU] rejected batch: %s; format %X stages %X surface %X pitch %u clip %u,%u %ux%u\n",
             reason, s_gpu.format, s_gpu.shader_stage_program, s_gpu.color_offset, s_gpu.pitch,
             s_gpu.clip_x, s_gpu.clip_y, s_gpu.clip_w, s_gpu.clip_h);
     return 0;
 }
 
-/* The widescreen squeeze of a 2D draw (nv2a_gpu_d3d11.cpp) goes triangle by
+/* The widescreen squeeze of a 2D draw (nv2a_gpu.cpp) goes triangle by
  * triangle, which tears a screen-wide effect drawn in strips (Turok's
  * underwater warp): its edge strips stretch, its inner ones squeeze. A small
  * batch lying on the screen from its left edge to its right is left whole.
@@ -3538,7 +3538,7 @@ static int gpu_raster_batch(void)
         bytes = face_bytes;
         if (texture->raw_format & 4u) {
             if (texture->width != texture->height || binding->linear) {
-                fprintf(stderr, "[GPU-D3D11] cube layout: stage %u raw %08X color %X %ux%u pitch %u source %X\n",
+                fprintf(stderr, "[GPU] cube layout: stage %u raw %08X color %X %ux%u pitch %u source %X\n",
                         stage, texture->raw_format, texture->color, texture->width, texture->height, texture->pitch, texture->offset);
                 return gpu_batch_rejected("cube texture format or dimensions");
             }
@@ -3644,7 +3644,7 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
         for (index = 0; index < shown; index++) if (seen[index] == key) return 0;
         if (shown < 16) {
             seen[shown++] = key;
-            fprintf(stderr, "[GPU-D3D11] unsupported: stages %X combiner %X depth %u/%X control %X blend %u/%X/%X/%X texture %X/%X position %.2f %.2f %.2f %.2f\n",
+            fprintf(stderr, "[GPU] unsupported: stages %X combiner %X depth %u/%X control %X blend %u/%X/%X/%X texture %X/%X position %.2f %.2f %.2f %.2f\n",
                 state->stage_program, state->combiners.control, state->depth_enable, state->depth_function, state->control0,
                 state->blend_enable, state->blend_source, state->blend_destination, state->blend_equation,
                 state->textures[0].format, state->textures[1].format,
@@ -3663,7 +3663,7 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
 /* Set by the window (F11) to write the next whole frame's batch state to
  * capture_<n>.txt beside the exe. */
 volatile LONG g_nv2a_capture_request;
-extern volatile LONG g_nv2a_capture_active;   /* nv2a_gpu_d3d11.cpp: the capture recording now, or 0 */
+extern volatile LONG g_nv2a_capture_active;   /* nv2a_gpu.cpp: the capture recording now, or 0 */
 
 static void raster_batch(void)
 {
@@ -3886,10 +3886,10 @@ static void raster_batch(void)
     {
         static uint32_t unsupported_shown;
         if (unsupported_shown++ < 32) {
-            fprintf(stderr, "[GPU-D3D11] unsupported batch: primitive %u count %u; skipping (no hardware path)\n", s_gpu.prim, s_gpu.idx_count);
+            fprintf(stderr, "[GPU] unsupported batch: primitive %u count %u; skipping (no hardware path)\n", s_gpu.prim, s_gpu.idx_count);
             for (uint32_t i = 0; i < 4; i++) {
                 const Texture *texture = i ? &s_gpu.extra_tex[i - 1] : &s_gpu.tex;
-                fprintf(stderr, "[GPU-D3D11] texture %u: mode %u format %08X control %08X offset %08X size %ux%u pitch %u valid %u\n",
+                fprintf(stderr, "[GPU] texture %u: mode %u format %08X control %08X offset %08X size %ux%u pitch %u valid %u\n",
                     i, (s_gpu.shader_stage_program >> (i * 5)) & 31u, texture->raw_format,
                     texture->control0, texture->offset, texture->width, texture->height, texture->pitch, texture->valid);
             }
@@ -4959,7 +4959,7 @@ render_state:
                 static unsigned warned;
                 s_gpu.specular_power = 1.0f;
                 if (!warned++)
-                    fprintf(stderr, "[GPU-D3D11] limitation: specular coefficient curve not reconstructed; exponent approximated as 1\n");
+                    fprintf(stderr, "[GPU] limitation: specular coefficient curve not reconstructed; exponent approximated as 1\n");
             }
         }
         return;
@@ -5085,7 +5085,7 @@ texture_stages:
 #ifdef _WIN32
         if (!nv2a_gpu_execute_state(s_gpu.vp_program, s_gpu.vp_valid, param, attributes, s_gpu.vp_constants)) {
             s_gpu.state_shader_failures++;
-            fprintf(stderr, "[GPU-D3D11] unsupported state program: start %u; hardware rendering required\n", param);
+            fprintf(stderr, "[GPU] unsupported state program: start %u; hardware rendering required\n", param);
             fflush(stderr);
             _Exit(EXIT_FAILURE);
         }
@@ -5705,22 +5705,22 @@ void nv2a_pb_exec_report(void)
 {
     s_gpu.flush_report++;
     nv2a_pb_exec_flush();
-    fprintf(stderr, "[GPU-D3D11] batches: %u hardware, %u CPU fallback\n", s_gpu.gpu_batches, s_gpu.cpu_batches);
-    fprintf(stderr, "[GPU-D3D11] index stream: %llu u16, %llu u32, %llu array-run indices; %llu above 65535; %llu native u32 batches\n",
+    fprintf(stderr, "[GPU] batches: %u hardware, %u CPU fallback\n", s_gpu.gpu_batches, s_gpu.cpu_batches);
+    fprintf(stderr, "[GPU] index stream: %llu u16, %llu u32, %llu array-run indices; %llu above 65535; %llu native u32 batches\n",
             (unsigned long long)s_gpu.array16_indices, (unsigned long long)s_gpu.array32_indices,
             (unsigned long long)s_gpu.draw_array_indices, (unsigned long long)s_gpu.wide_indices,
             (unsigned long long)s_gpu.native_array32_batches);
-    fprintf(stderr, "[GPU-D3D11] index storage: %u peak batch indices, %u allocated capacity\n",
+    fprintf(stderr, "[GPU] index storage: %u peak batch indices, %u allocated capacity\n",
             s_gpu.max_index_count, s_gpu.idx_capacity);
-    fprintf(stderr, "[GPU-D3D11] vertex preparation: %llu program attribute fetches, %llu unused skipped; %.3f GiB zeroing avoided\n",
+    fprintf(stderr, "[GPU] vertex preparation: %llu program attribute fetches, %llu unused skipped; %.3f GiB zeroing avoided\n",
             (unsigned long long)s_gpu.gpu_attribute_fetches,
             (unsigned long long)s_gpu.gpu_attribute_skips,
             (double)s_gpu.gpu_zero_bytes_saved / (1024.0 * 1024 * 1024));
-    fprintf(stderr, "[GPU-D3D11] vertex staging: %llu unique vertices, %.3f GiB memset, avg %u B memset\n",
+    fprintf(stderr, "[GPU] vertex staging: %llu unique vertices, %.3f GiB memset, avg %u B memset\n",
             (unsigned long long)s_gpu.gpu_unique_vertices,
             (double)s_gpu.gpu_memset_bytes / (1024.0 * 1024 * 1024),
             s_gpu.gpu_unique_vertices ? (unsigned)(s_gpu.gpu_memset_bytes / s_gpu.gpu_unique_vertices) : 0);
-    fprintf(stderr, "[GPU-D3D11] executor time: preparation %.3fs backend %.3fs\n",
+    fprintf(stderr, "[GPU] executor time: preparation %.3fs backend %.3fs\n",
             s_gpu.gpu_prepare_seconds, s_gpu.gpu_submit_seconds);
     {
         extern int xbox_ContigBlockCount(void);

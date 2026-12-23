@@ -83,7 +83,7 @@ static HRESULT shader_compile(LPCVOID source, SIZE_T size, LPCSTR name, const D3
             HMODULE module = LoadLibraryW(path);
             if (module) bundled = (ShaderCompiler)GetProcAddress(module, "D3DCompile");
         }
-        std::fprintf(stderr, "[GPU-D3D11] shader compiler: %s\n",
+        std::fprintf(stderr, "[GPU] shader compiler: %s\n",
                      bundled ? "d3dcompiler_ms.dll beside the program" : "the system's d3dcompiler_47");
     });
     HRESULT result = bundled ? bundled(source, size, name, defines, include, entry, profile, flags1, flags2, code, errors)
@@ -218,98 +218,98 @@ extern "C" void nv2a_gpu_frame_summary(char *text, size_t size, int write)
 extern "C" void nv2a_gpu_report(void)
 {
     report_gpu_samples();
-    std::fprintf(stderr, "[GPU-D3D11] time: draw %.3fs texture %.3fs hash %.3fs upload %.3fs sync %.3fs state %.3fs; hashed %.3f GiB\n",
+    std::fprintf(stderr, "[GPU] time: draw %.3fs texture %.3fs hash %.3fs upload %.3fs sync %.3fs state %.3fs; hashed %.3f GiB\n",
                  gpu_timing.draw, gpu_timing.texture, gpu_timing.hash, gpu_timing.upload, gpu_timing.sync, gpu_timing.state,
                  (double)gpu_timing.hash_bytes / 1073741824.0);
-    std::fprintf(stderr, "[GPU-D3D11] draw phases: setup %.3fs textures %.3fs streams %.3fs shaders %.3fs submit %.3fs bookkeeping %.3fs\n",
+    std::fprintf(stderr, "[GPU] draw phases: setup %.3fs textures %.3fs streams %.3fs shaders %.3fs submit %.3fs bookkeeping %.3fs\n",
                  gpu_timing.draw_setup, gpu_timing.draw_textures, gpu_timing.draw_streams,
                  gpu_timing.draw_shaders, gpu_timing.draw_submit, gpu_timing.draw_bookkeeping);
-    std::fprintf(stderr, "[GPU-D3D11] get_texture: %llu calls, %llu surface-scan iters; %llu surfaces, %llu depth surfaces\n",
+    std::fprintf(stderr, "[GPU] get_texture: %llu calls, %llu surface-scan iters; %llu surfaces, %llu depth surfaces\n",
                  (unsigned long long)gpu_timing.texture_calls, (unsigned long long)gpu_timing.surface_scan_iters,
                  (unsigned long long)gpu_timing.surface_count, (unsigned long long)gpu_timing.depth_surface_count);
-    std::fprintf(stderr, "[GPU-D3D11] states created: %llu blend, %llu depth, %llu sampler\n",
+    std::fprintf(stderr, "[GPU] states created: %llu blend, %llu depth, %llu sampler\n",
                  (unsigned long long)gpu_timing.blend_created, (unsigned long long)gpu_timing.depth_created,
                  (unsigned long long)gpu_timing.sampler_created);
-    std::fprintf(stderr, "[GPU-D3D11] texture uploads: %llu created, %llu updated; %.3f GiB updated; %llu decode failures, %llu create failures\n",
+    std::fprintf(stderr, "[GPU] texture uploads: %llu created, %llu updated; %.3f GiB updated; %llu decode failures, %llu create failures\n",
                  (unsigned long long)gpu_timing.texture_created, (unsigned long long)gpu_timing.texture_updated,
                  (double)gpu_timing.texture_update_bytes / 1073741824.0,
                  (unsigned long long)gpu_timing.texture_decode_failures,
                  (unsigned long long)gpu_timing.texture_create_failures);
-    std::fprintf(stderr, "[GPU-D3D11] texture cache: %llu entries, %.1f MiB, %llu evictions\n",
+    std::fprintf(stderr, "[GPU] texture cache: %llu entries, %.1f MiB, %llu evictions\n",
                  (unsigned long long)gpu_timing.texture_cache_entries,
                  (double)gpu_timing.texture_cache_bytes / 1048576.0,
                  (unsigned long long)gpu_timing.texture_evicted);
-    std::fprintf(stderr, "[GPU-D3D11] surfaces: %llu color created, %llu depth created; %llu color refreshed, %llu depth refreshed\n",
+    std::fprintf(stderr, "[GPU] surfaces: %llu color created, %llu depth created; %llu color refreshed, %llu depth refreshed\n",
                  (unsigned long long)gpu_timing.color_created, (unsigned long long)gpu_timing.depth_surface_created,
                  (unsigned long long)gpu_timing.color_refreshed, (unsigned long long)gpu_timing.depth_refreshed);
-    std::fprintf(stderr, "[GPU-D3D11] target cache: %llu evictions; %llu synchronization calls\n",
+    std::fprintf(stderr, "[GPU] target cache: %llu evictions; %llu synchronization calls\n",
                  (unsigned long long)gpu_timing.target_evictions, (unsigned long long)gpu_timing.sync_calls);
-    std::fprintf(stderr, "[GPU-D3D11] clears: %llu native, %llu CPU-path requests\n",
+    std::fprintf(stderr, "[GPU] clears: %llu native, %llu CPU-path requests\n",
                  (unsigned long long)gpu_timing.native_clears, (unsigned long long)gpu_timing.clear_fallbacks);
-    std::fprintf(stderr, "[GPU-D3D11] streams: %llu discard maps, %llu append maps\n",
+    std::fprintf(stderr, "[GPU] streams: %llu discard maps, %llu append maps\n",
                  (unsigned long long)gpu_timing.stream_discards, (unsigned long long)gpu_timing.stream_appends);
-    std::fprintf(stderr, "[GPU-D3D11] texture validate: %.3f GiB memcmp, %llu scan fallbacks, %llu scan steps\n",
+    std::fprintf(stderr, "[GPU] texture validate: %.3f GiB memcmp, %llu scan fallbacks, %llu scan steps\n",
                  (double)gpu_timing.memcmp_bytes / 1073741824.0,
                  (unsigned long long)gpu_timing.scan_fallbacks, (unsigned long long)gpu_timing.scan_steps);
-    std::fprintf(stderr, "[GPU-D3D11] source aliases: %llu GPU copies, %.3f GiB, %llu reused; %llu CPU synchronization fallbacks\n",
+    std::fprintf(stderr, "[GPU] source aliases: %llu GPU copies, %.3f GiB, %llu reused; %llu CPU synchronization fallbacks\n",
                  (unsigned long long)gpu_timing.alias_copies, (double)gpu_timing.alias_copy_bytes / 1073741824.0,
                  (unsigned long long)gpu_timing.alias_copy_reuses, (unsigned long long)gpu_timing.texture_alias_syncs);
-    std::fprintf(stderr, "[GPU-D3D11] compatible targets: %llu reused views, %llu rectangle clears, %llu layout synchronizations\n",
+    std::fprintf(stderr, "[GPU] compatible targets: %llu reused views, %llu rectangle clears, %llu layout synchronizations\n",
                  (unsigned long long)gpu_timing.compatible_target_views,
                  (unsigned long long)gpu_timing.partial_target_clears,
                  (unsigned long long)gpu_timing.target_layout_syncs);
-    std::fprintf(stderr, "[GPU-D3D11] unchanged refreshes: %llu color, %llu depth\n",
+    std::fprintf(stderr, "[GPU] unchanged refreshes: %llu color, %llu depth\n",
                  (unsigned long long)gpu_timing.color_refresh_reused, (unsigned long long)gpu_timing.depth_refresh_reused);
-    std::fprintf(stderr, "[GPU-D3D11] readback: copy %.3fs wait %.3fs publish %.3fs unmap %.3fs\n",
+    std::fprintf(stderr, "[GPU] readback: copy %.3fs wait %.3fs publish %.3fs unmap %.3fs\n",
                  gpu_timing.sync_copy, gpu_timing.sync_wait, gpu_timing.sync_publish, gpu_timing.sync_unmap);
-    std::fprintf(stderr, "[GPU-D3D11] publication: color %.3fs depth %.3fs\n",
+    std::fprintf(stderr, "[GPU] publication: color %.3fs depth %.3fs\n",
                  gpu_timing.color_publish, gpu_timing.depth_publish);
-    std::fprintf(stderr, "[GPU-D3D11] bulk color readbacks: %llu\n",
+    std::fprintf(stderr, "[GPU] bulk color readbacks: %llu\n",
                  (unsigned long long)gpu_timing.color_bulk_readbacks);
-    std::fprintf(stderr, "[GPU-D3D11] known clears: %llu color, %llu depth; %.3f GiB readback avoided\n",
+    std::fprintf(stderr, "[GPU] known clears: %llu color, %llu depth; %.3f GiB readback avoided\n",
                  (unsigned long long)gpu_timing.color_clear_publications,
                  (unsigned long long)gpu_timing.depth_clear_publications,
                  (double)gpu_timing.clear_readback_bytes_avoided / 1073741824.0);
-    std::fprintf(stderr, "[GPU-D3D11] completion: %.3fs in %llu event waits; %llu color-masked draws; readbacks %llu color, %llu depth\n",
+    std::fprintf(stderr, "[GPU] completion: %.3fs in %llu event waits; %llu color-masked draws; readbacks %llu color, %llu depth\n",
                  gpu_timing.sync_event_wait, (unsigned long long)gpu_timing.completion_waits,
                  (unsigned long long)gpu_timing.color_masked_draws, (unsigned long long)gpu_timing.color_readbacks,
                  (unsigned long long)gpu_timing.depth_readbacks);
-    std::fprintf(stderr, "[GPU-D3D11] async flip: staged frame resolved by flip %llu, targeted publish %llu, full sync %llu; synchronous flips %llu\n",
+    std::fprintf(stderr, "[GPU] async flip: staged frame resolved by flip %llu, targeted publish %llu, full sync %llu; synchronous flips %llu\n",
                  (unsigned long long)gpu_timing.async_resolved_flip,
                  (unsigned long long)gpu_timing.async_resolved_publish,
                  (unsigned long long)gpu_timing.async_resolved_sync,
                  (unsigned long long)gpu_timing.async_flip_syncs);
-    std::fprintf(stderr, "[GPU-D3D11] constants: %llu uploads, %llu unchanged reuses, %.3fs\n",
+    std::fprintf(stderr, "[GPU] constants: %llu uploads, %llu unchanged reuses, %.3fs\n",
                  (unsigned long long)gpu_timing.constant_uploads,
                  (unsigned long long)gpu_timing.constant_reuses, gpu_timing.constants);
-    std::fprintf(stderr, "[GPU-D3D11] shaders: vertex %llu hits/%llu misses/%llu failures, %.3fs compile; pixel %llu hits/%llu misses/%llu failures, %.3fs compile; %llu evictions\n",
+    std::fprintf(stderr, "[GPU] shaders: vertex %llu hits/%llu misses/%llu failures, %.3fs compile; pixel %llu hits/%llu misses/%llu failures, %.3fs compile; %llu evictions\n",
                  (unsigned long long)gpu_timing.vertex_shader_hits, (unsigned long long)gpu_timing.vertex_shader_misses,
                  (unsigned long long)gpu_timing.vertex_shader_failures,
                  gpu_timing.vertex_compile, (unsigned long long)gpu_timing.pixel_shader_hits,
                  (unsigned long long)gpu_timing.pixel_shader_misses,
                  (unsigned long long)gpu_timing.pixel_shader_failures, gpu_timing.pixel_compile,
                  (unsigned long long)gpu_timing.shader_evictions);
-    std::fprintf(stderr, "[GPU-D3D11] shader disk cache: %llu loaded; background compiles: %llu pixel (%llu draws with the generic shader meanwhile), %llu vertex (%llu draws skipped meanwhile)\n",
+    std::fprintf(stderr, "[GPU] shader disk cache: %llu loaded; background compiles: %llu pixel (%llu draws with the generic shader meanwhile), %llu vertex (%llu draws skipped meanwhile)\n",
                  (unsigned long long)gpu_timing.shader_disk_hits, (unsigned long long)gpu_timing.pixel_async_compiles,
                  (unsigned long long)gpu_timing.pixel_generic_draws, (unsigned long long)gpu_timing.vertex_async_compiles,
                  (unsigned long long)gpu_timing.vertex_skipped_draws);
-    std::fprintf(stderr, "[GPU-D3D11] fixed function: %llu draws, %llu lit, %llu skinned, %llu texgen, %llu texture-matrix\n",
+    std::fprintf(stderr, "[GPU] fixed function: %llu draws, %llu lit, %llu skinned, %llu texgen, %llu texture-matrix\n",
                  (unsigned long long)gpu_timing.fixed_draws, (unsigned long long)gpu_timing.lit_draws,
                  (unsigned long long)gpu_timing.skinned_draws, (unsigned long long)gpu_timing.texgen_draws,
                  (unsigned long long)gpu_timing.texture_matrix_draws);
-    std::fprintf(stderr, "[GPU-D3D11] texture state: %llu signed-channel stages, %llu expanded-format stages\n",
+    std::fprintf(stderr, "[GPU] texture state: %llu signed-channel stages, %llu expanded-format stages\n",
                  (unsigned long long)gpu_timing.signed_texture_stages, (unsigned long long)gpu_timing.packed_texture_stages);
-    std::fprintf(stderr, "[GPU-D3D11] native primitives: %llu lines, %llu points\n",
+    std::fprintf(stderr, "[GPU] native primitives: %llu lines, %llu points\n",
                  (unsigned long long)gpu_timing.line_primitives, (unsigned long long)gpu_timing.point_primitives);
-    std::fprintf(stderr, "[GPU-D3D11] window clip: %llu configured draws, %llu scissor-only, %llu pixel-union, %llu exclusive\n",
+    std::fprintf(stderr, "[GPU] window clip: %llu configured draws, %llu scissor-only, %llu pixel-union, %llu exclusive\n",
                  (unsigned long long)gpu_timing.window_clip_draws, (unsigned long long)gpu_timing.window_scissor_draws,
                  (unsigned long long)gpu_timing.window_shader_draws, (unsigned long long)gpu_timing.window_exclusive_draws);
-    std::fprintf(stderr, "[GPU-D3D11] surface bytes: color copied %.3f GiB published %.3f GiB; depth published %.3f GiB converted %.3f GiB\n",
+    std::fprintf(stderr, "[GPU] surface bytes: color copied %.3f GiB published %.3f GiB; depth published %.3f GiB converted %.3f GiB\n",
                  (double)gpu_timing.color_copy_bytes / 1073741824.0, (double)gpu_timing.color_publish_bytes / 1073741824.0,
                  (double)gpu_timing.depth_publish_bytes / 1073741824.0, (double)gpu_timing.depth_convert_bytes / 1073741824.0);
-    std::fprintf(stderr, "[GPU-D3D11] coverage: %llu bitmap updates, %llu bitmap publication rows\n",
+    std::fprintf(stderr, "[GPU] coverage: %llu bitmap updates, %llu bitmap publication rows\n",
                  (unsigned long long)gpu_timing.coverage_mask_updates, (unsigned long long)gpu_timing.coverage_mask_rows);
-    std::fprintf(stderr, "[GPU-D3D11] color refresh: %.3f GiB submitted, %.3f GiB full-surface equivalent\n",
+    std::fprintf(stderr, "[GPU] color refresh: %.3f GiB submitted, %.3f GiB full-surface equivalent\n",
                  (double)gpu_timing.color_refresh_bytes / 1073741824.0,
                  (double)gpu_timing.color_refresh_full_bytes / 1073741824.0);
 }
@@ -333,7 +333,7 @@ static gfx::Ref<gfx::Shader> make_shader(gfx::Stage stage, const char *text, siz
     gfx::Ref<gfx::Shader> shader = SUCCEEDED(result) ? gpu->create_shader(stage, code->GetBufferPointer(), code->GetBufferSize())
                                                      : nullptr;
     if (!shader)
-        std::fprintf(stderr, "[GPU-D3D11] %s (%s): %s 0x%08X %s\n", name, entry, FAILED(result) ? "compile" : "create",
+        std::fprintf(stderr, "[GPU] %s (%s): %s 0x%08X %s\n", name, entry, FAILED(result) ? "compile" : "create",
                      (unsigned)result, errors ? (const char *)errors->GetBufferPointer() : "");
     return shader;
 }
@@ -350,7 +350,7 @@ static gfx::Ref<gfx::VertexInput> make_vertex_input(const char *text, size_t siz
     gfx::Ref<gfx::VertexInput> input = SUCCEEDED(result)
         ? gpu->create_input(code->GetBufferPointer(), code->GetBufferSize(), attributes, count, stride) : nullptr;
     if (!input)
-        std::fprintf(stderr, "[GPU-D3D11] %s (%s): %s 0x%08X %s\n", name, entry, FAILED(result) ? "compile" : "create",
+        std::fprintf(stderr, "[GPU] %s (%s): %s 0x%08X %s\n", name, entry, FAILED(result) ? "compile" : "create",
                      (unsigned)result, errors ? (const char *)errors->GetBufferPointer() : "");
     return input;
 }
@@ -384,7 +384,7 @@ static bool gpu_sampling_enabled()
 
 static void gpu_sample_failed(const char *operation)
 {
-    std::fprintf(stderr, "[GPU-D3D11] GPU profiling %s failed%s\n", operation, gpu->lost() ? "; device removed" : "");
+    std::fprintf(stderr, "[GPU] GPU profiling %s failed%s\n", operation, gpu->lost() ? "; device removed" : "");
     std::fflush(stderr);
     std::exit(EXIT_FAILURE);
 }
@@ -555,7 +555,7 @@ static void report_gpu_samples()
         const auto &bucket = gpu_samples.buckets[kind];
         uint64_t samples = bucket.samples - previous[kind].samples;
         if (!samples) continue;
-        std::fprintf(stderr, "[GPU-D3D11] GPU sample: program=%u lit=%u wdepth=%u interval samples=%llu draw=%.3fus mean; VS=%llu GS=%llu PS=%llu invocations\n",
+        std::fprintf(stderr, "[GPU] GPU sample: program=%u lit=%u wdepth=%u interval samples=%llu draw=%.3fus mean; VS=%llu GS=%llu PS=%llu invocations\n",
                      kind & 1u, (kind >> 1) & 1u, (kind >> 2) & 1u,
                      (unsigned long long)samples,
                      (bucket.seconds - previous[kind].seconds) * 1000000 / samples,
@@ -564,7 +564,7 @@ static void report_gpu_samples()
                      (unsigned long long)(bucket.pixel_invocations - previous[kind].pixel_invocations));
         previous[kind] = bucket;
     }
-    std::fprintf(stderr, "[GPU-D3D11] GPU sampling: every 128th draw; %llu busy skips, %llu disjoint samples discarded\n",
+    std::fprintf(stderr, "[GPU] GPU sampling: every 128th draw; %llu busy skips, %llu disjoint samples discarded\n",
                  (unsigned long long)gpu_samples.busy, (unsigned long long)gpu_samples.disjoint);
 }
 /* The fixed-function vertex shader and its layout (initialize_pipeline). */
@@ -663,7 +663,7 @@ static float automatic_render_scale()
     mode.dmSize = sizeof mode;
     if (!EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &mode) || !mode.dmPelsHeight) return 1.0f;
     float automatic = std::min(std::max(mode.dmPelsHeight / 480.0f, 1.0f), 8.0f);
-    std::fprintf(stderr, "[GPU-D3D11] render scale %gx (monitor %lux%lu)\n", automatic,
+    std::fprintf(stderr, "[GPU] render scale %gx (monitor %lux%lu)\n", automatic,
                  mode.dmPelsWidth, mode.dmPelsHeight);
     return automatic;
 }
@@ -987,7 +987,7 @@ static Variant *cache_shader_variant(std::vector<Variant> &cache, Variant &&vari
     constexpr uint64_t budget = 16 * 1024 * 1024;
     constexpr size_t maximum_entries = 512;
     if (variant.bytecode_bytes > budget) {
-        std::fprintf(stderr, "[GPU-D3D11] shader exceeds bytecode cache budget: %llu bytes\n",
+        std::fprintf(stderr, "[GPU] shader exceeds bytecode cache budget: %llu bytes\n",
                      (unsigned long long)variant.bytecode_bytes);
         return nullptr;
     }
@@ -1641,7 +1641,7 @@ extern "C" int nv2a_gpu_execute_state(const uint32_t program[136][4], const uint
         HRESULT result = compile_shader_cached(source.data(), source.size(), "NV2A-state", nullptr, "cs_guest", "cs_5_0",
                                    D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, code, errors);
         if (FAILED(result)) {
-            std::fprintf(stderr, "[GPU-D3D11] state compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
+            std::fprintf(stderr, "[GPU] state compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
             return 0;
         }
         if (!(variant.shader = gpu->create_shader(gfx::Stage::Compute, code->GetBufferPointer(), code->GetBufferSize()))) return 0;
@@ -1733,7 +1733,7 @@ static const char *shadow_tolerance()
         if (!(steps >= 0.0 && steps <= 64.0)) steps = 0.05;
         char text[32];
         std::snprintf(text, sizeof text, "%.6g", steps);
-        if (setting && *setting) std::fprintf(stderr, "[GPU-D3D11] shadow tolerance %s steps\n", text);
+        if (setting && *setting) std::fprintf(stderr, "[GPU] shadow tolerance %s steps\n", text);
         return std::string(text);
     }();
     return value.c_str();
@@ -1747,7 +1747,7 @@ static const char *shadow_grounded()
     static const char *value = []() {
         const char *setting = std::getenv("RECOMP_SHADOW_GROUNDED");
         bool off = setting && *setting == '0';
-        if (off) std::fprintf(stderr, "[GPU-D3D11] Enhanced+ grounded-caster check off\n");
+        if (off) std::fprintf(stderr, "[GPU] Enhanced+ grounded-caster check off\n");
         return off ? "0" : "1";
     }();
     return value;
@@ -2045,7 +2045,7 @@ static void preload_shader_variants()
     preload_started = std::chrono::steady_clock::now();
     preload_queued = (int)jobs.size();
     if (jobs.empty()) return;
-    std::fprintf(stderr, "[GPU-D3D11] preloading %zu pixel and %zu vertex shaders\n", pixels, vertices);
+    std::fprintf(stderr, "[GPU] preloading %zu pixel and %zu vertex shaders\n", pixels, vertices);
     start_compile_workers();
     std::lock_guard<std::mutex> hold(pixel_jobs_lock);
     for (auto &job : jobs) pixel_jobs_preload.push_back(std::move(job));
@@ -2063,7 +2063,7 @@ static void preload_done(bool installed)
 {
     if (installed) preload_installed++;
     if (++preload_finished == preload_queued.load())
-        std::fprintf(stderr, "[GPU-D3D11] preloaded %d of %d shaders in %.2f s\n", preload_installed.load(), preload_queued.load(),
+        std::fprintf(stderr, "[GPU] preloaded %d of %d shaders in %.2f s\n", preload_installed.load(), preload_queued.load(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - preload_started).count());
 }
 
@@ -2109,7 +2109,7 @@ static void install_compiled_pixel_shaders()
             if (!job->vertex_input) {
                 vertex_jobs_failed.emplace(job->vertex_key, job->vertex_mask);
                 gpu_timing.vertex_shader_failures++;
-                std::fprintf(stderr, "[GPU-D3D11] vertex compile: %s\n",
+                std::fprintf(stderr, "[GPU] vertex compile: %s\n",
                              job->errors ? (const char *)job->errors->GetBufferPointer() : "failed");
                 continue;
             }
@@ -2141,7 +2141,7 @@ static void install_compiled_pixel_shaders()
         if (!job->shader) {
             if (!job->generic) pixel_jobs_failed.insert(job->key);
             gpu_timing.pixel_shader_failures++;
-            std::fprintf(stderr, "[GPU-D3D11] %s shader compile: %s\n", job->generic ? "generic" : "guest",
+            std::fprintf(stderr, "[GPU] %s shader compile: %s\n", job->generic ? "generic" : "guest",
                          job->errors ? (const char *)job->errors->GetBufferPointer() : "failed");
             continue;
         }
@@ -2214,7 +2214,7 @@ static uint32_t lighting_slot(const Nv2aGpuDraw &state)
                 lighting_programs.push_back({key, std::move(function), cut.skinned});
                 slot = (uint32_t)lighting_programs.size();
             }
-            std::fprintf(stderr, "[GPU-D3D11] per-pixel lighting: %s program of %zu instructions %s",
+            std::fprintf(stderr, "[GPU] per-pixel lighting: %s program of %zu instructions %s",
                          cut.skinned ? "skinning" : "unskinned", key.size() / 4,
                          slot ? "can be lit per pixel" : "stays per vertex");
             if (lit) std::fprintf(stderr, " from instruction %u, %zu registers carried", cut.at, cut.carried.size());
@@ -2285,7 +2285,7 @@ static VertexVariant *get_vertex_shader(const Nv2aGpuDraw &state, bool *pending,
         }
         gpu_timing.vertex_shader_failures++;
         vertex_jobs_failed.insert(std::move(compile_key));
-        std::fprintf(stderr, "[GPU-D3D11] vertex compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
+        std::fprintf(stderr, "[GPU] vertex compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
         return nullptr;
     }
     VertexVariant variant;
@@ -2368,7 +2368,7 @@ static gfx::Shader *get_pixel_shader(const Nv2aGpuDraw &state, uint32_t window_c
     if (!code && FAILED(compile_pixel_variant(*job, code, errors))) {
         gpu_timing.pixel_shader_failures++;
         pixel_jobs_failed.insert(variant.key);
-        std::fprintf(stderr, "[GPU-D3D11] guest shader compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
+        std::fprintf(stderr, "[GPU] guest shader compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
         return generic_pixel_shader.get();
     }
     if (!(variant.shader = gpu->create_shader(gfx::Stage::Pixel, code->GetBufferPointer(), code->GetBufferSize()))) {
@@ -2571,7 +2571,7 @@ static bool scale_blit(gfx::Texture *source, gfx::Texture *color, gfx::Texture *
         created.depth = make_shader(gfx::Stage::Pixel, text, sizeof text - 1, "NV2A scale blit", "depth_ps");
         created.sampler = gpu->create_sampler(gfx::SamplerDesc{});
         if (!created.vertex || !created.color || !created.depth || !created.sampler) {
-            std::fprintf(stderr, "[GPU-D3D11] scale blit unavailable\n");
+            std::fprintf(stderr, "[GPU] scale blit unavailable\n");
             failed = true;
             return false;
         }
@@ -2709,7 +2709,7 @@ static void refresh_surface(Surface &surface)
 static bool target_operation_succeeded(const char *kind, const char *operation, bool succeeded)
 {
     if (succeeded) return true;
-    std::fprintf(stderr, "[GPU-D3D11] %s target %s failed%s\n", kind, operation, gpu->lost() ? "; device removed" : "");
+    std::fprintf(stderr, "[GPU] %s target %s failed%s\n", kind, operation, gpu->lost() ? "; device removed" : "");
     std::fflush(stderr);
     return false;
 }
@@ -2882,7 +2882,7 @@ static void resolve_depth(DepthSurface &surface)
         vertex = make_vertex_input(text, sizeof text - 1, "MSAA depth resolve", "vs", 0);
         pixel = make_shader(gfx::Stage::Pixel, text, sizeof text - 1, "MSAA depth resolve", "ps", 0);
         if (!vertex || !pixel) {
-            std::fprintf(stderr, "[GPU-D3D11] MSAA depth resolve unavailable\n");
+            std::fprintf(stderr, "[GPU] MSAA depth resolve unavailable\n");
             failed = true; pixel.reset();
             return;
         }
@@ -2948,13 +2948,13 @@ static DepthSurface *get_depth(const Nv2aGpuDraw &state, bool preserve = true, T
 {
     if (!extent.width) extent = {state.width, state.height};
     if (!state.depth || (state.depth_format != 1 && state.depth_format != 2)) {
-        std::fprintf(stderr, "[GPU-D3D11] invalid depth target: memory %p format %u\n",
+        std::fprintf(stderr, "[GPU] invalid depth target: memory %p format %u\n",
                      (void *)state.depth, state.depth_format);
         return nullptr;
     }
     uint32_t bytes = state.depth_format == 1 ? 2 : 4;
     if (state.depth_pitch < extent.width * bytes) {
-        std::fprintf(stderr, "[GPU-D3D11] depth target pitch %u cannot hold %u columns of format %u\n",
+        std::fprintf(stderr, "[GPU] depth target pitch %u cannot hold %u columns of format %u\n",
                      state.depth_pitch, extent.width, state.depth_format);
         return nullptr;
     }
@@ -2977,7 +2977,7 @@ static DepthSurface *get_depth(const Nv2aGpuDraw &state, bool preserve = true, T
                 gctx->clear_depth(surface.texture.get(), gfx::ClearDepth, 1.0f, 0);
                 if (preserve) scale_blit(old.get(), nullptr, surface.texture.get(), surface.texture_width, surface.texture_height);
                 surface.clear_value_valid = false;
-                std::fprintf(stderr, "[GPU-D3D11] shadow map %p: %s depth\n", (void *)surface.memory,
+                std::fprintf(stderr, "[GPU] shadow map %p: %s depth\n", (void *)surface.memory,
                              exact ? "exact (float)" : "16-bit");
             }
             if (!preserve) { surface.needs_refresh = false; return &surface; }
@@ -3014,7 +3014,7 @@ static void resize_targets(const char *why)
         UINT width, height;
         texture_size(surface.width, surface.height, true, width, height);
         if (width == surface.texture_width && height == surface.texture_height) { index++; continue; }
-        std::fprintf(stderr, "[GPU-D3D11]   colour %p %ux%u: %ux%u -> %ux%u, dirty %u snapshot %u, last drawn %llu frames ago\n",
+        std::fprintf(stderr, "[GPU]   colour %p %ux%u: %ux%u -> %ux%u, dirty %u snapshot %u, last drawn %llu frames ago\n",
                      (const void *)surface.memory, surface.width, surface.height, surface.texture_width,
                      surface.texture_height, width, height, (unsigned)surface.dirty, (unsigned)surface.snapshot_valid,
                      (unsigned long long)(surface_frame_serial - surface.used_frame));
@@ -3033,7 +3033,7 @@ static void resize_targets(const char *why)
         UINT width, height;
         depth_texture_size(surface.memory, surface.width, surface.height, width, height);
         if (width == surface.texture_width && height == surface.texture_height) { index++; continue; }
-        std::fprintf(stderr, "[GPU-D3D11]   depth %p %ux%u format %u: %ux%u -> %ux%u, dirty %u snapshot %u, last drawn %llu frames ago\n",
+        std::fprintf(stderr, "[GPU]   depth %p %ux%u format %u: %ux%u -> %ux%u, dirty %u snapshot %u, last drawn %llu frames ago\n",
                      (const void *)surface.memory, surface.width, surface.height, surface.format, surface.texture_width,
                      surface.texture_height, width, height, (unsigned)surface.dirty, (unsigned)surface.snapshot_valid,
                      (unsigned long long)(surface_frame_serial - surface.used_frame));
@@ -3050,7 +3050,7 @@ static void resize_targets(const char *why)
             depth_surfaces.erase(depth_surfaces.begin() + (ptrdiff_t)index);
         }
     }
-    std::fprintf(stderr, "[GPU-D3D11] %s: %u colour and %u depth targets redrawn\n", why, colors, depths);
+    std::fprintf(stderr, "[GPU] %s: %u colour and %u depth targets redrawn\n", why, colors, depths);
 }
 
 static bool scene_half_width();
@@ -3082,7 +3082,7 @@ static void apply_target_sizes()
     int haze = pending_heat_haze.exchange(-1);
     if (haze >= 0 && haze != heat_haze_mode()) {
         heat_haze = haze;
-        std::fprintf(stderr, "[GPU-D3D11] heat haze %s\n",
+        std::fprintf(stderr, "[GPU] heat haze %s\n",
                      haze == 4 ? "gamecube" : haze == 3 ? "off" : haze == 2 ? "enhanced" : haze == 1 ? "smooth" : "xbox");
     }
     int shadow = pending_shadow_scale.exchange(-1);
@@ -3098,7 +3098,7 @@ static void apply_target_sizes()
             samples /= 2;
         for (auto &surface : surfaces) resolve_color(surface);
         for (auto &surface : depth_surfaces) resolve_depth(surface);
-        std::fprintf(stderr, "[GPU-D3D11] MSAA %ux -> %dx\n", msaa_samples, samples);
+        std::fprintf(stderr, "[GPU] MSAA %ux -> %dx\n", msaa_samples, samples);
         msaa_samples = (UINT)samples;
         for (auto &surface : surfaces) create_ms_color(surface);
         for (auto &surface : depth_surfaces) create_ms_depth(surface);
@@ -3165,7 +3165,7 @@ extern "C" void nv2a_gpu_set_wide_fill(int fill)
 
 static void readback_failed(const char *kind, HRESULT result, const char *operation = "map")
 {
-    std::fprintf(stderr, "[GPU-D3D11] readback failed: %s %s 0x%08X%s\n",
+    std::fprintf(stderr, "[GPU] readback failed: %s %s 0x%08X%s\n",
                  kind, operation, (unsigned)result, gpu && gpu->lost() ? "; device removed" : "");
     std::fflush(stderr);
     std::_Exit(EXIT_FAILURE);
@@ -3350,7 +3350,7 @@ static bool abandoned_surface(SurfaceType &surface, uint32_t bytes)
     if (!reused) return false;
     static unsigned reported;
     if (reported++ < 16)
-        std::fprintf(stderr, "[GPU-D3D11] %ux%u target %p reused by the title; not published\n",
+        std::fprintf(stderr, "[GPU] %ux%u target %p reused by the title; not published\n",
                      surface.width, surface.height, (const void *)surface.memory);
     surface.dirty = false;
     surface.clear_value_valid = false;
@@ -3401,7 +3401,7 @@ static void gpu_sync_impl(bool publish, const void *only = nullptr, size_t only_
             if (blind < 48 && surface.dirty && !surface.snapshot_valid && !surface.ram_print_valid && wanted(surface) &&
                     surface_frame_serial - surface.used_frame >= 2) {
                 blind++;
-                std::fprintf(stderr, "[GPU-D3D11] publishing colour %p %ux%u unchecked: last drawn %llu frames ago%s %08X\n",
+                std::fprintf(stderr, "[GPU] publishing colour %p %ux%u unchecked: last drawn %llu frames ago%s %08X\n",
                              (const void *)surface.memory, surface.width, surface.height,
                              (unsigned long long)(surface_frame_serial - surface.used_frame),
                              surface.clear_value_valid ? ", a clear of" : ", content; first word",
@@ -3412,7 +3412,7 @@ static void gpu_sync_impl(bool publish, const void *only = nullptr, size_t only_
                 if (blind < 48 && surface.dirty && !surface.snapshot_valid && !surface.ram_print_valid &&
                         surface_frame_serial - surface.used_frame >= 2) {
                     blind++;
-                    std::fprintf(stderr, "[GPU-D3D11] publishing depth %p %ux%u format %u unchecked: last drawn %llu frames ago%s %08X\n",
+                    std::fprintf(stderr, "[GPU] publishing depth %p %ux%u format %u unchecked: last drawn %llu frames ago%s %08X\n",
                                  (const void *)surface.memory, surface.width, surface.height, surface.format,
                                  (unsigned long long)(surface_frame_serial - surface.used_frame),
                                  surface.clear_value_valid ? ", a clear of" : "; RAM's first word",
@@ -4125,7 +4125,7 @@ static void present_dump(gfx::Texture *texture, bool window)
             std::fwrite(line.data(), 1, padded, file);
         }
         std::fclose(file);
-        std::fprintf(stderr, "[GPU-D3D11] present dump: %ux%u (format %u) to %s\n", width, height,
+        std::fprintf(stderr, "[GPU] present dump: %ux%u (format %u) to %s\n", width, height,
                      (unsigned)desc.format, path);
     }
     gctx->unmap(staging.get());
@@ -4149,7 +4149,7 @@ static void dlss_recent_report();
 
 static bool presenter_failed(const char *what)
 {
-    std::fprintf(stderr, "[GPU-D3D11] window presentation unavailable: %s%s\n", what, gpu && gpu->lost() ? " (device removed)" : "");
+    std::fprintf(stderr, "[GPU] window presentation unavailable: %s%s\n", what, gpu && gpu->lost() ? " (device removed)" : "");
     dlss_recent_report();
     presenter = Presenter{};
     presenter.failed = true;
@@ -4211,7 +4211,7 @@ static bool presenter_ready(HWND window)
     if (!presenter.vertex || !presenter.pixel || !presenter.sampler || !presenter.constants)
         return presenter_failed("pipeline");
     presenter.window = window;
-    std::fprintf(stderr, "[GPU-D3D11] window presentation: swap chain %ux%u\n", presenter.width, presenter.height);
+    std::fprintf(stderr, "[GPU] window presentation: swap chain %ux%u\n", presenter.width, presenter.height);
     return true;
 }
 
@@ -4276,7 +4276,7 @@ extern "C" int nv2a_gpu_present_surface(void *window, const void *presented, uin
     if (!shown) {
         static unsigned misses;
         if (misses++ < 4) {
-            std::fprintf(stderr, "[GPU-D3D11] present: no surface at %p pitch %u; surfaces:", presented, pitch);
+            std::fprintf(stderr, "[GPU] present: no surface at %p pitch %u; surfaces:", presented, pitch);
             for (auto &surface : surfaces)
                 std::fprintf(stderr, " %p/%u/%ux%u", (void *)surface.memory, surface.pitch, surface.width, surface.height);
             std::fprintf(stderr, "\n");
@@ -4448,7 +4448,7 @@ static bool clear_target_rectangle(const Nv2aGpuDraw &state, Surface *surface, D
 extern "C" int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t color, uint32_t depth_value)
 {
     if (!state) {
-        std::fprintf(stderr, "[GPU-D3D11] native clear has no surface state\n");
+        std::fprintf(stderr, "[GPU] native clear has no surface state\n");
         return -1;
     }
     bool clear_color = (flags & 0xF0u) != 0;
@@ -4839,7 +4839,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
         shadow_map_targets.insert(shadow->memory);   /* drawn exact from the next pass (wants_exact_depth) */
         static std::set<const uint8_t *> reported;
         if (candidates > 1 && reported.insert(shadow->memory).second)
-            std::fprintf(stderr, "[GPU-D3D11] shadow map %p: %u textures, reading the %ux%u one drawn last\n",
+            std::fprintf(stderr, "[GPU] shadow map %p: %u textures, reading the %ux%u one drawn last\n",
                          (const void *)shadow->memory, candidates, shadow->texture_width, shadow->texture_height);
         if (!shadow->dirty && !refresh_depth(*shadow)) return nullptr;
         shadow->last_used = ++surface_use_serial;
@@ -4896,7 +4896,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
             std::fprintf(stderr, "[CLOAKDBG] target-alias-NULL src=%p %ux%u fmt=%X linear=%u; dst %ux%u\n",
                          (const void *)binding.source, binding.width, binding.height,
                          binding.format, binding.linear, destination.width, destination.height);
-        std::fprintf(stderr, "[GPU-D3D11] texture target alias: source %p bytes %llu size %ux%u pitch %u format %X linear %u; target %p size %ux%u pitch %u\n",
+        std::fprintf(stderr, "[GPU] texture target alias: source %p bytes %llu size %ux%u pitch %u format %X linear %u; target %p size %ux%u pitch %u\n",
                      (const void *)binding.source, (unsigned long long)binding.source_bytes,
                      binding.width, binding.height, binding.pitch, binding.format, binding.linear,
                      (const void *)destination.memory, destination.width, destination.height, destination.pitch);
@@ -5026,7 +5026,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
             static std::set<const uint8_t *> listed;
             if (listed_capture != capture) { listed_capture = capture; listed.clear(); }
             if (listed.insert(direct->memory).second)
-                std::fprintf(stderr, "[GPU-D3D11] capture %ld: texture %p %ux%u format %X read from its target "
+                std::fprintf(stderr, "[GPU] capture %ld: texture %p %ux%u format %X read from its target "
                              "(texture %ux%u, dirty %u snapshot %u, last drawn %llu frames ago)\n",
                              capture, (const void *)direct->memory, direct->width, direct->height, binding.format,
                              direct->texture_width, direct->texture_height, (unsigned)direct->dirty,
@@ -5191,7 +5191,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
                         if (!decoded) {
                             static unsigned logged;
                             if (logged++ < 16)
-                                std::fprintf(stderr, "[GPU-D3D11] texture decode failed: fmt 0x%X %ux%u depth %u face %u level %u linear %u\n",
+                                std::fprintf(stderr, "[GPU] texture decode failed: fmt 0x%X %ux%u depth %u face %u level %u linear %u\n",
                                              binding.format, binding.width, binding.height, binding.depth, face, level, binding.linear);
                             gpu_timing.texture_decode_failures++;
                             return nullptr;
@@ -5589,7 +5589,7 @@ static bool clear_target_rectangle(const Nv2aGpuDraw &state, Surface *surface, D
         created.vertex = make_vertex_input(source, sizeof source - 1, "NV2A clear", "vs");
         created.pixel = make_shader(gfx::Stage::Pixel, source, sizeof source - 1, "NV2A clear", "ps");
         if (!created.vertex || !created.pixel) {
-            std::fprintf(stderr, "[GPU-D3D11] rectangle clear shaders unavailable\n");
+            std::fprintf(stderr, "[GPU] rectangle clear shaders unavailable\n");
             return false;
         }
         pipeline = std::move(created);
@@ -6705,7 +6705,7 @@ static gfx::Shader *see_through_uncombined(uint32_t mode)
                                                               code->GetBufferSize());
         if (!see_through.uncombined[mode]) {
             see_through.uncombined_failed[mode] = true;
-            std::fprintf(stderr, "[GPU-D3D11] see-through shader %u: %s\n", mode,
+            std::fprintf(stderr, "[GPU] see-through shader %u: %s\n", mode,
                          errors ? (const char *)errors->GetBufferPointer() : "creation failed");
         }
     }
@@ -6727,7 +6727,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     GpuTimer draw_timer(gpu_timing.draw);
     GpuTimer phase_timer(gpu_timing.draw_setup);
     auto reject = [](const char *reason) {
-        std::fprintf(stderr, "[GPU-D3D11] rejected: %s\n", reason);
+        std::fprintf(stderr, "[GPU] rejected: %s\n", reason);
         return 0;
     };
     /* No colour pointer on a 16-bit target: a depth-only pass (see
@@ -6778,7 +6778,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         if (state->skin_mode > 6) {
             static int skin_shown;
             if (skin_shown++ < 8)
-                std::fprintf(stderr, "[GPU-D3D11] skin_mode=%u (0x%08X)\n",
+                std::fprintf(stderr, "[GPU] skin_mode=%u (0x%08X)\n",
                              state->skin_mode, state->skin_mode);
             return reject("fixed-function skin mode");
         }
@@ -7208,7 +7208,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
                                                                     : !make_sampler(binding, samplers[stage])) {
             static unsigned shown;   /* which state was refused, not just that one was */
             if (shown++ < 8)
-                std::fprintf(stderr, "[GPU-D3D11] sampler: stage %u filter %08X address %u/%u/%u control0 %08X valid %u\n",
+                std::fprintf(stderr, "[GPU] sampler: stage %u filter %08X address %u/%u/%u control0 %08X valid %u\n",
                              stage, binding.filter, binding.address_u, binding.address_v, binding.address_w,
                              binding.control0, binding.control0_valid);
             return reject("texture filter, addressing or LOD state");
@@ -7383,7 +7383,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         if (drawn.size() < light_slot) drawn.resize(light_slot);
         if (!drawn[light_slot - 1]) {
             drawn[light_slot - 1] = true;
-            std::fprintf(stderr, "[GPU-D3D11] per-pixel lighting: first draw of a %s program of %zu instructions\n",
+            std::fprintf(stderr, "[GPU] per-pixel lighting: first draw of a %s program of %zu instructions\n",
                          lighting_programs[light_slot - 1].skinned ? "skinning" : "unskinned",
                          lighting_programs[light_slot - 1].words.size() / 4);
         }
@@ -7451,7 +7451,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     if (guest_vertex && (guest_vertex->input_mask & ~kLitVertexMask) != state->attribute_mask) {
         static unsigned shown;
         if (shown++ < 8)
-            std::fprintf(stderr, "[GPU-D3D11] vertex layout mask %04X != draw's %04X; draw skipped\n",
+            std::fprintf(stderr, "[GPU] vertex layout mask %04X != draw's %04X; draw skipped\n",
                          guest_vertex->input_mask, state->attribute_mask);
         return 1;
     }
@@ -7606,7 +7606,7 @@ extern "C" int nv2a_gpu_compile(void)
     HRESULT result = compile_shader_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A", nullptr,
                                "vs_main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, vertex_code, errors);
     if (FAILED(result)) {
-        std::fprintf(stderr, "[GPU-D3D11] shader compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
+        std::fprintf(stderr, "[GPU] shader compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
         return 0;
     }
     /* The fixed-function vertex: every field before the program attributes. */
@@ -7621,7 +7621,7 @@ extern "C" int nv2a_gpu_compile(void)
                                      (uint32_t)(sizeof elements / sizeof elements[0]),
                                      (uint32_t)offsetof(Nv2aGpuVertex, attributes));
     if (!fixed_vertex) {
-        std::fprintf(stderr, "[GPU-D3D11] base vertex shader creation failed%s\n", gpu->lost() ? "; device removed" : "");
+        std::fprintf(stderr, "[GPU] base vertex shader creation failed%s\n", gpu->lost() ? "; device removed" : "");
         return 0;
     }
     pixel_code.Reset(); errors.Reset();
@@ -7642,7 +7642,7 @@ extern "C" int nv2a_gpu_compile(void)
                                                      pixel_code->GetBufferSize());
         else lit_geometry_shader.reset();
         if (!lit_geometry_shader)
-            std::fprintf(stderr, "[GPU-D3D11] per-pixel lighting unavailable: %s\n",
+            std::fprintf(stderr, "[GPU] per-pixel lighting unavailable: %s\n",
                          errors ? (const char *)errors->GetBufferPointer() : "geometry shader creation failed");
     }
     for (const auto &geometry : geometries) {
@@ -7652,7 +7652,7 @@ extern "C" int nv2a_gpu_compile(void)
         if (SUCCEEDED(result))
             *geometry.shader = gpu->create_shader(gfx::Stage::Geometry, pixel_code->GetBufferPointer(), pixel_code->GetBufferSize());
         if (FAILED(result) || !*geometry.shader) {
-            std::fprintf(stderr, "[GPU-D3D11] geometry %s failed (0x%08lX): %s\n", geometry.entry,
+            std::fprintf(stderr, "[GPU] geometry %s failed (0x%08lX): %s\n", geometry.entry,
                          (unsigned long)result, errors ? (const char *)errors->GetBufferPointer() : "shader creation failed");
             return 0;
         }
@@ -7689,7 +7689,7 @@ static ComPtr<IDXGIAdapter1> high_performance_adapter()
                 if (!_strnicmp(at, wanted, std::strlen(wanted))) return adapter;
             adapter.Reset();
         }
-        std::fprintf(stderr, "[GPU-D3D11] RECOMP_GPU_ADAPTER=%s: no adapter with that in its name\n", wanted);
+        std::fprintf(stderr, "[GPU] RECOMP_GPU_ADAPTER=%s: no adapter with that in its name\n", wanted);
         factory.Reset();
     }
     /* IDXGIFactory6 needs Windows 10 1803; before it, the default adapter. */
@@ -7722,14 +7722,14 @@ extern "C" int nv2a_gpu_available(void)
                 vulkan_shaders = vulkan;
                 gctx = &gpu->context();
                 const gfx::Capabilities &can = gpu->capabilities();
-                std::fprintf(stderr, "[GPU-D3D11] %s: in use (native)\n", name);
-                std::fprintf(stderr, "[GPU-D3D11] adapter: %s, %u MB video memory, vendor %04X device %04X\n", can.name,
+                std::fprintf(stderr, "[GPU] %s: in use (native)\n", name);
+                std::fprintf(stderr, "[GPU] adapter: %s, %u MB video memory, vendor %04X device %04X\n", can.name,
                              (unsigned)(can.video_memory >> 20), can.vendor, can.device);
-                std::fprintf(stderr, "[GPU-D3D11] constant buffer offsetting: supported\n");
+                std::fprintf(stderr, "[GPU] constant buffer offsetting: supported\n");
                 g_xbox_path_hook = nv2a_cloak_path_hook;
                 return 1;
             }
-            std::fprintf(stderr, "[GPU-D3D11] %s: unavailable, Direct3D 11\n", name);
+            std::fprintf(stderr, "[GPU] %s: unavailable, Direct3D 11\n", name);
         }
         if (FAILED(result) && adapter)
             result = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
@@ -7738,10 +7738,10 @@ extern "C" int nv2a_gpu_available(void)
             result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
                                        D3D11_SDK_VERSION, &device, &level, &context);
         if (FAILED(result)) {
-            std::fprintf(stderr, "[GPU-D3D11] device unavailable: 0x%08X\n", (unsigned)result);
+            std::fprintf(stderr, "[GPU] device unavailable: 0x%08X\n", (unsigned)result);
             return 0;
         }
-        std::fprintf(stderr, "[GPU-D3D11] device ready: feature level 0x%X, hardware\n", (unsigned)level);
+        std::fprintf(stderr, "[GPU] device ready: feature level 0x%X, hardware\n", (unsigned)level);
         {
             ComPtr<IDXGIDevice> dxgi_device;
             ComPtr<IDXGIAdapter> used;
@@ -7753,7 +7753,7 @@ extern "C" int nv2a_gpu_available(void)
                  * vendor's or one driver branch's. */
                 LARGE_INTEGER driver = {};
                 bool versioned = SUCCEEDED(used->CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver));
-                std::fprintf(stderr, "[GPU-D3D11] adapter: %ls, %u MB video memory, vendor %04X device %04X",
+                std::fprintf(stderr, "[GPU] adapter: %ls, %u MB video memory, vendor %04X device %04X",
                              description.Description, (unsigned)(description.DedicatedVideoMemory >> 20),
                              (unsigned)description.VendorId, (unsigned)description.DeviceId);
                 if (versioned)
@@ -7765,7 +7765,7 @@ extern "C" int nv2a_gpu_available(void)
         }
         gpu = gfx::d3d11::wrap(device.Get(), context.Get());
         gctx = &gpu->context();
-        std::fprintf(stderr, "[GPU-D3D11] constant buffer offsetting: %s\n",
+        std::fprintf(stderr, "[GPU] constant buffer offsetting: %s\n",
                      gpu->capabilities().constant_offsets ? "supported" : "unavailable, one constant upload at a time");
         g_xbox_path_hook = nv2a_cloak_path_hook;
     }

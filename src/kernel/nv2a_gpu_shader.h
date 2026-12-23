@@ -63,7 +63,7 @@ TextureCube cube0 : register(t4); TextureCube cube1 : register(t5);
 TextureCube cube2 : register(t6);
 Texture3D volume0 : register(t8); Texture3D volume1 : register(t9);
 Texture3D volume2 : register(t10);
-/* See-through fade (nv2a_gpu_host_marker, nv2a_gpu_d3d11.cpp). NV_SEE_THROUGH
+/* See-through fade (nv2a_gpu_host_marker, nv2a_gpu.cpp). NV_SEE_THROUGH
    1 and 2: the draw (a see-through surface -- water, mist) records its pixels'
    distance where it shows, by its alpha or its colour; 3 and 4: the draw (a
    particle after them) fades where it is behind the nearest of them, its
@@ -109,7 +109,7 @@ struct Pixel {
  float4 motionNow:TEXCOORD9; float4 motionBefore:TEXCOORD10;
 #ifdef NV_PIXEL_LIGHTING
  /* Per-pixel lighting: the vertex program's registers where the pixel
-    shader takes over from it (pixel_lighting, nv2a_gpu_d3d11.cpp). */
+    shader takes over from it (pixel_lighting, nv2a_gpu.cpp). */
  centroid float4 lightCut[8]:TEXCOORD11;
 #endif
 };

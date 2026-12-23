@@ -55,7 +55,7 @@ int nv2a_gpu_draw_log_next(void);
  * place among the draws: 0x5EE00001/2 its see-through world starts/ends
  * (0x5EE00005 more of it starts, added to what was recorded; between them
  * 0x5EE00006 only its water is drawn, 0x5EE00007 only the rest),
- * 0x5EE00003/4 the particles drawn after it (see_through, nv2a_gpu_d3d11.cpp). */
+ * 0x5EE00003/4 the particles drawn after it (see_through, nv2a_gpu.cpp). */
 void nv2a_gpu_host_marker(uint32_t value);
 /* DIAG (RECOMP_DRAW_LOG): log the draws of the frame after the next flip. */
 void nv2a_gpu_draw_log_ask(void);
@@ -70,11 +70,11 @@ void nv2a_gpu_set_heat_haze(int mode);
 /* Antialiased alpha-test edges with MSAA (grass, leaves): 1 on, 0 off. Any
  * thread; the next draw sees it. */
 void nv2a_gpu_set_alpha_coverage(int on);
-/* Per-pixel lighting of vertex programs (nv2a_gpu_d3d11.cpp): 0 per vertex,
+/* Per-pixel lighting of vertex programs (nv2a_gpu.cpp): 0 per vertex,
  * as the console; 1 characters (programs that skin). Any thread; the next
  * draw sees it. RECOMP_PIXEL_LIGHTING overrides. */
 void nv2a_gpu_set_pixel_lighting(int mode);
-/* Temporal anti-aliasing of the 3D scene (nv2a_gpu_d3d11.cpp): 0 off, 1 the
+/* Temporal anti-aliasing of the 3D scene (nv2a_gpu.cpp): 0 off, 1 the
  * renderer's own, 2 NVIDIA DLSS as DLAA through dlss_bridge.dll beside the
  * program (the renderer's own when that cannot run). Any thread; from the
  * next frame. */
@@ -194,7 +194,7 @@ typedef struct Nv2aGpuDraw {
 } Nv2aGpuDraw;
 
 int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, uint32_t count);
-/* Geometry cache for vertex-program batches (nv2a_gpu_d3d11.cpp). find: 1 and
+/* Geometry cache for vertex-program batches (nv2a_gpu.cpp). find: 1 and
  * the kept copy's vertex/index counts if `key` is kept. hint: for the next
  * nv2a_gpu_draw only -- mode 1 draws the kept copy (vertices unread), mode 2
  * keeps this draw's under `key`. Executor thread only. */

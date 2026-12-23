@@ -308,7 +308,7 @@ uint32_t nv2a_pb_last_jump(void)
  * needed here. PUT only advances on command boundaries, so a packet is never
  * split and the method loop may consume all of its parameters. */
 /* DIAG: the ring address of the top-level packet being run (DMA_GET's),
- * for RECOMP_DRAW_LOG's [DRAW] lines (nv2a_gpu_d3d11.cpp). */
+ * for RECOMP_DRAW_LOG's [DRAW] lines (nv2a_gpu.cpp). */
 extern volatile uint32_t g_nv2a_pb_ring_va;
 
 void nv2a_pb_run(uint32_t put_va)
