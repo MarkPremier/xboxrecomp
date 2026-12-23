@@ -582,6 +582,47 @@ void usb_gamepad_rumble(int pad, uint16_t left, uint16_t right)
     xbox_InputSetState((DWORD)pad, &vibration);
 }
 
+/* What the host keeps of pad 1 for itself (a weapon wheel, say): an analog
+ * button (0 A, 1 B, 2 X, 3 Y, 4 Black, 5 White, 6 and 7 the triggers; -1 none)
+ * and, with `stick`, the right stick. The title sees them at rest while they
+ * are kept; usb_gamepad_kept reads what they really are. It lasts for
+ * `milliseconds`, so a caller that stops asking gives them back. */
+static volatile int kept_button = -1, kept_stick, kept_down, kept_x, kept_y;
+static volatile uint32_t kept_until;
+
+void usb_gamepad_keep(int button, int stick, uint32_t milliseconds)
+{
+    kept_until = (uint32_t)GetTickCount() + milliseconds;
+    kept_stick = stick;
+    kept_button = button;
+}
+
+/* 1 while the kept button is down; the right stick, right and up positive. */
+int usb_gamepad_kept(int *x, int *y)
+{
+    if (x) *x = kept_x;
+    if (y) *y = kept_y;
+    return kept_button >= 0 && kept_down;
+}
+
+static void keep_from_title(int pad, uint8_t *out)
+{
+    if (pad != 0) return;
+    if (kept_button >= 0 && (int32_t)((uint32_t)GetTickCount() - kept_until) >= 0) {
+        kept_button = -1;
+        kept_stick = 0;
+    }
+    kept_x = (int16_t)(out[16] | out[17] << 8);
+    kept_y = (int16_t)(out[18] | out[19] << 8);
+    if (kept_button < 0 || kept_button > 7) {
+        kept_down = 0;
+        return;
+    }
+    kept_down = out[4 + kept_button] > 30;
+    out[4 + kept_button] = 0;
+    if (kept_stick) memset(&out[16], 0, 4);
+}
+
 int usb_gamepad_report(int pad, uint8_t *out, int max)
 {
     XBOX_INPUT_STATE state;
@@ -653,6 +694,7 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     if (xbox_InputGetState((DWORD)pad, &state) != 0) {
         out[2] = synth;
         pad_script_apply(pad, out);
+        keep_from_title(pad, out);
         return 20;
     }
 
@@ -670,5 +712,6 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
     out[18] = (uint8_t)(g->sThumbRY & 0xFF);
     out[19] = (uint8_t)((g->sThumbRY >> 8) & 0xFF);
     pad_script_apply(pad, out);
+    keep_from_title(pad, out);
     return 20;
 }

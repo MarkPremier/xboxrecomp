@@ -40,6 +40,12 @@ int usb_gamepad_report(int pad, uint8_t *out, int max);
  * motor speeds, passed to the host pad its input comes from. */
 void usb_gamepad_rumble(int pad, uint16_t left, uint16_t right);
 
+/* Keeps pad 1's analog `button` (0 A ... 4 Black, 5 White, 6 and 7 the
+ * triggers; -1 none) and, with `stick`, its right stick from the title for
+ * `milliseconds`; usb_gamepad_kept reads them: 1 while the button is down. */
+void usb_gamepad_keep(int button, int stick, uint32_t milliseconds);
+int usb_gamepad_kept(int *x, int *y);
+
 /* The address the host assigned pad `pad` with SET_ADDRESS, 0 until it does,
  * and whether it has been configured. */
 uint8_t usb_gamepad_address(int pad);

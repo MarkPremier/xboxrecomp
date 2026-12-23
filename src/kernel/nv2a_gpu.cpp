@@ -4301,6 +4301,12 @@ struct Presenter {
     gfx::Ref<gfx::Buffer> constants;
     gfx::Ref<gfx::Texture> pixels;
     UINT pixels_width = 0, pixels_height = 0;
+    /* The overlay's (present_overlay). */
+    gfx::Ref<gfx::VertexInput> overlay_vertex;
+    gfx::Ref<gfx::Shader> overlay_pixel, backdrop_pixel;
+    gfx::Ref<gfx::Texture> overlay_image;
+    uint32_t overlay_serial = 0;
+    bool overlay_failed = false;
     bool failed = false;
 };
 static Presenter presenter;
@@ -4341,7 +4347,7 @@ static bool presenter_ready(HWND window)
     presenter.chain->set_maximum_latency(1);
 
     static const char source[] =
-        "cbuffer PresentConstants:register(b0){float4 extent;};"
+        "cbuffer PresentConstants:register(b0){float4 extent;float4 unused;};"
         "Texture2D<float4> image:register(t0);SamplerState smooth:register(s0);"
         "struct V{float4 position:SV_Position;float2 uv:TEXCOORD0;};"
         "V vs(uint id:SV_VertexID){V v;float2 t=float2((id<<1)&2,id&2);"
@@ -4364,7 +4370,7 @@ static bool presenter_ready(HWND window)
     sampler.min = sampler.mag = sampler.mip = gfx::Filter::Linear;
     presenter.sampler = gpu->create_sampler(sampler);
     gfx::BufferDesc constants;
-    constants.bytes = 16; constants.usage = gfx::ConstantBuffer;
+    constants.bytes = 32; constants.usage = gfx::ConstantBuffer;
     presenter.constants = gpu->create_buffer(constants);
     if (!presenter.vertex || !presenter.pixel || !presenter.sampler || !presenter.constants)
         return presenter_failed("pipeline");
@@ -4381,6 +4387,132 @@ extern "C" float nv2a_gpu_presented_aspect(void)
     return presented_aspect;
 }
 
+/* ---- the overlay --------------------------------------------------------
+ *
+ * Triangles of the host's own (a game's weapon wheel) over the frame, drawn at
+ * the window's resolution after everything the title and the upscalers did.
+ * One image for all of them, set once; the triangles are given again each
+ * frame they are wanted and go by themselves soon after. Nothing is made
+ * until the first call, which may be for none: then the first ones shown do
+ * not wait for a shader. Any thread may set them. */
+struct OverlayVertex {
+    float x, y;        /* from the picture's middle, right and down, in its heights */
+    float u, v;        /* across the image, 0 to 1 */
+    float color[4];    /* red, green, blue, alpha: multiplies the image */
+};
+static_assert(sizeof(OverlayVertex) == 32, "nv2a_gpu_overlay's eight floats a vertex");
+static std::mutex overlay_lock;
+static std::vector<OverlayVertex> overlay_vertices;   /* under overlay_lock, with the rest */
+static ULONGLONG overlay_until;
+static float overlay_backdrop;
+static bool overlay_wanted;
+static std::vector<uint32_t> overlay_pixels;
+static uint32_t overlay_width, overlay_height, overlay_pixels_serial;
+
+extern "C" void nv2a_gpu_overlay_image(const uint32_t *bgra, uint32_t width, uint32_t height)
+{
+    std::lock_guard<std::mutex> hold(overlay_lock);
+    overlay_pixels.assign(bgra, bgra + (size_t)width * height);
+    overlay_width = width; overlay_height = height;
+    overlay_pixels_serial++;
+}
+
+/* `count` vertices of eight floats (OverlayVertex), three a triangle, shown for
+ * `milliseconds` or until the next call; none: the overlay goes. `backdrop`,
+ * 0 to 1, is how far the frame behind them is blurred, greyed and darkened. */
+extern "C" void nv2a_gpu_overlay(const float *vertices, uint32_t count, uint32_t milliseconds, float backdrop)
+{
+    std::lock_guard<std::mutex> hold(overlay_lock);
+    count -= count % 3;
+    overlay_vertices.resize(count);
+    if (count) std::memcpy(overlay_vertices.data(), vertices, count * sizeof(OverlayVertex));
+    overlay_until = GetTickCount64() + milliseconds;
+    overlay_backdrop = std::min(std::max(backdrop, 0.0f), 1.0f);
+    overlay_wanted = true;
+}
+
+/* The overlay's shaders and image, and whether there is one to draw; how far
+ * the frame is to be blurred for it. A failure leaves it out, never the frame. */
+static bool overlay_ready(float *backdrop)
+{
+    std::lock_guard<std::mutex> hold(overlay_lock);
+    *backdrop = 0;
+    if (!overlay_wanted || overlay_pixels.empty() || presenter.overlay_failed) return false;
+    if (!presenter.overlay_vertex) {
+        static const char source[] =
+            "cbuffer OverlayConstants:register(b0){float4 scale;};"
+            "Texture2D<float4> image:register(t0);SamplerState smooth:register(s0);"
+            "struct A{float2 position:POSITION;float2 uv:TEXCOORD0;float4 color:COLOR0;};"
+            "struct V{float4 position:SV_Position;float2 uv:TEXCOORD0;float4 color:COLOR0;};"
+            "V vs(A a){V v;v.position=float4(a.position*scale.xy,0,1);v.uv=a.uv;v.color=a.color;return v;}"
+            "float4 ps(V v):SV_Target{return image.SampleLevel(smooth,v.uv,0)*v.color;}";
+        static const gfx::VertexAttribute attributes[] = {
+            {"POSITION", 0, 0, 2}, {"TEXCOORD", 0, 8, 2}, {"COLOR", 0, 16, 4}};
+        presenter.overlay_vertex = make_vertex_input(source, sizeof source - 1, "NV2A overlay", "vs",
+                                                     D3DCOMPILE_OPTIMIZATION_LEVEL3, attributes, 3, sizeof(OverlayVertex));
+        presenter.overlay_pixel = make_shader(gfx::Stage::Pixel, source, sizeof source - 1, "NV2A overlay", "ps");
+        /* The frame as `ps` above draws it, but the average of a disc round
+         * each pixel (48 bilinear taps on a spiral, the middle ones weighing
+         * more); without it the frame is just left sharp. */
+        static const char blurred[] =
+            "cbuffer PresentConstants:register(b0){float4 extent;float4 backdrop;};"   /* .x how far, .y the aspect */
+            "Texture2D<float4> image:register(t0);SamplerState smooth:register(s0);"
+            "struct V{float4 position:SV_Position;float2 uv:TEXCOORD0;};"
+            "float4 ps(V v):SV_Target{float3 c=0;float total=0;"
+            "float2 reach=0.013*backdrop.x*extent.xy*float2(1/backdrop.y,1),last=extent.xy-0.5*extent.zw;"
+            "[loop]for(int i=0;i<48;i++){float r=sqrt((i+0.5)/48),a=i*2.3999632,w=exp(-1.8*r*r);"
+            "c+=w*image.SampleLevel(smooth,clamp(v.uv+float2(cos(a),sin(a))*r*reach,0,last),0).rgb;total+=w;}"
+            "c/=total;c=lerp(c,dot(c,float3(0.30,0.59,0.11)),0.55*backdrop.x);"
+            "return float4(c*(1-0.25*backdrop.x),1);}";
+        presenter.backdrop_pixel = make_shader(gfx::Stage::Pixel, blurred, sizeof blurred - 1, "NV2A overlay backdrop", "ps");
+    }
+    if (presenter.overlay_vertex && presenter.overlay_pixel && presenter.overlay_serial != overlay_pixels_serial) {
+        gfx::TextureDesc desc;
+        desc.width = overlay_width; desc.height = overlay_height;
+        desc.format = gfx::Format::BGRA8; desc.usage = gfx::Sampled | gfx::Immutable;
+        gfx::SubresourceData data = {overlay_pixels.data(), overlay_width * 4, overlay_width * overlay_height * 4};
+        presenter.overlay_image = gpu->create_texture(desc, &data);
+        presenter.overlay_serial = overlay_pixels_serial;
+    }
+    if (!presenter.overlay_vertex || !presenter.overlay_pixel || !presenter.overlay_image) {
+        std::fprintf(stderr, "[GPU] overlay unavailable\n");
+        presenter.overlay_failed = true;
+        return false;
+    }
+    if (overlay_vertices.empty()) return false;
+    if (GetTickCount64() >= overlay_until) { overlay_vertices.clear(); return false; }
+    if (presenter.backdrop_pixel) *backdrop = overlay_backdrop;
+    return true;
+}
+
+/* Over the picture just drawn: the target, viewport, depth, raster and sampler
+ * are present_view's. */
+static void present_overlay(float aspect)
+{
+    std::lock_guard<std::mutex> hold(overlay_lock);
+    if (overlay_vertices.empty()) return;
+    uint32_t bytes = (uint32_t)(overlay_vertices.size() * sizeof(OverlayVertex));
+    gfx::Upload vertices = gctx->upload(gfx::UploadKind::Vertices, bytes, 16);
+    if (!vertices) return;
+    std::memcpy(vertices.cpu, overlay_vertices.data(), bytes);
+    const float scale[4] = {2.0f / aspect, -2.0f, 0, 0};
+    gfx::Upload constants = gctx->upload(gfx::UploadKind::Constants, sizeof scale, 256);
+    if (!constants) return;
+    std::memcpy(constants.cpu, scale, sizeof scale);
+    gfx::BlendDesc blend;
+    blend.enable = true;
+    blend.source = gfx::Blend::SrcAlpha; blend.destination = gfx::Blend::InvSrcAlpha;
+    blend.source_alpha = gfx::Blend::Zero; blend.destination_alpha = gfx::Blend::One;
+    gctx->set_blend(blend);
+    gctx->set_input(presenter.overlay_vertex.get());
+    gctx->set_shader(gfx::Stage::Pixel, presenter.overlay_pixel.get());
+    gctx->set_constants(gfx::VertexStage | gfx::PixelStage, 0, constants);
+    gfx::Texture *image = presenter.overlay_image.get();
+    gctx->set_textures(0, 1, &image);
+    gctx->set_geometry(vertices, sizeof(OverlayVertex), UINT32_MAX);
+    gctx->draw((uint32_t)overlay_vertices.size(), 0);
+}
+
 /* Draw `image` (its top-left u x v) letterboxed at `aspect`, then present. */
 static bool present_view(gfx::Texture *image, float u, float v, float aspect, int interval)
 {
@@ -4392,7 +4524,9 @@ static bool present_view(gfx::Texture *image, float u, float v, float aspect, in
     presented_aspect = aspect;
     if (shown_height > height) { shown_height = height; shown_width = height * aspect; }
     /* The shown part's size, and the step one window pixel takes across it. */
-    const float extent[4] = {u, v, u / shown_width, v / shown_height};
+    float backdrop;
+    const bool overlay = overlay_ready(&backdrop);
+    const float extent[8] = {u, v, u / shown_width, v / shown_height, backdrop, shown_width / shown_height, 0, 0};
     gctx->update(presenter.constants.get(), extent, sizeof extent);
     gctx->set_targets(target, nullptr);
     gctx->set_blend(gfx::BlendDesc{});
@@ -4400,7 +4534,7 @@ static bool present_view(gfx::Texture *image, float u, float v, float aspect, in
     gctx->set_input(presenter.vertex.get());
     gctx->set_topology(gfx::Topology::Triangles);
     gctx->set_shader(gfx::Stage::Geometry, nullptr);
-    gctx->set_shader(gfx::Stage::Pixel, presenter.pixel.get());
+    gctx->set_shader(gfx::Stage::Pixel, (backdrop > 0 ? presenter.backdrop_pixel : presenter.pixel).get());
     gctx->set_constants(gfx::VertexStage | gfx::PixelStage, 0, presenter.constants.get());
     present_dump(image, false);
     gctx->set_textures(0, 1, &image);
@@ -4411,6 +4545,7 @@ static bool present_view(gfx::Texture *image, float u, float v, float aspect, in
     gctx->set_raster(raster);
     gctx->set_viewport({(width - shown_width) * 0.5f, (height - shown_height) * 0.5f, shown_width, shown_height, 0.0f, 1.0f});
     gctx->draw(3, 0);
+    if (overlay) present_overlay(shown_width / shown_height);
     present_dump(target, true);
     /* The next draw binds its own state; the surface just sampled may be its
      * render target. */
