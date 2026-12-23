@@ -1431,6 +1431,90 @@ static void voice_process(MCPXAPUState *d,
 }
 
 /* ============================================================
+ * Voices the title is changing
+ * ============================================================ */
+
+/* The title locks a voice for the few register writes that move it or set its
+ * volume, and a frame can come round to it just then. Such a voice used to be
+ * left out of that frame: 0.7 ms of silence in a sound that was playing, a
+ * click out and a click back in, several times a second while the player
+ * walked (issue #51). The mixer waits for the lock instead, as the hardware
+ * does. The wait is short of a frame and shared by all the voices of one: a
+ * title thread that is descheduled with the lock, or that itself waits for
+ * d->lock, costs its voice that one block and nothing else.
+ * RECOMP_APU_LOCK_WAIT=<microseconds> sets it (0: leave locked voices out). */
+#define VOICE_LOCK_WAIT_US 500
+
+typedef struct VoiceLockWait {
+    LONGLONG deadline;             /* 0 until a voice of this frame had to be waited for */
+    unsigned waited, missed;
+} VoiceLockWait;
+
+/* True with v's guard held and the voice unlocked; false, without the guard,
+ * when the title still holds the lock at the end of the frame's wait. */
+static bool voice_guard_unlocked(MCPXAPUState *d, uint16_t v, VoiceLockWait *wait)
+{
+    static LONGLONG allowance = -1, frequency;
+    LARGE_INTEGER now;
+
+    qemu_mutex_lock(&d->vp.voice_guard[v]);
+    if (!is_voice_locked(d, v)) return true;
+    qemu_mutex_unlock(&d->vp.voice_guard[v]);
+
+    wait->waited++;
+    if (allowance < 0) {
+        const char *e = getenv("RECOMP_APU_LOCK_WAIT");
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        frequency = f.QuadPart;
+        allowance = (e && *e ? (LONGLONG)atoi(e) : VOICE_LOCK_WAIT_US) * frequency / 1000000;
+        if (allowance < 0) allowance = 0;
+    }
+    QueryPerformanceCounter(&now);
+    if (!wait->deadline) wait->deadline = now.QuadPart + allowance;
+    while (now.QuadPart < wait->deadline) {
+        for (int i = 0; i < 16; i++) YieldProcessor();
+        SwitchToThread();
+        qemu_mutex_lock(&d->vp.voice_guard[v]);
+        if (!is_voice_locked(d, v)) return true;
+        qemu_mutex_unlock(&d->vp.voice_guard[v]);
+        QueryPerformanceCounter(&now);
+    }
+    wait->missed++;
+    return false;
+}
+
+/* Plays the voices the walk found locked, once the title has let go of them.
+ * One it stopped meanwhile is no longer active. */
+static void voice_process_waiting(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
+                                  const uint16_t *voices, const uint8_t *lists, int count, VoiceLockWait *wait)
+{
+    for (int i = 0; i < count; i++) {
+        uint16_t v = voices[i];
+        if (!voice_guard_unlocked(d, v, wait)) continue;
+        if (voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE))
+            voice_process(d, mixbins, d->vp.sample_buf, v, lists[i]);
+        qemu_mutex_unlock(&d->vp.voice_guard[v]);
+    }
+}
+
+/* RECOMP_APU_DIAG: how often that happened, once a second. */
+static void voice_lock_wait_report(const VoiceLockWait *wait)
+{
+    static int diag = -1;
+    static unsigned waited, missed;
+    static DWORD last;
+    if (diag < 0) diag = getenv("RECOMP_APU_DIAG") != NULL;
+    if (!diag) return;
+    waited += wait->waited;
+    missed += wait->missed;
+    if (GetTickCount() - last < 1000) return;
+    last = GetTickCount();
+    if (waited) fprintf(stderr, "[APU-LOCK] last second: %u voice blocks waited for the title, %u left out\n", waited, missed);
+    waited = missed = 0;
+}
+
+/* ============================================================
  * VP Frame - Process all voice lists
  *
  * Simplified single-threaded version (no worker threads initially)
@@ -1441,6 +1525,10 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
 {
     static uint32_t idle_reported[MCPX_HW_MAX_VOICES], idle_serial;   /* when each was last reported idle */
     int idle_pick = -1;
+    uint16_t waiting[MCPX_HW_MAX_VOICES];     /* active, but locked as the walk came by */
+    uint8_t waiting_list[MCPX_HW_MAX_VOICES];
+    int waiting_count = 0;
+    VoiceLockWait wait = {0};
 
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
 
@@ -1449,6 +1537,13 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
         top = voice_list_regs[list].top;
         current = voice_list_regs[list].current;
         next = voice_list_regs[list].next;
+
+        /* The last list's voices (multipass) play what the others mixed, so
+         * those have to be in by now. */
+        if (list == 2) {
+            voice_process_waiting(d, mixbins, waiting, waiting_list, waiting_count, &wait);
+            waiting_count = 0;
+        }
 
         d->regs[current] = d->regs[top];
 
@@ -1588,11 +1683,17 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
             } else if (!locked_now) {
                 /* Process voice directly (single-threaded) */
                 voice_process(d, mixbins, d->vp.sample_buf, v, list);
+            } else if (waiting_count < MCPX_HW_MAX_VOICES) {
+                waiting[waiting_count] = v;
+                waiting_list[waiting_count++] = (uint8_t)list;
             }
             qemu_mutex_unlock(&d->vp.voice_guard[v]);
             d->regs[current] = d->regs[next];
         }
     }
+
+    voice_process_waiting(d, mixbins, waiting, waiting_list, waiting_count, &wait);
+    voice_lock_wait_report(&wait);
 
     /* One idle voice is reported a frame, through the front end's trap: the
      * one reported least recently, checked again under its guard. Hardware
