@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 project(xboxrecomp VERSION 0.9.0 LANGUAGES C)
 
+# The tests under tests/ (ctest); a game that builds the toolkit has its own.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    enable_testing()
+endif()
+
 if(WIN32)
     enable_language(CXX)
 endif()

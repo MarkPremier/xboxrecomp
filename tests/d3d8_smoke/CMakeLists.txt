@@ -32,6 +32,12 @@ if(WIN32)
     target_link_libraries(nv2a_shader_smoke PRIVATE platform d3d11 d3d12 dxgi d3dcompiler)
     target_compile_features(nv2a_shader_smoke PRIVATE cxx_std_17)
     target_compile_definitions(nv2a_shader_smoke PRIVATE _CRT_SECURE_NO_WARNINGS)
+    # Needs a GPU; one run for each renderer.
+    foreach(renderer d3d11 d3d12 vulkan)
+        add_test(NAME nv2a_shader_smoke_${renderer} COMMAND nv2a_shader_smoke)
+        set_tests_properties(nv2a_shader_smoke_${renderer} PROPERTIES
+            ENVIRONMENT "RECOMP_RENDERER=${renderer}" TIMEOUT 120)
+    endforeach()
     if(MSVC)
         target_compile_options(d3d8_smoke PRIVATE /W3)
     endif()

@@ -11,7 +11,9 @@
  * the next run makes it as soon as the last of its shaders is created, which
  * the renderer's shader preloading does at the start. Records are fixed in
  * size and checksummed: a damaged or older one is passed over.
- * RECOMP_PIPELINE_PRELOAD=0: none are made ahead (still noted). */
+ * RECOMP_PIPELINE_PRELOAD=0: none are made ahead (still noted).
+ * RECOMP_SHADER_ASYNC=0 (the renderer's own switch for shaders): a draw makes
+ * its pipeline and waits for it, so none is left out. */
 #ifndef NV2A_GFX_PIPELINES_H
 #define NV2A_GFX_PIPELINES_H
 
@@ -39,6 +41,16 @@
 #include <vector>
 
 namespace gfx {
+
+/* Whether a game draw may be left out while its pipeline is made. */
+inline bool pipelines_in_background()
+{
+    static const bool enabled = [] {
+        const char *setting = std::getenv("RECOMP_SHADER_ASYNC");
+        return !(setting && *setting == '0');
+    }();
+    return enabled;
+}
 
 /* Job: `hash`, and make(). */
 template <class Job> class PipelineThreads {

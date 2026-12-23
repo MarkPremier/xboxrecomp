@@ -1218,7 +1218,7 @@ private:
         }
         found = pipelines_.find(hash);
         if (found != pipelines_.end()) return use(found->second);
-        if (background_) {
+        if (background_ && gfx::pipelines_in_background()) {
             counts.draws_waited++;
             if (!pipeline_threads().want(hash)) pipeline_threads().add(pipeline_job(record(), input_, pixel_, geometry_), false);
             return nullptr;
