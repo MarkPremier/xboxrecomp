@@ -81,7 +81,7 @@ static HRESULT shader_compile(LPCVOID source, SIZE_T size, LPCSTR name, const D3
         return nv2a_vulkan_compile(source, size, name, defines, entry, profile, flags1, code, errors);
     }
 #ifndef _WIN32
-    return nv2a_native_compile(source, size, name, defines, include, entry, profile, flags1, flags2, code, errors);
+    return E_NOTIMPL;   /* Vulkan alone here: every shader is DXC's, above */
 #else
     static ShaderCompiler bundled;
     static std::once_flag once;
@@ -1617,10 +1617,6 @@ static HRESULT compile_shader_cached(const char *source, size_t size, const char
     if (!directory.empty()) {
         uint64_t key[2] = {0xCBF29CE484222325ull, 0x84222325CBF29CE4ull};
         shader_key_mix(key, source, size);
-#ifdef RECOMP_GPU_NATIVE
-        static const char compiler_key[] = "vkd3d-1.19-native-combiners-v2";
-        shader_key_mix(key, compiler_key, sizeof compiler_key);
-#endif
         if (vulkan_shaders && nv2a_specialize::wanted(defines)) {
             static const char written_out[] = "written-out-v1";   /* nv2a_shader_specialize.h */
             shader_key_mix(key, written_out, sizeof written_out);
@@ -1631,13 +1627,6 @@ static HRESULT compile_shader_cached(const char *source, size_t size, const char
         for (const D3D_SHADER_MACRO *macro = defines; macro && macro->Name; macro++) {
             shader_key_mix(key, macro->Name, std::strlen(macro->Name));
             shader_key_mix(key, macro->Definition, std::strlen(macro->Definition));
-#ifdef RECOMP_GPU_NATIVE
-            if (!std::strcmp(macro->Name, "NV_DEPTH_SEMANTIC") &&
-                !std::strcmp(macro->Definition, "SV_DepthGreaterEqual") && nv2a_native_conservative_depth()) {
-                static const char depth_key[] = "native-conservative-depth";
-                shader_key_mix(key, depth_key, sizeof depth_key);
-            }
-#endif
         }
         wchar_t file[40];
         swprintf(file, 40, vulkan_shaders ? L"\\%016llx%016llx.spv" : L"\\%016llx%016llx.dxbc",
@@ -7850,6 +7839,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #endif
 }
 
+#ifdef _WIN32
 static ComPtr<IDXGIAdapter1> high_performance_adapter()
 {
     ComPtr<IDXGIFactory1> factory;
@@ -7880,21 +7870,44 @@ static ComPtr<IDXGIAdapter1> high_performance_adapter()
         return nullptr;
     return adapter;
 }
+#endif
 
 extern "C" int nv2a_gpu_available(void)
 {
     static bool attempted;
     if (!attempted) {
         attempted = true;
+#ifndef _WIN32
+        /* Linux draws on the renderer's own Vulkan backend alone, whatever
+         * RECOMP_RENDERER says. Nothing else can draw, so without it stop
+         * and say why (the launcher shows it) instead of a black window. */
+        const char *renderer = std::getenv("RECOMP_RENDERER");
+        if (renderer && *renderer && _stricmp(renderer, "vulkan"))
+            std::fprintf(stderr, "[GPU] RECOMP_RENDERER=%s: only Vulkan here\n", renderer);
+        gpu = gfx::create_vulkan(nullptr);
+        if (!gpu) {
+            std::fprintf(stderr, "[GPU] Vulkan could not start: %s\n", nv2a_vulkan_compiler_present()
+                ? "no working graphics driver with Vulkan 1.3. Install or update your GPU's Vulkan driver "
+                  "(mesa-vulkan-drivers for AMD and Intel on Ubuntu or Debian)."
+                : "libdxcompiler.so, its shader compiler, could not be loaded. It belongs in lib/ beside the "
+                  "program: extract the whole release again.");
+            std::fflush(stderr);
+            _exit(1);
+        }
+        own_fences = true;
+        vulkan_shaders = true;
+        gctx = &gpu->context();
+        const gfx::Capabilities &can = gpu->capabilities();
+        std::fprintf(stderr, "[GPU] Vulkan: in use (native)\n");
+        std::fprintf(stderr, "[GPU] adapter: %s, %u MB video memory, vendor %04X device %04X\n", can.name,
+                     (unsigned)(can.video_memory >> 20), can.vendor, can.device);
+        g_xbox_path_hook = nv2a_cloak_path_hook;
+#else
         D3D_FEATURE_LEVEL level = {};
         HRESULT result = E_FAIL;
         const char *renderer = std::getenv("RECOMP_RENDERER");
         ComPtr<IDXGIAdapter1> adapter;
-#ifndef _WIN32
-        /* DXGI is DXVK's here: the Vulkan renderer picks its GPU without it. */
-        if (!renderer || _stricmp(renderer, "vulkan"))
-#endif
-            adapter = high_performance_adapter();
+        adapter = high_performance_adapter();
         /* RECOMP_RENDERER=d3d12 or vulkan: the renderer's own backend on
          * that (nv2a_gfx_d3d12.cpp; nv2a_gfx_vulkan.cpp, its shaders SPIR-V
          * from DXC), no Direct3D 11 device at all. Direct3D 11 if it fails. */
@@ -7954,6 +7967,7 @@ extern "C" int nv2a_gpu_available(void)
         std::fprintf(stderr, "[GPU] constant buffer offsetting: %s\n",
                      gpu->capabilities().constant_offsets ? "supported" : "unavailable, one constant upload at a time");
         g_xbox_path_hook = nv2a_cloak_path_hook;
+#endif
     }
     return gpu != nullptr;
 }

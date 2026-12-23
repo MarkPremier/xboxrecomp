@@ -1,5 +1,6 @@
 #include "nv2a_gpu_native.h"
 #include "nv2a_gpu_shader.h"
+#include "vulkan/nv2a_vulkan_shader.h"
 
 using Microsoft::WRL::ComPtr;
 static int failures;
@@ -33,11 +34,11 @@ int main()
     for (const auto &program : programs) {
         ComPtr<ID3DBlob> code, errors;
         auto started = std::chrono::steady_clock::now();
-        HRESULT result = nv2a_native_compile(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1,
-            "NV2A native regression", nullptr, nullptr, program.entry, program.profile,
-            D3DCOMPILE_IEEE_STRICTNESS, 0, &code, &errors);
-        check(SUCCEEDED(result) && code && code->GetBufferSize() > 4 &&
-              !std::memcmp(code->GetBufferPointer(), "DXBC", 4), program.entry);
+        HRESULT result = nv2a_vulkan_compile(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1,
+            "NV2A native regression", nullptr, program.entry, program.profile,
+            D3DCOMPILE_IEEE_STRICTNESS, &code, &errors);
+        check(SUCCEEDED(result) && code && nv2a_vulkan_is_spirv(code->GetBufferPointer(), code->GetBufferSize()),
+              program.entry);
         if (FAILED(result) && errors) std::fprintf(stderr, "%s\n", (char *)errors->GetBufferPointer());
         std::printf("  %.3f seconds\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
     }
@@ -54,8 +55,8 @@ int main()
     {
         ComPtr<ID3DBlob> code, errors;
         auto started = std::chrono::steady_clock::now();
-        HRESULT result = nv2a_native_compile(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1,
-            "specialized", specialized, nullptr, "ps_main", "ps_5_0", 0, 0, &code, &errors);
+        HRESULT result = nv2a_vulkan_compile(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1,
+            "specialized", specialized, "ps_main", "ps_5_0", 0, &code, &errors);
         check(SUCCEEDED(result) && code, "specialized texture/combiner pixel shader");
         if (FAILED(result) && errors) std::fprintf(stderr, "%s\n", (char *)errors->GetBufferPointer());
         std::printf("  %.3f seconds, %zu bytes\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), code ? code->GetBufferSize() : 0);
@@ -63,18 +64,16 @@ int main()
     const char source[] = "float4 main():SV_Target{return float4(VALUE,0,0,1);}";
     const D3D_SHADER_MACRO defines[] = {{"VALUE", "0.5"}, {nullptr, nullptr}};
     ComPtr<ID3DBlob> code, errors;
-    check(SUCCEEDED(nv2a_native_compile(source, sizeof source - 1, "macros", defines, nullptr,
-          "main", "ps_5_0", 0, 0, &code, &errors)), "preprocessor macros reach vkd3d");
+    check(SUCCEEDED(nv2a_vulkan_compile(source, sizeof source - 1, "macros", defines,
+          "main", "ps_5_0", 0, &code, &errors)), "preprocessor macros reach DXC");
     const char depth[] = "struct O{float4 color:SV_Target;float depth:NV_DEPTH_SEMANTIC;};"
                          "O main(){O o;o.color=1;o.depth=0.5;return o;}";
     const D3D_SHADER_MACRO depth_defines[] = {{"NV_DEPTH_SEMANTIC", "SV_DepthGreaterEqual"}, {nullptr, nullptr}};
-    check(SUCCEEDED(nv2a_native_compile(depth, sizeof depth - 1, "depth", depth_defines, nullptr,
-          "main", "ps_5_0", 0, 0, &code, &errors)),
-          nv2a_native_conservative_depth() ? "native compiler accepts conservative depth" :
-                                            "stock compiler falls back to ordinary depth writes");
+    check(SUCCEEDED(nv2a_vulkan_compile(depth, sizeof depth - 1, "depth", depth_defines,
+          "main", "ps_5_0", 0, &code, &errors)), "conservative depth compiles");
     const char invalid[] = "float4 main():SV_Target{return missing;}";
-    check(FAILED(nv2a_native_compile(invalid, sizeof invalid - 1, "invalid", nullptr, nullptr,
-          "main", "ps_5_0", 0, 0, &code, &errors)) && !code && errors &&
+    check(FAILED(nv2a_vulkan_compile(invalid, sizeof invalid - 1, "invalid", nullptr,
+          "main", "ps_5_0", 0, &code, &errors)) && !code && errors &&
           std::strstr((char *)errors->GetBufferPointer(), "missing"), "compile failure returns diagnostics and no bytecode");
 
     char directory[] = "/tmp/nv2a-native-files.XXXXXX";

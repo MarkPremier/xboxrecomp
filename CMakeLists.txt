@@ -6,7 +6,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     enable_testing()
 endif()
 
-option(XBOXRECOMP_GPU_NATIVE "Build the NV2A D3D11 renderer with DXVK-native on Linux" OFF)
+option(XBOXRECOMP_GPU_NATIVE "Build the NV2A GPU renderer on Linux (Vulkan)" OFF)
 if(WIN32 OR XBOXRECOMP_GPU_NATIVE)
     enable_language(CXX)
 endif()

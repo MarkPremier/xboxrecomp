@@ -1,6 +1,7 @@
 #pragma once
-/* Host adapters for DXVK-native. This translation unit uses DXVK's Win32
- * vocabulary, independently of the kernel's POSIX compatibility vocabulary. */
+/* The renderer's Windows vocabulary on Linux: DXVK-native's Win32 and Direct3D
+ * headers (types only; nothing of DXVK is linked), independently of the
+ * kernel's POSIX compatibility vocabulary. */
 #include <windows.h>
 #include <d3dcompiler.h>
 #include <SDL.h>
@@ -159,11 +160,6 @@ static inline BOOL DeleteFileW(const wchar_t *path) { return !std::remove(native
 static inline HMODULE LoadLibraryW(const wchar_t *path) { return dlopen(native_path(path).c_str(), RTLD_NOW | RTLD_LOCAL); }
 static inline void *GetProcAddress(HMODULE module, const char *name) { return dlsym(module, name); }
 
-/* vkd3d-utils exposes Windows-ABI COM objects. DXVK-native uses the host ABI,
- * so use vkd3d-shader's C API and own the resulting bytes in a native blob. */
-bool nv2a_native_conservative_depth();
-HRESULT nv2a_native_compile(const void *source, size_t size, const char *name,
-    const D3D_SHADER_MACRO *defines, ID3DInclude *include, const char *entry,
-    const char *profile, UINT flags1, UINT flags2, ID3DBlob **code, ID3DBlob **errors);
+/* Compiled shaders and their messages, in a blob of our own. */
 HRESULT nv2a_native_blob(size_t size, ID3DBlob **blob);
 #define D3DCreateBlob nv2a_native_blob
