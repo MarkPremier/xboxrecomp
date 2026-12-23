@@ -1758,6 +1758,19 @@ static const char *shadow_grounded()
     return value;
 }
 
+static const char *const see_through_digits[16] = {"0", "1", "2", "3", "4", "5", "6", "7",
+                                                 "8", "9", "10", "11", "12", "13", "14", "15"};
+/* RECOMP_SEE_THROUGH_DEBUG=1: pixels the see-through fade would fade drawn
+ * magenta instead (NV_SEE_DEBUG). */
+static bool see_through_debug()
+{
+    static const bool on = [] {
+        const char *value = std::getenv("RECOMP_SEE_THROUGH_DEBUG");
+        return value && *value == '1';
+    }();
+    return on;
+}
+
 static HRESULT compile_pixel_variant(const PixelCompileJob &job, ComPtr<ID3DBlob> &code, ComPtr<ID3DBlob> &errors,
                                      bool compile = true)
 {
@@ -1775,7 +1788,11 @@ static HRESULT compile_pixel_variant(const PixelCompileJob &job, ComPtr<ID3DBlob
         {"NV_WINDOW_CLIP_MODE",values[7].c_str()},
         {"NV_DEPTH_ENABLED",job.key[37] ? "1" : "0"},
         {"NV_DEPTH_SEMANTIC",job.key[36] || job.key[43] ? "SV_DepthGreaterEqual" : "SV_DEPTH"},
-        {"NV_SHADOW_TOLERANCE",shadow_tolerance()}, {"NV_SHADOW_GROUNDED",shadow_grounded()}, {nullptr,nullptr}
+        {"NV_SHADOW_TOLERANCE",shadow_tolerance()}, {"NV_SHADOW_GROUNDED",shadow_grounded()},
+        /* key[42] above the window clip: the see-through mode (see_through_mode), only when set, so
+         * every other variant keeps its cached code */
+        {(job.key[42] >> 8) ? "NV_SEE_THROUGH" : nullptr, see_through_digits[(job.key[42] >> 8) & 15u]},
+        {(job.key[42] >> 8) && see_through_debug() ? "NV_SEE_DEBUG" : nullptr, "1"}, {nullptr,nullptr}
     };
     if (job.key[44]) {
         if (job.light_source.empty()) return E_FAIL;
@@ -1955,7 +1972,7 @@ static void pixel_job_values(PixelCompileJob &job)
         values[6] += std::to_string(key[38 + stage]) + "u";
     }
     values[6] += ")";
-    values[7] = std::to_string(key[42]) + "u";
+    values[7] = std::to_string(key[42] & 255u) + "u";
 }
 
 static void preload_shader_variants()
@@ -3931,8 +3948,73 @@ static void stall_watch()
     }).detach();
 }
 
+/* DIAG, RECOMP_DRAW_LOG=1: F9 logs every draw of the next frame, in order
+ * ([DRAW] lines: its first texture, blending, depth state). RECOMP_DRAW_LOG=<n> above 1 logs flip n too. */
+static uint64_t texture_hash(const void *source, size_t bytes);
+static int draw_log_frame;   /* 1 while a frame is being logged */
+extern "C" { volatile uint32_t g_nv2a_pb_ring_va; }   /* set by nv2a_pb_run */
+static volatile LONG draw_log_asked;   /* nv2a_gpu_draw_log_ask */
+static uint32_t draw_log_index;
+static void draw_log_flip()
+{
+    static const char *value = std::getenv("RECOMP_DRAW_LOG");
+    static const unsigned long at = value ? std::strtoul(value, nullptr, 10) : 0;   /* >1: that flip too */
+    static unsigned long flips;
+    static bool was_down;
+    if (!value) return;
+    flips++;
+    if (draw_log_frame) {
+        std::fprintf(stderr, "[DRAW] end of frame: %u draws\n", draw_log_index);
+        draw_log_frame = 0;
+    }
+    bool down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+    bool asked = InterlockedExchange(&draw_log_asked, 0) != 0;
+    if ((down && !was_down) || asked || (at > 1 && flips == at)) {
+        draw_log_frame = 1;
+        draw_log_index = 0;
+        std::fprintf(stderr, "[DRAW] frame begins\n");
+    }
+    was_down = down;
+}
+
+extern "C" void nv2a_gpu_draw_log_ask(void)
+{
+    InterlockedExchange(&draw_log_asked, 1);
+}
+
+extern "C" int nv2a_gpu_draw_log_next(void)
+{
+    return draw_log_frame ? (int)draw_log_index : -1;
+}
+
+static void draw_log(const Nv2aGpuDraw &state, uint32_t count)
+{
+    if (!draw_log_frame) return;
+    const Nv2aGpuTexture &t0 = state.textures[0];
+    uint64_t hash = 0;
+    if (t0.source && !t0.disabled)
+        for (const CachedTexture &texture : textures)
+            if (texture.source == t0.source && texture.width == t0.width && texture.height == t0.height) {
+                hash = texture_hash(texture.source_snapshot.data(), texture.source_snapshot.size());
+                break;
+            }
+    std::fprintf(stderr,
+                 "[DRAW] %4u tex0 %p %ux%u %02X %016llX blend %u %X/%X ztest %u func %X zwrite %u alpha %u %X/%u "
+                 "cull %u stages %X %s count %u topo %u target %ux%u color %p depth %p fog %u %X gen %u final %08X %08X "
+                 "offset %X at %08X\n",
+                 draw_log_index++, (const void *)(t0.disabled ? nullptr : t0.source),
+                 t0.width, t0.height, t0.format, (unsigned long long)hash, state.blend_enable, state.blend_source,
+                 state.blend_destination, state.depth_enable, state.depth_function, state.depth_mask, state.alpha_enable,
+                 state.alpha_function, state.alpha_reference, state.cull_enable, state.stage_program,
+                 state.vertex_program ? "vp" : "ff", count, state.topology, state.width, state.height,
+                 (const void *)state.color, (const void *)state.depth, state.fog_enable, state.fog_mode,
+                 state.fog_gen_mode, state.combiners.final_input[0], state.combiners.final_input[1],
+                 state.polygon_offset_enable, g_nv2a_pb_ring_va);
+}
+
 static void flip_bookkeeping()
 {
+    draw_log_flip();
     stall_watch();
     dlss_warm_up();
     apply_target_sizes();
@@ -6566,6 +6648,79 @@ static void taa_end_frame(const void *presented)
     if (!taa_active() && (taa.motion || taa.history[0])) taa_release();
 }
 
+/* See-through fade. The title draws its see-through world (water, mist, the
+ * waterfall) and then its particles, none of it writing depth, so a puff of
+ * smoke behind the waterfall came out over it, crisp. The title marks where
+ * those two parts of its frame start and end in the push buffer (method 0x1FC,
+ * nv2a_gpu_host_marker), and here, while the first goes, each see-through draw
+ * also records its pixels' distance (w), the nearest kept, and how solid it
+ * is there, built up layer over layer, in a target of its own;
+ * while the second goes, a particle's pixels behind that by more than a few
+ * percent fade (NV_SEE_THROUGH in the shader). The title draws the first part
+ * twice, its water taken the first time and the rest the second (only). */
+static struct {
+    int window;      /* 1: the see-through world drawing; 2: the particles after it */
+    int only;        /* 1: only its water is drawn now; 2: only the rest; 0: all */
+    bool written;    /* the target holds this frame's distances */
+    gfx::Ref<gfx::Texture> target;
+    uint32_t width, height;
+    gfx::Ref<gfx::Shader> uncombined[16];
+    bool uncombined_failed[16];
+    uint64_t recorded, faded;
+} see_through;
+
+extern "C" void nv2a_gpu_host_marker(uint32_t value)
+{
+    switch (value) {
+    case 0x5EE00001u: see_through.window = 1; see_through.only = 0; see_through.written = false; break;
+    case 0x5EE00006u: see_through.only = 1; break;
+    case 0x5EE00007u: see_through.only = 2; break;
+    case 0x5EE00005u: see_through.window = 1; break;   /* more of it, recorded with the rest */
+    case 0x5EE00003u: see_through.window = see_through.written ? 2 : 0; break;
+    case 0x5EE00002u: case 0x5EE00004u: see_through.window = 0; see_through.only = 0; break;
+    default: break;
+    }
+}
+
+static bool see_through_target(uint32_t width, uint32_t height)
+{
+    if (!see_through.target || see_through.width != width || see_through.height != height) {
+        gfx::TextureDesc desc;
+        desc.width = width; desc.height = height;
+        desc.format = gfx::Format::RGBA16F;   /* the mist and the water, NV_SEE_THROUGH */
+        desc.usage = gfx::Sampled | gfx::RenderTarget;
+        see_through.target = gpu->create_texture(desc);
+        see_through.width = width; see_through.height = height;
+        see_through.written = false;
+        if (!see_through.target) return false;
+    }
+    if (!see_through.written) {
+        const float far_away[4] = {65504.0f, 65504.0f, 1, 0};
+        gctx->clear_color(see_through.target.get(), far_away);
+        see_through.written = true;
+    }
+    return true;
+}
+
+static gfx::Shader *see_through_uncombined(uint32_t mode)
+{
+    if (!see_through.uncombined[mode] && !see_through.uncombined_failed[mode]) {
+        const D3D_SHADER_MACRO defines[] = {{"NV_SEE_THROUGH", see_through_digits[mode]},
+                                            {see_through_debug() ? "NV_SEE_DEBUG" : nullptr, "1"}, {nullptr, nullptr}};
+        ComPtr<ID3DBlob> code, errors;
+        if (SUCCEEDED(compile_shader_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A", defines,
+                                            "ps_uncombined", "ps_5_0", D3DCOMPILE_IEEE_STRICTNESS, code, errors)))
+            see_through.uncombined[mode] = gpu->create_shader(gfx::Stage::Pixel, code->GetBufferPointer(),
+                                                              code->GetBufferSize());
+        if (!see_through.uncombined[mode]) {
+            see_through.uncombined_failed[mode] = true;
+            std::fprintf(stderr, "[GPU-D3D11] see-through shader %u: %s\n", mode,
+                         errors ? (const char *)errors->GetBufferPointer() : "creation failed");
+        }
+    }
+    return see_through.uncombined[mode].get();
+}
+
 extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, uint32_t count)
 {
     /* The hint is for this draw alone, whatever path it takes. */
@@ -7216,6 +7371,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         const char *value = std::getenv("RECOMP_EARLY_DEPTH");
         return !(value && *value == '0');
     }();
+    draw_log(*state, count);
     bool conservative_depth = early_depth && depth && state->depth_enable && !(state->control0 & 0x10000u) &&
                               state->topology == NV2A_GPU_TOPOLOGY_TRIANGLES &&
                               (state->vertex_program || state->fixed_transform || state->flat_shading || squeeze_2d) &&
@@ -7244,7 +7400,59 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     gfx::Shader *program = uncombined ? uncombined_shader.get()
                                       : get_pixel_shader(*state, constants.window_clip_control[0], conservative_depth,
                                                                light_slot);
+    /* The title draws its see-through world twice, for its water (rippled by a
+     * bump map, stage modes 6 and 7) to come before the falls and mist over it. */
+    if (see_through.only) {
+        bool water = false;
+        for (uint32_t stage = 1; stage < 4; stage++) {
+            uint32_t mode = (state->stage_program >> (stage * 5)) & 31u;
+            water = water || mode == 6u || mode == 7u;
+        }
+        if (water != (see_through.only == 1)) return 1;
+    }
     if (!program) return 0;
+    /* See-through fade (see_through): a blended draw, depth tested and not
+     * written, by source alpha or one (the rest of its blend is the title's). */
+    uint32_t see_record = 0, see_fade = 0;
+    bool see_opaque = see_through.window && !state->blend_enable && !blending.alpha_to_coverage;
+    if (see_through.window && surface && depth && state->depth_enable &&
+            (state->color_mask & 0x01010101u) && state->topology == NV2A_GPU_TOPOLOGY_TRIANGLES &&
+            (see_opaque || (state->blend_enable && !state->depth_mask &&
+                            (state->blend_source == 0x302u || state->blend_source == 1u)))) {
+        bool by_alpha = state->blend_source == 0x302u;
+        /* In the see-through world itself, the mist and falls (fogged by a
+         * volume in stage 3) are dimmed where the water, drawn before them,
+         * is in front; the rest there goes as it is, solid things aside. */
+        bool volume_fog = ((state->stage_program >> 15) & 31u) == 2u;
+        if (see_through.window == 1 && !see_opaque) see_record = (by_alpha ? 1 : 2) + (volume_fog ? 0 : 5);
+        if (see_through.written && (volume_fog || see_opaque || see_through.window == 2) && !state->textures[3].cube &&
+                see_through.target && see_through.width == target_width && see_through.height == target_height) {
+            /* An opaque draw among the particles (a gib, a shard): blended by
+             * the fade alone, so in front of the water it is as it was. */
+            uint32_t mode = see_opaque ? 5 : (by_alpha ? 3 : 4) + (see_through.window == 1 ? 8 : 0);
+            gfx::Shader *faded = uncombined ? see_through_uncombined(mode)
+                                            : get_pixel_shader(*state, constants.window_clip_control[0] | mode << 8,
+                                                               conservative_depth, light_slot);
+            if (faded && faded != generic_pixel_shader.get()) {
+                program = faded;
+                see_fade = mode;
+                static bool fogged_shown;
+                if (volume_fog && !fogged_shown) {
+                    fogged_shown = true;
+                    std::fprintf(stderr, "[GPU] see-through fade: first fogged particle drawn with it\n");
+                }
+                if (see_opaque) {
+                    blending.enable = true;
+                    blending.source = gfx::Blend::SrcAlpha;
+                    blending.destination = gfx::Blend::InvSrcAlpha;
+                    blending.operation = gfx::BlendOp::Add;
+                    blending.source_alpha = gfx::Blend::One;
+                    blending.destination_alpha = gfx::Blend::Zero;
+                    blending.operation_alpha = gfx::BlendOp::Add;
+                }
+            }
+        }
+    }
     bool vertex_pending = false;
     VertexVariant *guest_vertex = state->vertex_program ? get_vertex_shader(*state, &vertex_pending, light_slot != 0) : nullptr;
     if (vertex_pending) return 1;   /* its shader is compiling: drawn once it exists */
@@ -7263,6 +7471,11 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     for (uint32_t stage = 0; stage < 4; stage++) {
         resources[state->textures[stage].depth ? stage + 8 : state->textures[stage].cube ? stage + 4 : stage] = views[stage].get();
         sampler_states[stage] = samplers[stage].get();
+    }
+    if (see_fade) {
+        resources[7] = see_through.target.get();
+        if (!see_through.faded++)
+            std::fprintf(stderr, "[GPU] see-through fade: first particle drawn faded behind water or mist\n");
     }
     float blend_color[4]; nv_cpu_unpack_argb(state->blend_constant, blend_color);
     if (taa_writes_motion && target && (target == surface->ms_texture.get()) == (taa.motion_samples > 1)) {
@@ -7310,6 +7523,44 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     gpu->background_pipelines(true);
     if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
     else gctx->draw(count, 0);
+    if (see_record) {
+        /* The same draw again, its pixels' distance into the see-through
+         * target, the nearest kept. */
+        gfx::Shader *recorder = uncombined ? see_through_uncombined(see_record)
+                                           : get_pixel_shader(*state, constants.window_clip_control[0] | see_record << 8,
+                                                              conservative_depth, light_slot);
+        if (recorder && recorder != generic_pixel_shader.get() && see_through_target(target_width, target_height)) {
+            if (see_fade) {   /* the target it was faded by is now drawn to */
+                resources[7] = nullptr;
+                gctx->set_textures(0, 12, resources);
+            }
+            /* What solid ground hides is not recorded (but for a multisampled
+             * depth buffer, which this target cannot be drawn with). */
+            bool tested = depth_target && depth_target == depth->texture.get();
+            gfx::DepthDesc hidden;
+            if (tested) {
+                hidden = depth_state;
+                hidden.depth_write = hidden.stencil_enable = false;
+            }
+            gctx->set_targets(see_through.target.get(), tested ? depth_target : nullptr);
+            gctx->set_depth(hidden, 0);
+            gfx::BlendDesc nearest;
+            nearest.enable = true;
+            nearest.source = nearest.destination = nearest.source_alpha = gfx::Blend::One;
+            nearest.destination_alpha = gfx::Blend::InvSrcAlpha;
+            nearest.operation = gfx::BlendOp::Min;
+            nearest.operation_alpha = gfx::BlendOp::Add;
+            nearest.write_mask = 15;
+            gctx->set_blend(nearest);
+            gctx->set_shader(gfx::Stage::Pixel, recorder);
+            gctx->set_viewport(viewport);
+            gctx->set_scissor({(int32_t)clip.left, (int32_t)clip.top, (int32_t)clip.right, (int32_t)clip.bottom});
+            if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
+            else gctx->draw(count, 0);
+            if (!see_through.recorded++)
+                std::fprintf(stderr, "[GPU] see-through fade: first see-through surface recorded\n");
+        }
+    }
     gpu->background_pipelines(false);
     end_profile_sample(profile);
     end_gpu_sample(sample);

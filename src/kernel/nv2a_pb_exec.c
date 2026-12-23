@@ -4537,6 +4537,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     g_pb_ring[g_pb_ring_pos & 7u].method = method;
     g_pb_ring[g_pb_ring_pos & 7u].param = param;
     g_pb_ring_pos++;
+    /* A title's own marker (method 0x1FC, unused by the NV097 class), for the
+     * renderer: where a part of its frame starts or ends (nv2a_gpu_host_marker). */
+    if (method == 0x01FCu && subch == 0) {
+        nv2a_gpu_host_marker(param);
+        return;
+    }
     static int verbose;
     if (!inited) {
         inited = 1;

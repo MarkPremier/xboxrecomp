@@ -49,6 +49,16 @@ void nv2a_gpu_set_texture_replacements(int on);
  * own image again. From the next flip; any thread. */
 void nv2a_gpu_set_texture_override(uint64_t hash, const uint32_t *bgra, uint32_t width, uint32_t height,
                                    uint32_t levels);
+/* DIAG (RECOMP_DRAW_LOG): -1 unless a frame's draws are being logged, else the next draw's number. */
+int nv2a_gpu_draw_log_next(void);
+/* A title's marker in the push buffer (method 0x1FC on subchannel 0), in its
+ * place among the draws: 0x5EE00001/2 its see-through world starts/ends
+ * (0x5EE00005 more of it starts, added to what was recorded; between them
+ * 0x5EE00006 only its water is drawn, 0x5EE00007 only the rest),
+ * 0x5EE00003/4 the particles drawn after it (see_through, nv2a_gpu_d3d11.cpp). */
+void nv2a_gpu_host_marker(uint32_t value);
+/* DIAG (RECOMP_DRAW_LOG): log the draws of the frame after the next flip. */
+void nv2a_gpu_draw_log_ask(void);
 /* Anisotropic filtering for mipmapped textures, 1 (the title's) to 16; MSAA
  * samples for the screen's targets, 1 (off) to 8, from the next flip. Any thread. */
 void nv2a_gpu_set_anisotropy(int level);

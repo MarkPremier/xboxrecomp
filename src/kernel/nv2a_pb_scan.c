@@ -307,6 +307,10 @@ uint32_t nv2a_pb_last_jump(void)
  * is just another jump, so the PUT-bracket guesswork and s_last_jump are not
  * needed here. PUT only advances on command boundaries, so a packet is never
  * split and the method loop may consume all of its parameters. */
+/* DIAG: the ring address of the top-level packet being run (DMA_GET's),
+ * for RECOMP_DRAW_LOG's [DRAW] lines (nv2a_gpu_d3d11.cpp). */
+extern volatile uint32_t g_nv2a_pb_ring_va;
+
 void nv2a_pb_run(uint32_t put_va)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
@@ -456,6 +460,7 @@ void nv2a_pb_run(uint32_t put_va)
          * must stay on the ring (a forward jump must not move it). */
         if (!ret && !ret_u_n) {
             static volatile uint32_t *s_dma_get;
+            g_nv2a_pb_ring_va = va;
             if (!s_dma_get)
                 s_dma_get = xbox_Nv2aRegisterPointer(0x800044u, 4);
             if (s_dma_get)

@@ -60,9 +60,34 @@ static const uint4 compiledTextureSigns=NV_TEXTURE_SIGNS;
 Texture2D image0 : register(t0); Texture2D image1 : register(t1);
 Texture2D image2 : register(t2); Texture2D image3 : register(t3);
 TextureCube cube0 : register(t4); TextureCube cube1 : register(t5);
-TextureCube cube2 : register(t6); TextureCube cube3 : register(t7);
+TextureCube cube2 : register(t6);
 Texture3D volume0 : register(t8); Texture3D volume1 : register(t9);
-Texture3D volume2 : register(t10); Texture3D volume3 : register(t11);
+Texture3D volume2 : register(t10);
+/* See-through fade (nv2a_gpu_host_marker, nv2a_gpu_d3d11.cpp). NV_SEE_THROUGH
+   1 and 2: the draw (a see-through surface -- water, mist) records its pixels'
+   distance where it shows, by its alpha or its colour; 3 and 4: the draw (a
+   particle after them) fades where it is behind the nearest of them, its
+   alpha or its colour too; 5: an opaque one (a gib) likewise, blended by it.
+   Mist and falls (1 and 2) are kept apart from water (6 and 7, otherwise the
+   same); 11 and 12 are 3 and 4 for the mist itself, drawn after the water:
+   dimmed only by the water in front of it, by as much as that hides, as if
+   the water had come after it.
+   Those borrow stage 3's cube slot, so a draw with a cube there never fades
+   (its volume slot is the soft particles' fog). */
+#ifndef NV_SEE_THROUGH
+#define NV_SEE_THROUGH 0
+#endif
+#ifndef NV_SEE_FADE
+#define NV_SEE_FADE 0.15
+#endif
+#define NV_SEE_FADES ((NV_SEE_THROUGH>=3 && NV_SEE_THROUGH<=5) || NV_SEE_THROUGH>=11)
+#if NV_SEE_FADES
+Texture2D<float4> seeThroughW : register(t7);
+#define cube3 cube2
+#else
+TextureCube cube3 : register(t7);
+#endif
+Texture3D volume3 : register(t11);
 SamplerState sampler0 : register(s0); SamplerState sampler1 : register(s1);
 SamplerState sampler2 : register(s2); SamplerState sampler3 : register(s3);
 struct Vertex {
@@ -589,6 +614,51 @@ PixelOutput finish_pixel(float4 color,Pixel input,bool frontFacing) {
 #else
  /* fogControl.w: an exact (float) shadow map keeps the depth unrounded */
  output.depth=(fogControl.w!=0?clamp(depth,0,viewport.z):floor(clamp(depth,0,viewport.z)))/viewport.z;
+#endif
+#if NV_SEE_THROUGH==1 || NV_SEE_THROUGH==2 || NV_SEE_THROUGH==6 || NV_SEE_THROUGH==7
+ {
+  float shown=NV_SEE_THROUGH==1 || NV_SEE_THROUGH==6?output.color.a:max(output.color.r,max(output.color.g,output.color.b));
+  /* Mist: its distance in red (the least kept), how solid in alpha (built
+     up). Water: its distance in green, how clear in blue (the least kept). */
+  if(!(shown>=0.03) || !(input.depthW>0))discard;
+#if NV_SEE_THROUGH<=2
+  output.color=float4(input.depthW,65504,1,saturate(shown));
+#else
+  output.color=float4(65504,input.depthW,1-saturate(shown),0);
+#endif
+ }
+#elif NV_SEE_FADES
+ /* Behind the nearest see-through surface by more than a few percent of its
+    distance: faded to NV_SEE_FADE, gradually across that margin and as what
+    is in front gets more solid, so a waterfall's soft edge stays soft. 5: an
+    opaque draw, blended by this alone (1 where nothing is in front). */
+ {
+  float4 front=seeThroughW.Load(int3(input.position.xy,0));
+  float keep=1, behind=0;
+  if(input.depthW>0 && front.g>0 && front.g<65000)
+   behind=saturate((input.depthW-front.g*1.01)/(front.g*0.03+1e-3));
+#if NV_SEE_THROUGH>=11
+  keep=lerp(1,front.b,behind);
+#else
+  behind*=smoothstep(0,0.6,1-front.b);
+  if(input.depthW>0 && front.r>0 && front.r<65000)
+   behind=max(behind,saturate((input.depthW-front.r*1.01)/(front.r*0.03+1e-3))*smoothstep(0,0.6,front.a));
+  keep=lerp(1,NV_SEE_FADE,behind);
+#endif
+#ifdef NV_SEE_DEBUG
+  /* RECOMP_SEE_THROUGH_DEBUG=1: what fades shown magenta, unfaded */
+  output.color.rgb=lerp(output.color.rgb,float3(1,0,1),behind);
+  keep=1;
+#endif
+#if NV_SEE_THROUGH==5
+  output.color.a=keep;
+#else
+  output.color.a*=keep;
+#endif
+#if NV_SEE_THROUGH==4 || NV_SEE_THROUGH==12
+  output.color.rgb*=keep;
+#endif
+ }
 #endif
  return output;
 }
