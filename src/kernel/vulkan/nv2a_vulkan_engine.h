@@ -1,6 +1,5 @@
-/* The Vulkan engine under both the Direct3D 11 layer (nv2a_vulkan_internal.h)
- * and the renderer's own Vulkan backend (nv2a_gfx_vulkan.cpp): an engine that
- * records on one command buffer at a time, its memory, upload ring and
+/* The Vulkan engine under the renderer's Vulkan backend
+ * (nv2a_gfx_vulkan.cpp): it records on one command buffer at a time, its memory, upload ring and
  * buffer pool, and what a resource is on Vulkan.
  *
  * Every image lives in VK_IMAGE_LAYOUT_GENERAL (swap chain images too, but for

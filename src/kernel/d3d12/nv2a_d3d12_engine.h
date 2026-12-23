@@ -1,7 +1,7 @@
 /* The Direct3D 12 engine: the queue and its fence, the command lists, the
  * upload ring, the shader-visible descriptor rings, pooled buffer pages and
- * what the GPU still reads. Shared by the renderer's native Direct3D 12
- * backend (nv2a_gfx_d3d12.cpp) and the Direct3D 11-on-12 layer. */
+ * what the GPU still reads: what the renderer's Direct3D 12 backend
+ * (nv2a_gfx_d3d12.cpp) stands on. */
 #pragma once
 #include <d3d12.h>
 #include <dxgi1_6.h>

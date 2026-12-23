@@ -43,9 +43,7 @@ target_include_directories(xbox_kernel PUBLIC
 if(WIN32)
     target_sources(xbox_kernel PRIVATE nv2a_gpu_d3d11.cpp
         # The renderer's GPU interface (nv2a_gfx.h) on Direct3D 11 and Direct3D 12.
-        nv2a_gfx_d3d11.cpp nv2a_gfx_d3d12.cpp d3d12/nv2a_d3d12_engine.cpp
-        # The renderer's Direct3D 11 calls on Direct3D 12 (RECOMP_RENDERER=d3d12).
-        d3d12/nv2a_d3d12_device.cpp d3d12/nv2a_d3d12_context.cpp d3d12/nv2a_d3d12_swapchain.cpp)
+        nv2a_gfx_d3d11.cpp nv2a_gfx_d3d12.cpp d3d12/nv2a_d3d12_engine.cpp)
     # ... and on Vulkan (RECOMP_RENDERER=vulkan): vulkan-1.dll is loaded at run
     # time, so only the headers are needed here; shaders go through DXC, whose
     # dxcompiler.dll ships beside the program (the Windows SDK's has no SPIR-V).
@@ -53,8 +51,7 @@ if(WIN32)
         "Where Vulkan-Headers (Khronos, v1.4.304) and dxc (DirectXShaderCompiler v1.8.2505.1 release) are")
     if(EXISTS "${XBOXRECOMP_DEPS_DIR}/Vulkan-Headers/include/vulkan/vulkan.h" AND
        EXISTS "${XBOXRECOMP_DEPS_DIR}/dxc/inc/dxcapi.h")
-        target_sources(xbox_kernel PRIVATE nv2a_gfx_vulkan.cpp vulkan/nv2a_vulkan_shader.cpp vulkan/nv2a_vulkan_engine.cpp vulkan/nv2a_vulkan_device.cpp
-            vulkan/nv2a_vulkan_context.cpp vulkan/nv2a_vulkan_swapchain.cpp)
+        target_sources(xbox_kernel PRIVATE nv2a_gfx_vulkan.cpp vulkan/nv2a_vulkan_shader.cpp vulkan/nv2a_vulkan_engine.cpp)
         target_include_directories(xbox_kernel PRIVATE "${XBOXRECOMP_DEPS_DIR}/Vulkan-Headers/include"
             "${XBOXRECOMP_DEPS_DIR}/dxc/inc")
     else()

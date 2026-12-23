@@ -5,7 +5,6 @@
 #pragma once
 
 #include "nv2a_gfx.h"
-#include "nv2a_direct.h"
 #include <d3d11.h>
 
 namespace gfx {
@@ -18,10 +17,6 @@ Device *wrap(ID3D11Device *device, ID3D11DeviceContext *context);
  * backend's mapped upload memory unmapped first). Call it again after any
  * gfx call before recording more. */
 ID3D11DeviceContext *immediate(Device *device);
-
-/* Uploads into a Direct3D 12 or Vulkan layer's own memory, bound by place
- * (nv2a_direct.h); null: the dynamic buffers. */
-void use_direct(Device *device, const Nv2aDirect *direct);
 
 ID3D11Resource *resource(Texture *texture);
 ID3D11ShaderResourceView *view(Texture *texture);

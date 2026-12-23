@@ -1,7 +1,7 @@
-/* HLSL to SPIR-V for the Vulkan layer (see nv2a_vulkan.h), with Microsoft's
+/* HLSL to SPIR-V for the Vulkan backend (see the header), with Microsoft's
  * DXC: dxcompiler.dll beside the program (the Windows SDK's build of it has
  * no SPIR-V back end; the release on GitHub does). */
-#include "nv2a_vulkan.h"
+#include "nv2a_vulkan_shader.h"
 #include <d3d11shader.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -178,7 +178,7 @@ std::wstring wide(const char *text)
     return out;
 }
 
-/* Register shifts by stage, as nv2a_vulkan.h lists them. */
+/* Register shifts by stage, as the header lists them. */
 struct Shifts { int b, t, s, u; };
 bool stage_shifts(const char *profile, Shifts &shifts, std::wstring &target)
 {

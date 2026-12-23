@@ -23,15 +23,9 @@ if(WIN32)
         ../../src/kernel/nv2a_gfx_d3d11.cpp
         ../../src/kernel/nv2a_gfx_d3d12.cpp
         ../../src/kernel/d3d12/nv2a_d3d12_engine.cpp
-        ../../src/kernel/d3d12/nv2a_d3d12_device.cpp
-        ../../src/kernel/d3d12/nv2a_d3d12_context.cpp
-        ../../src/kernel/d3d12/nv2a_d3d12_swapchain.cpp
         ../../src/kernel/vulkan/nv2a_vulkan_shader.cpp
         ../../src/kernel/nv2a_gfx_vulkan.cpp
         ../../src/kernel/vulkan/nv2a_vulkan_engine.cpp
-        ../../src/kernel/vulkan/nv2a_vulkan_device.cpp
-        ../../src/kernel/vulkan/nv2a_vulkan_context.cpp
-        ../../src/kernel/vulkan/nv2a_vulkan_swapchain.cpp
     )
     target_include_directories(nv2a_shader_smoke PRIVATE ../../src ${XBOXRECOMP_DEPS_DIR}/Vulkan-Headers/include
         ${XBOXRECOMP_DEPS_DIR}/dxc/inc)

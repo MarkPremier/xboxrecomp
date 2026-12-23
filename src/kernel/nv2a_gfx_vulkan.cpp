@@ -1,10 +1,10 @@
 /* nv2a_gfx_vulkan.cpp -- nv2a_gfx.h on Vulkan.
  *
  * The renderer's calls recorded straight onto a Vulkan command buffer, on the
- * engine in vulkan/nv2a_vulkan_engine.h (shared with the Direct3D 11 layer
- * while that lasts): its upload ring holds every draw's vertices, indices and
- * constants, its timeline semaphore the fences. Shaders are SPIR-V from DXC
- * (nv2a_vulkan_compile), their registers laid out as nv2a_vulkan.h says.
+ * engine in vulkan/nv2a_vulkan_engine.h: its upload ring holds every draw's
+ * vertices, indices and constants, its timeline semaphore the fences. Shaders
+ * are SPIR-V from DXC (nv2a_vulkan_compile), their registers laid out as
+ * vulkan/nv2a_vulkan_shader.h says.
  *
  * Every image lives in GENERAL (a swap chain image but for presenting), so a
  * change of use is a global memory barrier, gathered from each resource's
@@ -16,6 +16,7 @@
  * by key and made on worker threads while the renderer asks for that. */
 #include "nv2a_gfx_vulkan.h"
 #include "vulkan/nv2a_vulkan_engine.h"
+#include "vulkan/nv2a_vulkan_shader.h"
 #include <psapi.h>
 #include <algorithm>
 #include <chrono>

@@ -17,8 +17,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "d3d12/nv2a_d3d12.h"
-#include "vulkan/nv2a_vulkan.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -341,12 +339,6 @@ public:
 
     void set_constants(uint32_t stages, uint32_t slot, const Upload &memory) override
     {
-        if (is_direct(memory)) {
-            Nv2aDirectMemory place = direct_memory(memory);
-            direct_->constants(direct_->self, slot, ((stages & VertexStage) ? 1u : 0u) | ((stages & PixelStage) ? 2u : 0u) |
-                                                    ((stages & GeometryStage) ? 4u : 0u), &place);
-            return;
-        }
         ID3D11Buffer *b = (ID3D11Buffer *)memory.buffer;
         if (!context1_) {   /* no offsets: the whole buffer, mapped with DISCARD for each upload */
             set_constants_whole(stages, slot, b);
@@ -373,11 +365,6 @@ public:
 
     void set_geometry(const Upload &memory, uint32_t stride, uint32_t index_offset) override
     {
-        if (is_direct(memory)) {
-            Nv2aDirectMemory place = direct_memory(memory);
-            direct_->geometry(direct_->self, &place, stride, index_offset);
-            return;
-        }
         ID3D11Buffer *b = (ID3D11Buffer *)memory.buffer;
         UINT s = stride, o = memory.offset;
         context_->IASetVertexBuffers(0, 1, &b, &s, &o);
@@ -489,22 +476,6 @@ public:
 
     Upload upload(UploadKind kind, uint32_t bytes, uint32_t alignment) override
     {
-        if (direct_) {
-            /* The layer's own upload memory, bound by place; a ring's when it has no room. */
-            Nv2aDirectMemory place = {};
-            if (direct_->allocate(direct_->self, bytes, std::max<uint32_t>(alignment, kind == UploadKind::Constants ? 256u : 16u),
-                                  &place)) {
-                Upload memory;
-                memory.cpu = place.cpu;
-                memory.gpu = place.gpu;
-                memory.handle = place.buffer;
-                memory.offset = (uint32_t)place.offset;
-                memory.size = bytes;
-                memory.serial = place.serial;
-                memory.kind = kind;
-                return memory;
-            }
-        }
         Ring &ring = rings_[(int)kind];
         alignment = std::max<uint32_t>(alignment, kind == UploadKind::Constants ? 256u : 4u);
         uint32_t offset = (ring.used + alignment - 1) & ~(alignment - 1);
@@ -547,18 +518,13 @@ public:
         memory.buffer = ring.buffer.Get();
         memory.offset = offset;
         memory.size = bytes;
-        memory.serial = direct_ ? UINT64_MAX : ring.generation;   /* beside direct memory: never reused */
+        memory.serial = ring.generation;
         memory.kind = kind;
         return memory;
     }
 
-    bool reserve(uint32_t bytes) override { return !direct_ || direct_->reserve(direct_->self, bytes); }
-    uint64_t serial(UploadKind kind) const override
-    {
-        return direct_ ? direct_->serial(direct_->self) : rings_[(int)kind].generation;
-    }
-
-    void use_direct(const Nv2aDirect *direct) { direct_ = direct; }
+    bool reserve(uint32_t) override { return true; }
+    uint64_t serial(UploadKind kind) const override { return rings_[(int)kind].generation; }
 
     void flush() override
     {
@@ -740,20 +706,6 @@ public:
     }
 
 private:
-    bool is_direct(const Upload &memory) const { return direct_ && memory.cpu && !memory.buffer; }
-
-    static Nv2aDirectMemory direct_memory(const Upload &memory)
-    {
-        Nv2aDirectMemory place = {};
-        place.cpu = (uint8_t *)memory.cpu;
-        place.gpu = memory.gpu;
-        place.buffer = memory.handle;
-        place.offset = memory.offset;
-        place.serial = memory.serial;
-        place.size = memory.size;
-        return place;
-    }
-
     struct Ring {
         ComPtr<ID3D11Buffer> buffer;
         UINT bind = 0;
@@ -798,7 +750,6 @@ private:
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<ID3D11DeviceContext1> context1_;
     bool constants_no_overwrite_ = false;
-    const Nv2aDirect *direct_ = nullptr;
     Ring rings_[3];
     bool mapped_rings_ = false;
     std::deque<Fence> fences_;
@@ -880,10 +831,9 @@ public:
         capabilities_.msaa_4x = multisampled(4);
         capabilities_.msaa_8x = multisampled(8);
         capabilities_.constant_offsets = context_.constant_offsets() && context_.constants_appended();
-        api_ = nv2a_d3d12_is_device(device) ? Api::D3D12 : nv2a_vulkan_is_device(device) ? Api::Vulkan : Api::D3D11;
     }
 
-    Api api() const override { return api_; }
+    Api api() const override { return Api::D3D11; }
     const Capabilities &capabilities() const override { return capabilities_; }
     Context &context() override { return context_; }
 
@@ -1036,10 +986,8 @@ public:
             chain->flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
         desc.Flags = chain->flags;
         HWND hwnd = (HWND)window;
-        HRESULT result = api_ == Api::Vulkan ? nv2a_vulkan_create_swap_chain(device_.Get(), hwnd, &desc, &chain->chain)
-                       : api_ == Api::D3D12 ? nv2a_d3d12_create_swap_chain(device_.Get(), factory.Get(), hwnd, &desc, &chain->chain)
-                       : factory->CreateSwapChainForHwnd(device_.Get(), hwnd, &desc, nullptr, nullptr, &chain->chain);
-        if (FAILED(result)) return nullptr;
+        if (FAILED(factory->CreateSwapChainForHwnd(device_.Get(), hwnd, &desc, nullptr, nullptr, &chain->chain)))
+            return nullptr;
         /* The window toggles its own borderless fullscreen; DXGI's exclusive
          * mode switch would fight it. */
         factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
@@ -1047,11 +995,7 @@ public:
         return chain;
     }
 
-    void background_pipelines(bool on) override
-    {
-        if (api_ == Api::D3D12) nv2a_d3d12_background_pipelines(device_.Get(), on);
-        else if (api_ == Api::Vulkan) nv2a_vulkan_background_pipelines(device_.Get(), on);
-    }
+    void background_pipelines(bool) override {}   /* Direct3D 11 has none to make */
 
     void stats(char *text, size_t size) override { if (size) *text = 0; }
 
@@ -1059,13 +1003,11 @@ public:
 
     ID3D11Device *native() const { return device_.Get(); }
     ID3D11DeviceContext *native_context() { return context_.native(); }
-    void use_direct(const Nv2aDirect *direct) { context_.use_direct(direct); }
 
 private:
     ComPtr<ID3D11Device> device_;
     D11Context context_;
     Capabilities capabilities_;
-    Api api_ = Api::D3D11;
 };
 
 }  /* namespace */
@@ -1075,11 +1017,6 @@ namespace d3d11 {
 Device *wrap(ID3D11Device *device, ID3D11DeviceContext *context)
 {
     return device && context ? new D11Device(device, context) : nullptr;
-}
-
-void use_direct(Device *device, const Nv2aDirect *direct)
-{
-    if (device) static_cast<D11Device *>(device)->use_direct(direct);
 }
 
 ID3D11DeviceContext *immediate(Device *device)

@@ -1,5 +1,5 @@
 /* Vulkan through vulkan-1.dll, loaded at run time (no import library): the
- * functions the layer calls, as pointers in namespace vkl. */
+ * functions the backend calls, as pointers in namespace vkl. */
 #pragma once
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
