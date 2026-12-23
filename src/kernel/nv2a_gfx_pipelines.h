@@ -21,7 +21,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "nv2a_gpu_native.h"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -52,22 +56,62 @@ inline bool pipelines_in_background()
     return enabled;
 }
 
+/* Threads for compiling shaders, and as many again for pipelines: most of a
+ * large processor (6 of 16 threads), one of a small one. Three at most, as it
+ * was, left a level's new shaders queueing behind one another for seconds. */
+inline unsigned compile_threads()
+{
+    return std::clamp(std::thread::hardware_concurrency() * 3 / 8, 1u, 6u);
+}
+
+/* RECOMP_STAND_IN=0: a draw whose own pixel shader is not compiled yet is left
+ * out until it is, rather than drawn with the generic one. */
+inline bool stand_ins_made()
+{
+    static const bool made = [] {
+        const char *setting = std::getenv("RECOMP_STAND_IN");
+        return !(setting && *setting == '0');
+    }();
+    return made;
+}
+
+/* DIAG RECOMP_PIPELINE_REFUSE=1: as if the driver would make none of the game
+ * draws' own pipelines, so each is drawn with the generic shader's. */
+inline bool pipelines_refused_for_test()
+{
+    static const bool refused = [] {
+        const char *setting = std::getenv("RECOMP_PIPELINE_REFUSE");
+        return setting && *setting && *setting != '0';
+    }();
+    return refused;
+}
+
+inline void report_replaced(const char *log)
+{
+    static std::atomic<int> shown{0};
+    if (shown++ < 20) std::fprintf(stderr, "[%s] a pipeline was refused: drawn with the generic shader instead\n", log);
+}
+
+/* When a pipeline is made. Wanted: a draw waits for it. StandIn: likewise,
+ * but it is the slow one for a draw whose own shader is still compiling
+ * (Context::set_stand_in), so any other goes first. Ahead: no draw waits; made last,
+ * at a lower priority. */
+enum class PipelineTurn { Wanted, StandIn, Ahead };
+
 /* Job: `hash`, and make(). */
 template <class Job> class PipelineThreads {
 public:
-    /* False when that pipeline is in hand already. `ahead`: no draw waits for
-     * it; made after those one does, and at a lower priority. */
-    bool add(std::unique_ptr<Job> job, bool ahead)
+    /* False when that pipeline is in hand already. */
+    bool add(std::unique_ptr<Job> job, PipelineTurn turn)
     {
         {
             std::lock_guard<std::mutex> hold(lock_);
             if (!in_hand_.insert(job->hash).second) return false;
             if (!started_) {
                 started_ = true;
-                unsigned count = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 3u);
-                for (unsigned i = 0; i < count; i++) std::thread([this] { run(); }).detach();
+                for (unsigned i = 0, count = compile_threads(); i < count; i++) std::thread([this] { run(); }).detach();
             }
-            (ahead ? ahead_ : wanted_).push_back(std::move(job));
+            (turn == PipelineTurn::Ahead ? ahead_ : turn == PipelineTurn::StandIn ? stand_ins_ : wanted_).push_back(std::move(job));
         }
         wake_.notify_one();
         return true;
@@ -104,9 +148,9 @@ private:
             bool ahead;
             {
                 std::unique_lock<std::mutex> hold(lock_);
-                wake_.wait(hold, [this] { return !wanted_.empty() || !ahead_.empty(); });
-                ahead = wanted_.empty();
-                auto &queue = ahead ? ahead_ : wanted_;
+                wake_.wait(hold, [this] { return !wanted_.empty() || !stand_ins_.empty() || !ahead_.empty(); });
+                ahead = wanted_.empty() && stand_ins_.empty();
+                auto &queue = ahead ? ahead_ : wanted_.empty() ? stand_ins_ : wanted_;
                 job = std::move(queue.front());
                 queue.pop_front();
             }
@@ -121,7 +165,7 @@ private:
     std::mutex lock_;
     std::condition_variable wake_;
     bool started_ = false;
-    std::deque<std::unique_ptr<Job>> wanted_, ahead_;
+    std::deque<std::unique_ptr<Job>> wanted_, stand_ins_, ahead_;
     std::unordered_set<uint64_t> in_hand_;
     std::vector<std::unique_ptr<Job>> done_;
     std::atomic<size_t> done_count_{0};

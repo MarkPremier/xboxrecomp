@@ -969,12 +969,17 @@ public:
     }
 
     void background(bool on) { background_ = on; }
+    bool left_out() const override { return left_out_; }
+    void set_stand_in(gfx::Shader *shader) override
+    {
+        if (stand_in_.get() != shader) stand_in_ = static_cast<D12Shader *>(shader);
+    }
     /* Those earlier runs used, made ahead: before any shader is created. */
     void open_notes()
     {
         notes_.open(nv2a_shader_cache_directory(), L"d3d12", "D3D12",
                     [this](const PipelineRecord &r, const Ref<D12VertexInput> &input, const Ref<D12Shader> &pixel,
-                           const Ref<D12Shader> &geometry) { pipeline_threads().add(pipeline_job(r, input, pixel, geometry), true); });
+                           const Ref<D12Shader> &geometry) { pipeline_threads().add(pipeline_job(r, input, pixel, geometry), gfx::PipelineTurn::Ahead); });
     }
     template <class Object> void arrived(const Ref<Object> &object) { notes_.arrived(object->content, object); }
     size_t pipeline_count() const { return pipelines_.size(); }
@@ -1195,6 +1200,9 @@ private:
             }
         if (depth_) { key.depth_format = depth_->dsv_format; key.samples = depth_->desc().samples; }
         const uint64_t content = d12::HashBytes(&key, sizeof key), hash = own_hash(content);
+        const uint64_t stand_in = stand_in_ ? stand_in_->content : 0;
+        const bool stands_in = stand_in && key.pixel == stand_in;
+        standing_in_ = false;
         auto record = [&] {
             PipelineRecord r;
             std::memset((void *)&r, 0, sizeof r);
@@ -1203,24 +1211,60 @@ private:
             return r;
         };
         auto use = [&](MadePipeline &one) {
-            if (!one.noted && one.state) { one.noted = true; notes_.note(record()); }
+            /* A stand-in's is not made ahead: by the next run the draw's
+             * own shader is on disk, and it takes far longer. */
+            if (!one.noted && one.state) { one.noted = true; if (!stands_in) notes_.note(record()); }
             return one.state.Get();
         };
-        auto found = pipelines_.find(hash);
-        if (found != pipelines_.end()) return use(found->second);
         /* Any the threads have made, into the cache. */
-        std::vector<std::unique_ptr<PipelineJob>> made;
-        pipeline_threads().take(made);
-        for (auto &job : made) {
-            if (FAILED(job->result)) report_pipeline_failure(job->result, job->desc.NumRenderTargets, (int)job->desc.DSVFormat);
-            pipelines_.emplace(job->hash, MadePipeline{job->made});   /* kept, one made here meanwhile: the GPU may be at it */
-            count_made(job->seconds);
-        }
+        auto collect = [&] {
+            std::vector<std::unique_ptr<PipelineJob>> made;
+            pipeline_threads().take(made);
+            for (auto &job : made) {
+                if (FAILED(job->result)) report_pipeline_failure(job->result, job->desc.NumRenderTargets, (int)job->desc.DSVFormat);
+                pipelines_.emplace(job->hash, MadePipeline{job->made});   /* kept, one made here meanwhile: the GPU may be at it */
+                count_made(job->seconds);
+            }
+        };
+        /* One the driver would not make: the stand-in's for good, not a draw
+         * left out for good. */
+        auto settled = [&](MadePipeline &one) -> ID3D12PipelineState * {
+            const bool replaceable = background_ && stand_in && !stands_in && gfx::stand_ins_made();
+            if (!replaceable || (one.state && !gfx::pipelines_refused_for_test())) return use(one);
+            if (!one.noted) { one.noted = true; gfx::report_replaced("D3D12"); }
+            PipelineRecord other = record();
+            other.key.pixel = stand_in;
+            other.hash = d12::HashBytes(&other.key, sizeof other.key);
+            auto drawn = pipelines_.find(own_hash(other.hash));
+            if (drawn == pipelines_.end()) { collect(); drawn = pipelines_.find(own_hash(other.hash)); }
+            if (drawn == pipelines_.end()) {
+                if (!pipeline_threads().want(own_hash(other.hash)))
+                    pipeline_threads().add(pipeline_job(other, input_, stand_in_, geometry_), gfx::PipelineTurn::Wanted);
+                counts.draws_waited++;
+            }
+            standing_in_ = true;   /* looked for again at the next draw */
+            return drawn == pipelines_.end() ? nullptr : drawn->second.state.Get();
+        };
+        auto found = pipelines_.find(hash);
+        if (found != pipelines_.end()) return settled(found->second);
+        collect();
         found = pipelines_.find(hash);
-        if (found != pipelines_.end()) return use(found->second);
+        if (found != pipelines_.end()) return settled(found->second);
         if (background_ && gfx::pipelines_in_background()) {
+            if (stands_in && !gfx::stand_ins_made()) { counts.draws_waited++; return nullptr; }
+            if (!pipeline_threads().want(hash)) pipeline_threads().add(pipeline_job(record(), input_, pixel_, geometry_),
+                                                                        stands_in ? gfx::PipelineTurn::StandIn : gfx::PipelineTurn::Wanted);
+            /* Meanwhile the stand-in's, which has drawn it until now. */
+            if (stand_in && !stands_in) {
+                PipelineKey other = key;
+                other.pixel = stand_in;
+                auto drawn = pipelines_.find(own_hash(d12::HashBytes(&other, sizeof other)));
+                if (drawn != pipelines_.end() && drawn->second.state) {
+                    standing_in_ = true;
+                    return drawn->second.state.Get();
+                }
+            }
             counts.draws_waited++;
-            if (!pipeline_threads().want(hash)) pipeline_threads().add(pipeline_job(record(), input_, pixel_, geometry_), false);
             return nullptr;
         }
         /* Here and now (a pass of the renderer's own, which must not be
@@ -1254,14 +1298,16 @@ private:
         flush_barriers();
 
         counts.draws++;
+        left_out_ = false;
         if (pipeline_dirty_ || !current_pipeline_) {
             counts.pipeline_lookups++;
             current_pipeline_ = pipeline();
-            pipeline_dirty_ = false;
+            pipeline_dirty_ = standing_in_;   /* looked for again at the next draw */
         }
         ID3D12PipelineState *state = current_pipeline_;
         if (!state) {
             pipeline_dirty_ = true;   /* a background one may be ready by the next draw */
+            left_out_ = true;
             return false;
         }
         ID3D12GraphicsCommandList *list = engine_.list();
@@ -1441,6 +1487,9 @@ private:
     const uint64_t serial_ = next_id++;
     PipelineNotes<PipelineRecord, D12VertexInput, D12Shader> notes_;
     bool background_ = false;
+    gfx::Ref<D12Shader> stand_in_;
+    bool left_out_ = false;
+    bool standing_in_ = false;   /* the current pipeline is the stand-in's */
     std::unordered_map<uint64_t, uint32_t> sampler_tables_;
     /* View tables made on the list being recorded, by their textures' ids. */
     std::unordered_map<uint64_t, D3D12_GPU_DESCRIPTOR_HANDLE> view_tables_;
@@ -1815,6 +1864,12 @@ public:
     }
 
     bool lost() override { return FAILED(engine_.device()->GetDeviceRemovedReason()); }
+    uint32_t lost_code() override { return (uint32_t)engine_.device()->GetDeviceRemovedReason(); }
+    void lose() override
+    {
+        ComPtr<ID3D12Device5> device;
+        if (SUCCEEDED(engine_.device()->QueryInterface(IID_PPV_ARGS(&device)))) device->RemoveDevice();
+    }
 
     const Nv2aD3D12Access *access() const { return &access_; }
     IDXGIAdapter1 *adapter() const { return adapter_.Get(); }

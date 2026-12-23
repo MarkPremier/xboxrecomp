@@ -18,7 +18,9 @@
 #include "nv2a_gfx_pipelines.h"
 #include "vulkan/nv2a_vulkan_engine.h"
 #include "vulkan/nv2a_vulkan_shader.h"
+#ifdef _WIN32
 #include <psapi.h>
+#endif
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -241,6 +243,22 @@ struct PipelineRecord {
     gfx::DepthDesc depth;
 };
 
+/* The stand-in's pixel shader (Context::set_stand_in) as a pipeline library:
+ * compiled by the driver once -- most of a second, as it is every combiner
+ * setup at once -- and linked into each draw's own state in milliseconds,
+ * where every stand-in pipeline had it compiled again. Its depth and stencil
+ * state is dynamic, so the one serves them all (set_dynamic_depth). */
+struct StandInLibrary {
+    std::mutex lock;   /* held while it is made: the others wait for it */
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    bool failed = false;
+};
+constexpr VkDynamicState kDynamicDepth[] = {
+    VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+    VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+    VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+};
+
 /* Everything a pipeline's creation points to, in one place that does not
  * move (made on the heap, never copied). */
 struct PipelineBuild {
@@ -271,11 +289,73 @@ struct PipelineBuild {
     VkPipeline made = VK_NULL_HANDLE;
     VkResult result = VK_SUCCESS;
     double seconds = 0;
+    /* A stand-in's, made from the library; `library_only`: the library alone. */
+    std::shared_ptr<StandInLibrary> library;
+    bool library_only = false, dynamic_depth = false;
+
+    /* The fragment shader part, for any state. */
+    bool have_library()
+    {
+        std::lock_guard<std::mutex> hold(library->lock);
+        if (library->pipeline || library->failed) return library->pipeline != VK_NULL_HANDLE;
+        VkPipelineShaderStageCreateInfo fragment = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        fragment.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        fragment.module = pixel->code.module;
+        fragment.pName = pixel->code.entry.c_str();
+        VkPipelineRenderingCreateInfo views = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        VkGraphicsPipelineLibraryCreateInfoEXT part = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, &views};
+        part.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+        VkPipelineDepthStencilStateCreateInfo any = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkPipelineDynamicStateCreateInfo states = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        states.dynamicStateCount = (uint32_t)std::size(kDynamicDepth);
+        states.pDynamicStates = kDynamicDepth;
+        VkGraphicsPipelineCreateInfo create = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &part};
+        create.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        create.stageCount = 1;
+        create.pStages = &fragment;
+        create.pDepthStencilState = &any;
+        create.pDynamicState = &states;
+        create.layout = info.layout;
+        auto started = std::chrono::steady_clock::now();
+        VkResult r = vkCreateGraphicsPipelines(device, cache, 1, &create, nullptr, &library->pipeline);
+        if (r != VK_SUCCESS) { library->pipeline = VK_NULL_HANDLE; library->failed = true; }
+        std::fprintf(stderr, "[VULKAN] pipeline library for stand-ins: %s, %.0f ms\n", ResultName(r),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+        return r == VK_SUCCESS;
+    }
+
+    /* This one's other parts, and the library. */
+    VkResult link()
+    {
+        VkPipelineLibraryCreateInfoKHR libraries = {VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, &rendering};
+        libraries.libraryCount = 1;
+        libraries.pLibraries = &library->pipeline;
+        VkGraphicsPipelineLibraryCreateInfoEXT parts = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, &libraries};
+        parts.flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT |
+                      VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+                      VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+        VkDynamicState all[std::size(dynamics) + std::size(kDynamicDepth)];
+        uint32_t count = 0;
+        for (VkDynamicState state : dynamics) if (state != VK_DYNAMIC_STATE_STENCIL_REFERENCE) all[count++] = state;
+        for (VkDynamicState state : kDynamicDepth) all[count++] = state;
+        VkPipelineDynamicStateCreateInfo states = dynamic;
+        states.dynamicStateCount = count;
+        states.pDynamicStates = all;
+        VkGraphicsPipelineCreateInfo create = info;
+        create.pNext = &parts;
+        create.pDynamicState = &states;
+        create.stageCount = 0;   /* the fragment stage is last (pipeline_build), and the library's */
+        while (create.stageCount < stage_count && stages[create.stageCount].stage != VK_SHADER_STAGE_FRAGMENT_BIT) create.stageCount++;
+        return vkCreateGraphicsPipelines(device, cache, 1, &create, nullptr, &made);
+    }
 
     VkResult make()
     {
+        if (library_only) { have_library(); return result; }
+        bool parts = library && have_library();   /* made at the first use, unless its own job is */
         auto started = std::chrono::steady_clock::now();
-        result = vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, &made);
+        if (parts && link() == VK_SUCCESS) dynamic_depth = true;
+        else result = vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, &made);
         if (result != VK_SUCCESS) made = VK_NULL_HANDLE;
         seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         return result;
@@ -1009,12 +1089,30 @@ public:
     }
 
     void background(bool on) { background_ = on; }
+    bool left_out() const override { return left_out_; }
+    void set_stand_in(gfx::Shader *shader) override
+    {
+        if (stand_in_.get() == shader) return;
+        stand_in_ = static_cast<VShader *>(shader);
+        if (!shader || library_ || !engine_.pipeline_library || !stand_in_->code.module || !gfx::stand_ins_made()) return;
+        /* The generic shader is made once and for good, so is its library: now, before a draw needs it. */
+        library_ = std::make_shared<StandInLibrary>();
+        std::unique_ptr<PipelineBuild> b(new PipelineBuild());
+        b->hash = own_hash(HashBytes("stand-in library", 16));
+        b->device = engine_.device;
+        b->cache = engine_.pipeline_cache;
+        b->pixel = stand_in_;
+        b->info.layout = graphics_layout_;
+        b->library = library_;
+        b->library_only = true;
+        pipeline_threads().add(std::move(b), gfx::PipelineTurn::StandIn);
+    }
     /* Those earlier runs used, made ahead: before any shader is created. */
     void open_notes()
     {
         notes_.open(nv2a_shader_cache_directory(), L"vulkan", "VULKAN",
                     [this](const PipelineRecord &r, const gfx::Ref<VInput> &input, const gfx::Ref<VShader> &pixel,
-                           const gfx::Ref<VShader> &geometry) { pipeline_threads().add(pipeline_build(r, input, pixel, geometry), true); });
+                           const gfx::Ref<VShader> &geometry) { pipeline_threads().add(pipeline_build(r, input, pixel, geometry), gfx::PipelineTurn::Ahead); });
     }
     template <class Object> void arrived(const gfx::Ref<Object> &object) { notes_.arrived(object->code.content, object); }
     size_t pipeline_count() const { return pipelines_.size(); }
@@ -1321,6 +1419,7 @@ private:
         info.pColorBlendState = &b->blend;
         info.pDynamicState = &b->dynamic;
         info.layout = graphics_layout_;
+        if (library_ && pixel && stand_in_ == pixel) b->library = library_;
         return b;
     }
 
@@ -1351,6 +1450,9 @@ private:
             key.stencil = depth_->stencil;
         }
         const uint64_t content = HashBytes(&key, sizeof key), hash = own_hash(content);
+        const uint64_t stand_in = stand_in_ ? stand_in_->code.content : 0;
+        const bool stands_in = stand_in && key.pixel == stand_in;
+        standing_in_ = false;
         auto record = [&] {
             PipelineRecord r;
             std::memset((void *)&r, 0, sizeof r);
@@ -1359,25 +1461,67 @@ private:
             return r;
         };
         auto use = [&](MadePipeline &one) {
-            if (!one.noted && one.pipeline) { one.noted = true; notes_.note(record()); }
+            /* A stand-in's is not made ahead: by the next run the draw's
+             * own shader is on disk, and it takes far longer. */
+            if (!one.noted && one.pipeline) { one.noted = true; if (!stands_in) notes_.note(record()); }
+            dynamic_depth_ = one.dynamic_depth;
             return one.pipeline;
         };
+        /* Any the threads have made, into the cache. */
+        auto collect = [&] {
+            std::vector<std::unique_ptr<PipelineBuild>> made;
+            pipeline_threads().take(made);
+            for (auto &job : made) {
+                if (job->result != VK_SUCCESS) report_pipeline_failure(job->result, job->input ? job->input->code.content : 0,
+                                                                       job->pixel ? job->pixel->code.content : 0);
+                count_made(job->seconds);
+                if (job->library_only) continue;
+                if (!pipelines_.emplace(job->hash, MadePipeline{job->made, job->dynamic_depth}).second && job->made)   /* made here meanwhile */
+                    vkDestroyPipeline(engine_.device, job->made, nullptr);
+            }
+        };
+        /* One the driver would not make: the stand-in's for good, not a draw
+         * left out for good. */
+        auto settled = [&](MadePipeline &one) -> VkPipeline {
+            const bool replaceable = background_ && stand_in && !stands_in && gfx::stand_ins_made();
+            if (!replaceable || (one.pipeline && !gfx::pipelines_refused_for_test())) return use(one);
+            if (!one.noted) { one.noted = true; gfx::report_replaced("VULKAN"); }
+            PipelineRecord other = record();
+            other.key.pixel = stand_in;
+            other.hash = HashBytes(&other.key, sizeof other.key);
+            auto drawn = pipelines_.find(own_hash(other.hash));
+            if (drawn == pipelines_.end()) { collect(); drawn = pipelines_.find(own_hash(other.hash)); }
+            if (drawn == pipelines_.end()) {
+                if (!pipeline_threads().want(own_hash(other.hash)))
+                    pipeline_threads().add(pipeline_build(other, input_, stand_in_, geometry_), gfx::PipelineTurn::Wanted);
+                counts.draws_waited++;
+            }
+            standing_in_ = true;   /* looked for again at the next draw */
+            if (drawn == pipelines_.end()) return VK_NULL_HANDLE;
+            dynamic_depth_ = drawn->second.dynamic_depth;
+            return drawn->second.pipeline;
+        };
         auto found = pipelines_.find(hash);
-        if (found != pipelines_.end()) return use(found->second);
-        std::vector<std::unique_ptr<PipelineBuild>> made;
-        pipeline_threads().take(made);
-        for (auto &job : made) {
-            if (job->result != VK_SUCCESS) report_pipeline_failure(job->result, job->input ? job->input->code.content : 0,
-                                                                   job->pixel ? job->pixel->code.content : 0);
-            count_made(job->seconds);
-            if (!pipelines_.emplace(job->hash, MadePipeline{job->made}).second && job->made)   /* made here meanwhile */
-                vkDestroyPipeline(engine_.device, job->made, nullptr);
-        }
+        if (found != pipelines_.end()) return settled(found->second);
+        collect();
         found = pipelines_.find(hash);
-        if (found != pipelines_.end()) return use(found->second);
+        if (found != pipelines_.end()) return settled(found->second);
         if (background_ && gfx::pipelines_in_background()) {
+            if (stands_in && !gfx::stand_ins_made()) { counts.draws_waited++; return VK_NULL_HANDLE; }
+            if (!pipeline_threads().want(hash)) pipeline_threads().add(pipeline_build(record(), input_, pixel_, geometry_),
+                                                                        stands_in ? gfx::PipelineTurn::StandIn : gfx::PipelineTurn::Wanted);
+            /* Meanwhile the stand-in's, which has drawn it until now. */
+            if (stand_in && !stands_in) {
+                PipelineKey other = key;
+                other.pixel = stand_in;
+                auto drawn = pipelines_.find(own_hash(HashBytes(&other, sizeof other)));
+                if (drawn != pipelines_.end() && drawn->second.pipeline) {
+                    standing_in_ = true;
+                    dynamic_depth_ = drawn->second.dynamic_depth;
+                    return drawn->second.pipeline;
+                }
+            }
             counts.draws_waited++;
-            if (!pipeline_threads().want(hash)) pipeline_threads().add(pipeline_build(record(), input_, pixel_, geometry_), false);
             return VK_NULL_HANDLE;
         }
         /* Here and now (a pass of the renderer's own, which must not be
@@ -1385,7 +1529,27 @@ private:
         auto b = pipeline_build(record(), input_, pixel_, geometry_);
         if (b->make() != VK_SUCCESS) report_pipeline_failure(b->result, key.input, key.pixel);
         count_made(b->seconds);
-        return use(pipelines_[hash] = MadePipeline{b->made});
+        return use(pipelines_[hash] = MadePipeline{b->made, b->dynamic_depth});
+    }
+
+    /* What a stand-in's pipeline leaves to be set, as pipeline_build sets it
+     * in the others: at each of its draws, as binding one of those (or a new
+     * command buffer) forgets it, and there are few. */
+    void set_dynamic_depth(VkCommandBuffer cmd)
+    {
+        const bool have = depth_ != nullptr, stencil = have && depth_->stencil && depth_state_.stencil_enable;
+        vkCmdSetDepthTestEnable(cmd, have && depth_state_.depth_enable);
+        vkCmdSetDepthWriteEnable(cmd, have && depth_state_.depth_enable && depth_state_.depth_write);
+        vkCmdSetDepthCompareOp(cmd, compare_of(depth_state_.depth_compare));
+        vkCmdSetStencilTestEnable(cmd, stencil);
+        const gfx::StencilFace *faces[2] = {&depth_state_.front, &depth_state_.back};
+        const VkStencilFaceFlagBits sides[2] = {VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_FACE_BACK_BIT};
+        for (int i = 0; i < 2; i++)
+            vkCmdSetStencilOp(cmd, sides[i], stencil_of(faces[i]->fail), stencil_of(faces[i]->pass),
+                              stencil_of(faces[i]->depth_fail), compare_of(faces[i]->compare));
+        vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, depth_state_.stencil_read_mask);
+        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, depth_state_.stencil_write_mask);
+        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_ref_);
     }
 
     void count_made(double seconds)
@@ -1500,14 +1664,16 @@ private:
             for (int i = 0; i < 3; i++) if (slots[i].buffer) transition(&slots[i].buffer->data, kRead);
         if (geometry_constants_[0].buffer) transition(&geometry_constants_[0].buffer->data, kRead);
 
+        left_out_ = false;
         if (pipeline_dirty_ || !current_pipeline_) {
             counts.pipeline_lookups++;
             current_pipeline_ = pipeline();
-            pipeline_dirty_ = false;
+            pipeline_dirty_ = standing_in_;   /* looked for again at the next draw */
         }
         VkPipeline state = current_pipeline_;
         if (!state) {
             pipeline_dirty_ = true;   /* a background one may be ready by the next draw */
+            left_out_ = true;
             return false;
         }
         counts.draws++;
@@ -1538,6 +1704,7 @@ private:
             dynamic_dirty_ = false;
         }
         push_descriptors();
+        if (dynamic_depth_) set_dynamic_depth(cmd);
         const bool fresh = !sent_.valid;
         VkBuffer vertices = VK_NULL_HANDLE;
         VkDeviceSize vertex_offset = 0, vertex_stride = 0;
@@ -1627,12 +1794,18 @@ private:
     } sent_;
     struct MadePipeline {
         VkPipeline pipeline = VK_NULL_HANDLE;
+        bool dynamic_depth = false;   /* made with StandInLibrary */
         bool noted = false;   /* used in this run, and in its notes */
     };
     std::unordered_map<uint64_t, MadePipeline> pipelines_;
     const uint64_t serial_ = NextId();
     gfx::PipelineNotes<PipelineRecord, VInput, VShader> notes_;
     bool background_ = false;
+    gfx::Ref<VShader> stand_in_;
+    std::shared_ptr<StandInLibrary> library_;
+    bool dynamic_depth_ = false;   /* the current pipeline leaves the depth state to be set */
+    bool left_out_ = false;
+    bool standing_in_ = false;   /* the current pipeline is the stand-in's */
 };
 
 /* ---- the swap chain ------------------------------------------------------ */
@@ -1669,10 +1842,16 @@ public:
     {
         ULONGLONG started = GetTickCount64();
         if (!surface_) {
+#ifdef _WIN32
             VkWin32SurfaceCreateInfoKHR info = {VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
             info.hinstance = GetModuleHandleW(nullptr);
             info.hwnd = window_;
             VkResult result = vkCreateWin32SurfaceKHR(engine_.instance, &info, nullptr, &surface_);
+#else
+            VkResult result = SDL_Vulkan_CreateSurface(reinterpret_cast<SDL_Window *>(window_), engine_.instance, &surface_)
+                                  ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+            if (result != VK_SUCCESS) std::fprintf(stderr, "[VULKAN] SDL: %s\n", SDL_GetError());
+#endif
             if (result != VK_SUCCESS) {
                 std::fprintf(stderr, "[VULKAN] no surface for the window: %s\n", ResultName(result));
                 return false;
@@ -1881,10 +2060,12 @@ public:
     bool init(IDXGIAdapter1 *chosen)
     {
         adapter_ = chosen;
+#ifdef _WIN32
         if (!adapter_) {
             Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
             if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) factory->EnumAdapters1(0, &adapter_);
         }
+#endif
         if (!engine_.Init(adapter_.Get()) || !make_layouts()) return false;
         context_.reset(new VContext(engine_, graphics_layout_, compute_layout_));
         context_->open_notes();
@@ -1893,6 +2074,13 @@ public:
         std::snprintf(capabilities_.name, sizeof capabilities_.name, "%s", engine_.device_name.c_str());
         DXGI_ADAPTER_DESC1 desc = {};
         if (adapter_ && SUCCEEDED(adapter_->GetDesc1(&desc))) capabilities_.video_memory = desc.DedicatedVideoMemory;
+#ifndef _WIN32
+        VkPhysicalDeviceMemoryProperties heaps = {};
+        vkGetPhysicalDeviceMemoryProperties(engine_.physical, &heaps);
+        for (uint32_t i = 0; i < heaps.memoryHeapCount; i++)
+            if (heaps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                capabilities_.video_memory = std::max<uint64_t>(capabilities_.video_memory, heaps.memoryHeaps[i].size);
+#endif
         const VkPhysicalDeviceLimits &limits = engine_.properties.limits;
         VkSampleCountFlags both = limits.framebufferColorSampleCounts & limits.framebufferDepthSampleCounts;
         capabilities_.msaa_2x = (both & VK_SAMPLE_COUNT_2_BIT) != 0;
@@ -2090,6 +2278,8 @@ public:
     }
 
     bool lost() override { return engine_.lost; }
+    uint32_t lost_code() override { return (uint32_t)VK_ERROR_DEVICE_LOST; }
+    void lose() override { engine_.lost = true; }   /* Vulkan cannot be made to */
 
     const Nv2aVulkanAccess *access() const { return &access_; }
     Engine &engine() { return engine_; }
@@ -2290,12 +2480,23 @@ void report_stats(VDevice *device)
     ULONGLONG now = GetTickCount64();
     if (now < next) return;
     next = now + period;
+#ifdef _WIN32
     PROCESS_MEMORY_COUNTERS_EX memory = {};
     memory.cb = sizeof memory;
     GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&memory, sizeof memory);
+    double process = memory.PrivateUsage / (1024.0 * 1024.0);
+#else
+    double process = 0;
+    if (FILE *file = std::fopen("/proc/self/statm", "r")) {
+        long total = 0, resident = 0, shared = 0;
+        if (std::fscanf(file, "%ld %ld %ld", &total, &resident, &shared) == 3)
+            process = (resident - shared) * (double)sysconf(_SC_PAGESIZE) / (1024.0 * 1024.0);
+        std::fclose(file);
+    }
+#endif
     char held[256];
     device->stats(held, sizeof held);
-    std::fprintf(stderr, "[VULKAN] stats: process %.0f MB, %s\n", memory.PrivateUsage / (1024.0 * 1024.0), held);
+    std::fprintf(stderr, "[VULKAN] stats: process %.0f MB, %s\n", process, held);
     static VContext::Counts before = {};
     VContext::Counts &counts = device->own_context().counts;
     std::fprintf(stderr, "[VULKAN]   per period: %llu draws, %llu skipped (state), %llu pipeline lookups, "

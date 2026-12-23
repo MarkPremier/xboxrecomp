@@ -27,6 +27,7 @@
 #include <sys/statvfs.h>
 #include <dirent.h>
 #include <fnmatch.h>
+#include <pthread.h>
 #endif
 
 /* Get the ANSI path from OBJECT_ATTRIBUTES (platform-independent). */
@@ -51,6 +52,7 @@ static const char* get_xbox_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
  * Reporting the host's PC-typical 4 KB cluster (512 x 8) fails that check. */
 #define XBOX_BYTES_PER_SECTOR       512u
 #define XBOX_SECTORS_PER_CLUSTER    32u      /* 512 * 32 = 16384 */
+#define XBOX_FILE_OPEN_FOR_FREE_SPACE_QUERY 0x00800000u
 
 /* The utility drive is the exception to 16 KB. XAPI formats the cache
  * partition it mounts as Z: with the cluster size the XBE asks for in
@@ -67,6 +69,43 @@ static ULONG xbox_utility_sectors_per_cluster(void)
     uint32_t flags = *(const uint32_t *)((uintptr_t)XBOX_XBE_INIT_FLAGS_VA + g_xbox_mem_offset);
     return XBOX_SECTORS_PER_CLUSTER << (flags >> 30);
 }
+
+/* Volume handles on a cache partition (3-5), the ones whose cluster size
+ * comes from InitFlags (see xbox_utility_sectors_per_cluster). A volume open
+ * is redirected to the directory holding the image, and every partition's
+ * image lives in the same directory, so the host path cannot tell Partition5
+ * from Partition1 afterwards. NtCreateFile marks the handle while it still
+ * knows; NtClose drops the mark. */
+#define UTILITY_VOLUME_MAX 16
+static HANDLE s_utility_volume[UTILITY_VOLUME_MAX];
+static SRWLOCK s_utility_volume_lock = SRWLOCK_INIT;
+
+static void utility_volume_mark(HANDLE h)
+{
+    int i;
+    AcquireSRWLockExclusive(&s_utility_volume_lock);
+    for (i = 0; i < UTILITY_VOLUME_MAX; i++)
+        if (!s_utility_volume[i]) { s_utility_volume[i] = h; break; }
+    ReleaseSRWLockExclusive(&s_utility_volume_lock);
+}
+
+/* Returns 1 if h was marked; drop also clears it. */
+static int utility_volume_find(HANDLE h, int drop)
+{
+    int i, was = 0;
+    if (!h || h == INVALID_HANDLE_VALUE)
+        return 0;
+    AcquireSRWLockExclusive(&s_utility_volume_lock);
+    for (i = 0; i < UTILITY_VOLUME_MAX; i++)
+        if (s_utility_volume[i] == h) {
+            if (drop) s_utility_volume[i] = NULL;
+            was = 1;
+            break;
+        }
+    ReleaseSRWLockExclusive(&s_utility_volume_lock);
+    return was;
+}
+
 
 /* ======================================================================== */
 /* Shared by both backends. kernel_bridge.c calls xbox_LastFileError()
@@ -130,16 +169,6 @@ static DWORD xbox_share_to_win32(ULONG Share)
     return result;
 }
 
-/* Volume handles on a cache partition (3-5), the ones whose cluster size
- * comes from InitFlags (see xbox_utility_sectors_per_cluster). A volume open
- * is redirected to the directory holding the image, and every partition's
- * image lives in the same directory, so the host path cannot tell Partition5
- * from Partition1 afterwards. NtCreateFile marks the handle while it still
- * knows; NtClose drops the mark. */
-#define UTILITY_VOLUME_MAX 16
-static HANDLE s_utility_volume[UTILITY_VOLUME_MAX];
-static SRWLOCK s_utility_volume_lock = SRWLOCK_INIT;
-
 static int is_cache_partition_image(const WCHAR *leaf)
 {
     return _wcsicmp(leaf, L"Partition3.img") == 0
@@ -147,31 +176,6 @@ static int is_cache_partition_image(const WCHAR *leaf)
         || _wcsicmp(leaf, L"Partition5.img") == 0;
 }
 
-static void utility_volume_mark(HANDLE h)
-{
-    int i;
-    AcquireSRWLockExclusive(&s_utility_volume_lock);
-    for (i = 0; i < UTILITY_VOLUME_MAX; i++)
-        if (!s_utility_volume[i]) { s_utility_volume[i] = h; break; }
-    ReleaseSRWLockExclusive(&s_utility_volume_lock);
-}
-
-/* Returns 1 if h was marked; drop also clears it. */
-static int utility_volume_find(HANDLE h, int drop)
-{
-    int i, was = 0;
-    if (!h || h == INVALID_HANDLE_VALUE)
-        return 0;
-    AcquireSRWLockExclusive(&s_utility_volume_lock);
-    for (i = 0; i < UTILITY_VOLUME_MAX; i++)
-        if (s_utility_volume[i] == h) {
-            if (drop) s_utility_volume[i] = NULL;
-            was = 1;
-            break;
-        }
-    ReleaseSRWLockExclusive(&s_utility_volume_lock);
-    return was;
-}
 
 /* Translate an Xbox OBJECT_ATTRIBUTES path to a Win32 wide path */
 static BOOL translate_obj_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes,
@@ -886,6 +890,25 @@ static NTSTATUS errno_to_status(int e)
     }
 }
 
+/* XAPI opens the children of a save directory by name with RootDirectory set. */
+static BOOL posix_obj_path(PXBOX_OBJECT_ATTRIBUTES oa, char *host_path, DWORD size)
+{
+    const char *path = get_xbox_path(oa);
+    if (!path || !*path) return FALSE;
+    if (!oa->RootDirectory || path[0] == '\\' || path[0] == '/' || path[1] == ':')
+        return xbox_translate_path(path, host_path, size);
+    const char *base = w32_handle_path(oa->RootDirectory);
+    if (!base || !*base) return FALSE;
+    size_t base_length = strlen(base);
+    int written = snprintf(host_path, size, "%s/%s", base, path);
+    if (written < 0 || (DWORD)written >= size) return FALSE;
+    for (char *p = host_path + base_length + 1; *p; p++) {
+        if (*p == '\\') *p = '/';
+    }
+    xbox_fold_host_path_case(host_path, base_length);
+    return TRUE;
+}
+
 NTSTATUS __stdcall xbox_NtCreateFile(
     PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
@@ -898,14 +921,25 @@ NTSTATUS __stdcall xbox_NtCreateFile(
     if (!FileHandle || !ObjectAttributes)
         return STATUS_INVALID_PARAMETER;
 
-    const char* xbox_path = get_xbox_path(ObjectAttributes);
-    if (!xbox_path || !xbox_translate_path(xbox_path, host_path, MAX_PATH)) {
+    if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH)) {
         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_FILE, "NtCreateFile: path translation failed");
         return STATUS_OBJECT_PATH_NOT_FOUND;
     }
 
-    int fd;
+    int fd, utility_volume = 0;
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
+        /* The utility-drive mount queries the device's volume by opening its
+         * partition image as a directory. Use the image's containing volume. */
+        char *base = strrchr(host_path, '/');
+        if ((CreateOptions & XBOX_FILE_OPEN_FOR_FREE_SPACE_QUERY) && base && base != host_path &&
+            !strncmp(base + 1, "Partition", 9) && strlen(base + 1) == 14 &&
+            base[10] >= '0' && base[10] <= '9' && !strcmp(base + 11, ".img")) {
+            struct stat image;
+            if (stat(host_path, &image) == 0 && S_ISREG(image.st_mode)) {
+                utility_volume = base[10] >= '3' && base[10] <= '5';
+                *base = '\0';
+            }
+        }
         if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
             mkdir(host_path, 0755);   /* EEXIST is fine */
         fd = open(host_path, O_RDONLY | O_DIRECTORY);
@@ -928,6 +962,9 @@ NTSTATUS __stdcall xbox_NtCreateFile(
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
     }
+    utility_volume_find(*FileHandle, 1);
+    if (utility_volume)
+        utility_volume_mark(*FileHandle);
     XBOX_TRACE(XBOX_LOG_FILE, "NtCreateFile: %s -> handle=%p", host_path, *FileHandle);
     return STATUS_SUCCESS;
 }
@@ -1002,8 +1039,10 @@ NTSTATUS __stdcall xbox_NtWriteFile(
 
 NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
 {
+    utility_volume_find(Handle, 1);
     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
+        xbox_dir_context_drop(Handle);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -1013,8 +1052,7 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
 NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
 {
     char host_path[MAX_PATH];
-    const char* xbox_path = get_xbox_path(ObjectAttributes);
-    if (!xbox_path || !xbox_translate_path(xbox_path, host_path, MAX_PATH))
+    if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
     XBOX_TRACE(XBOX_LOG_FILE, "NtDeleteFile: %s", host_path);
     if (unlink(host_path) == 0) return STATUS_SUCCESS;
@@ -1163,7 +1201,8 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
             /* Xbox geometry, not the host's -- see the note on
              * XBOX_SECTORS_PER_CLUSTER above. */
             info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
-            info->SectorsPerAllocationUnit = XBOX_SECTORS_PER_CLUSTER;
+            info->SectorsPerAllocationUnit = utility_volume_find(FileHandle, 0)
+                ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
             if (fd >= 0 && fstatvfs(fd, &vfs) == 0) {
                 ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
                 ULONGLONG total = (ULONGLONG)vfs.f_blocks * vfs.f_frsize;
@@ -1205,8 +1244,7 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
 
     if (!FileInformation)
         return STATUS_INVALID_PARAMETER;
-    const char* xbox_path = get_xbox_path(ObjectAttributes);
-    if (!xbox_path || !xbox_translate_path(xbox_path, host_path, MAX_PATH))
+    if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
     if (stat(host_path, &st) != 0)
         return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -1230,8 +1268,20 @@ typedef struct {
 } DIR_CONTEXT;
 
 static DIR_CONTEXT s_dir_contexts[MAX_DIR_CONTEXTS];
-static CRITICAL_SECTION s_dir_cs;
-static BOOL s_dir_cs_init = FALSE;
+static pthread_mutex_t s_dir_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void xbox_dir_context_drop(HANDLE FileHandle)
+{
+    pthread_mutex_lock(&s_dir_lock);
+    for (int i = 0; i < MAX_DIR_CONTEXTS; i++) {
+        DIR_CONTEXT *ctx = &s_dir_contexts[i];
+        if (ctx->handle != FileHandle) continue;
+        if (ctx->dir) closedir(ctx->dir);
+        *ctx = (DIR_CONTEXT){0};
+        break;
+    }
+    pthread_mutex_unlock(&s_dir_lock);
+}
 
 NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
@@ -1248,8 +1298,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         return STATUS_INVALID_INFO_CLASS;
     }
 
-    if (!s_dir_cs_init) { InitializeCriticalSection(&s_dir_cs); s_dir_cs_init = TRUE; }
-    EnterCriticalSection(&s_dir_cs);
+    pthread_mutex_lock(&s_dir_lock);
 
     /* Locate or create the per-handle enumeration context. */
     DIR_CONTEXT* ctx = NULL;
@@ -1258,7 +1307,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     if (!ctx) {
         for (int i = 0; i < MAX_DIR_CONTEXTS; i++)
             if (s_dir_contexts[i].handle == NULL) { ctx = &s_dir_contexts[i]; break; }
-        if (!ctx) { LeaveCriticalSection(&s_dir_cs); return STATUS_INSUFFICIENT_RESOURCES; }
+        if (!ctx) { pthread_mutex_unlock(&s_dir_lock); return STATUS_INSUFFICIENT_RESOURCES; }
         ctx->handle = FileHandle;
         ctx->dir = NULL;
     }
@@ -1266,10 +1315,15 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     if (RestartScan || ctx->dir == NULL) {
         if (ctx->dir) { closedir(ctx->dir); ctx->dir = NULL; }
         const char* dpath = w32_handle_path(FileHandle);
-        if (!dpath) { LeaveCriticalSection(&s_dir_cs); return STATUS_UNSUCCESSFUL; }
+        if (!dpath) {
+            ctx->handle = NULL;
+            pthread_mutex_unlock(&s_dir_lock);
+            return STATUS_UNSUCCESSFUL;
+        }
         ctx->dir = opendir(dpath);
         if (!ctx->dir) {
-            LeaveCriticalSection(&s_dir_cs);
+            ctx->handle = NULL;
+            pthread_mutex_unlock(&s_dir_lock);
             IoStatusBlock->Status = STATUS_NO_MORE_FILES;
             return STATUS_NO_MORE_FILES;
         }
@@ -1293,7 +1347,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
             closedir(ctx->dir);
             ctx->dir = NULL;
             ctx->handle = NULL;
-            LeaveCriticalSection(&s_dir_cs);
+            pthread_mutex_unlock(&s_dir_lock);
             IoStatusBlock->Status = STATUS_NO_MORE_FILES;
             return STATUS_NO_MORE_FILES;
         }
@@ -1307,7 +1361,6 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     snprintf(full, sizeof(full), "%s/%s", dpath ? dpath : ".", de->d_name);
     if (stat(full, &st) != 0)
         memset(&st, 0, sizeof(st));
-    LeaveCriticalSection(&s_dir_cs);
 
     PXBOX_FILE_DIRECTORY_INFORMATION entry = (PXBOX_FILE_DIRECTORY_INFORMATION)FileInformation;
     memset(entry, 0, Length);
@@ -1327,6 +1380,7 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
     ULONG header_size = (ULONG)((ULONG_PTR)&((PXBOX_FILE_DIRECTORY_INFORMATION)0)->FileName);
     if (name_len > 0 && (header_size + (ULONG)name_len) <= Length)
         memcpy(entry->FileName, de->d_name, name_len);
+    pthread_mutex_unlock(&s_dir_lock);
     IoStatusBlock->Status = STATUS_SUCCESS;
     IoStatusBlock->Information = header_size + name_len;
     return STATUS_SUCCESS;

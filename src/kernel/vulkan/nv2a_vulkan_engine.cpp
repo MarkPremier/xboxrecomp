@@ -5,8 +5,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#ifdef _WIN32
 #include <d3d12.h>
 #include <intrin.h>
+#endif
 #include <mutex>
 #include <thread>
 
@@ -28,7 +30,11 @@ bool LoadGlobal()
     static bool loaded, tried;
     if (tried) return loaded;
     tried = true;
+#ifdef _WIN32
     HMODULE module = LoadLibraryW(L"vulkan-1.dll");
+#else
+    HMODULE module = LoadLibraryW(L"libvulkan.so.1");
+#endif
     if (!module) return false;
     get_instance_proc = (PFN_vkGetInstanceProcAddr)GetProcAddress(module, "vkGetInstanceProcAddr");
     if (!get_instance_proc) return false;
@@ -400,6 +406,9 @@ bool Memory::Allocate(const VkMemoryRequirements &needs, VkMemoryPropertyFlags w
             for (int index = 0; index < (int)blocks_.size(); index++) {
                 Block &b = blocks_[index];
                 if (b.type != type || b.image != image || !b.memory) continue;
+                /* A GPU with one kind of memory for everything (integrated ones,
+                 * software) has blocks of this type made for the GPU alone. */
+                if (host && !b.cpu) continue;
                 VkDeviceSize offset;
                 if (Carve(b, needs.size, align, offset)) {
                     out = Allocation();
@@ -488,6 +497,7 @@ static bool has_extension(const std::vector<VkExtensionProperties> &list, const 
 /* What NVIDIA DLSS asks of a Vulkan instance and device (dlss_bridge.dll
  * checks it against NVIDIA's own list, and names anything missing). Asked for
  * where the GPU has them, and on NVIDIA alone. */
+#ifdef _WIN32
 static const char *const k_dlss_instance_extensions[] = {
     VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
     VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME};
@@ -496,6 +506,7 @@ static const char *const k_dlss_device_extensions[] = {
     VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
     "VK_KHR_external_memory_win32", VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME, "VK_KHR_external_semaphore_win32",
     VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME};
+#endif   /* no DLSS on Linux */
 static const uint32_t kNvidia = 0x10DE;
 
 /* The pipeline cache's file: in the shader cache folder, one per kind of
@@ -584,7 +595,7 @@ void Engine::SavePipelineCache(size_t pipelines, bool now)
 
 bool Engine::Init(IDXGIAdapter1 *adapter)
 {
-    if (!LoadGlobal()) { std::fprintf(stderr, "[VULKAN] no vulkan-1.dll\n"); return false; }
+    if (!LoadGlobal()) { std::fprintf(stderr, "[VULKAN] no Vulkan loader\n"); return false; }
     uint32_t version = VK_API_VERSION_1_0;
     vkEnumerateInstanceVersion(&version);
     if (version < VK_API_VERSION_1_3) {
@@ -598,8 +609,14 @@ bool Engine::Init(IDXGIAdapter1 *adapter)
     std::vector<VkExtensionProperties> present(count);
     vkEnumerateInstanceExtensionProperties(nullptr, &count, present.data());
     std::vector<const char *> &extensions = instance_extensions;
+#ifdef _WIN32
     extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
     for (const char *name : k_dlss_instance_extensions)
+#else
+    extensions = {VK_KHR_SURFACE_EXTENSION_NAME};
+    /* Whichever the window's surface turns out to need (SDL's choice). */
+    for (const char *name : {"VK_KHR_xlib_surface", "VK_KHR_xcb_surface", "VK_KHR_wayland_surface", "VK_KHR_display"})
+#endif
         if (has_extension(present, name)) extensions.push_back(name);
     std::vector<const char *> layers;
     if (debug) {
@@ -683,6 +700,22 @@ bool Engine::PickDevice(IDXGIAdapter1 *adapter)
     vkEnumeratePhysicalDevices(instance, &count, nullptr);
     std::vector<VkPhysicalDevice> devices(count);
     vkEnumeratePhysicalDevices(instance, &count, devices.data());
+#ifndef _WIN32
+    /* No DXGI adapter here: RECOMP_GPU_ADAPTER=<part of its name>, else a
+     * discrete GPU, an integrated one, and a software renderer last. */
+    const char *part = std::getenv("RECOMP_GPU_ADAPTER");
+    auto rank = [part](VkPhysicalDevice d) {
+        VkPhysicalDeviceProperties p = {};
+        vkGetPhysicalDeviceProperties(d, &p);
+        for (const char *at = p.deviceName; part && *part && *at; at++)
+            if (!_strnicmp(at, part, std::strlen(part))) return 0;
+        return p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1
+             : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2
+             : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 4 : 3;
+    };
+    std::stable_sort(devices.begin(), devices.end(),
+                     [&rank](VkPhysicalDevice a, VkPhysicalDevice b) { return rank(a) < rank(b); });
+#endif
     VkPhysicalDevice by_luid = VK_NULL_HANDLE, discrete = VK_NULL_HANDLE, any = VK_NULL_HANDLE;
     for (VkPhysicalDevice d : devices) {
         VkPhysicalDeviceIDProperties id = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
@@ -693,7 +726,12 @@ bool Engine::PickDevice(IDXGIAdapter1 *adapter)
         if (p.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !discrete) discrete = d;
         if (!any) any = d;
     }
+#ifdef _WIN32
     physical = by_luid ? by_luid : discrete ? discrete : any;
+#else
+    (void)discrete;
+    physical = by_luid ? by_luid : any;   /* the best of them, sorted above */
+#endif
     if (!physical) { std::fprintf(stderr, "[VULKAN] no GPU with Vulkan 1.3\n"); return false; }
     vkGetPhysicalDeviceProperties(physical, &properties);
     device_name = properties.deviceName;
@@ -727,9 +765,14 @@ bool Engine::CreateDevice()
         }
     custom_border = has_extension(available, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     maintenance5 = has_extension(available, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    const char *library_setting = std::getenv("RECOMP_VULKAN_PIPELINE_LIBRARY");
+    pipeline_library = !(library_setting && *library_setting == '0') &&
+                       has_extension(available, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+                       has_extension(available, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     VkPhysicalDeviceMaintenance5FeaturesKHR m5 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT library = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     VkPhysicalDeviceVulkan13Features v13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features v12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13};
     VkPhysicalDeviceVulkan11Features v11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &v12};
@@ -737,6 +780,7 @@ bool Engine::CreateDevice()
     void **tail = &v13.pNext;
     if (custom_border) { *tail = &border; tail = &border.pNext; }
     if (maintenance5) { *tail = &m5; tail = &m5.pNext; }
+    if (pipeline_library) { *tail = &library; tail = &library.pNext; }
     vkGetPhysicalDeviceFeatures2(physical, &features);
     if (!v13.dynamicRendering || !v13.synchronization2 || !v12.timelineSemaphore || !features.features.geometryShader) {
         std::fprintf(stderr, "[VULKAN] the GPU lacks dynamic rendering, synchronization2, timeline semaphores or geometry shaders\n");
@@ -746,10 +790,19 @@ bool Engine::CreateDevice()
     maintenance5 = maintenance5 && m5.maintenance5;
     if (custom_border) extensions.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     if (maintenance5) extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    pipeline_library = pipeline_library && library.graphicsPipelineLibrary;
+    if (pipeline_library) {
+        extensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        extensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    }
+#ifdef _WIN32
     bool nvidia = properties.vendorID == kNvidia;
     if (nvidia)
         for (const char *name : k_dlss_device_extensions)
             if (has_extension(available, name)) extensions.push_back(name);
+#else
+    const bool nvidia = false;   /* no DLSS */
+#endif
 
     /* What the renderer's Direct3D 11 use needs, as far as the GPU has it. */
     VkPhysicalDeviceFeatures have = features.features, on = {};
@@ -808,6 +861,9 @@ bool Engine::CreateDevice()
     tail = &e13.pNext;
     if (custom_border) { *tail = &e_border; tail = &e_border.pNext; }
     if (maintenance5) { *tail = &e_m5; tail = &e_m5.pNext; }
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT e_library = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    e_library.graphicsPipelineLibrary = VK_TRUE;
+    if (pipeline_library) { *tail = &e_library; tail = &e_library.pNext; }
     max_anisotropy = on.samplerAnisotropy ? properties.limits.maxSamplerAnisotropy : 1.0f;
 
     float priority = 1.0f;
@@ -832,8 +888,9 @@ bool Engine::CreateDevice()
     d24s8 = (format.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_A4R4G4B4_UNORM_PACK16, &format);
     a4r4g4b4 = (format.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
-    std::fprintf(stderr, "[VULKAN] device ready: D24S8 %s, custom border colours %s, maintenance5 %s\n",
-                 d24s8 ? "yes" : "no (D32S8 instead)", custom_border ? "yes" : "no", maintenance5 ? "yes" : "no");
+    std::fprintf(stderr, "[VULKAN] device ready: D24S8 %s, custom border colours %s, maintenance5 %s, pipeline libraries %s\n",
+                 d24s8 ? "yes" : "no (D32S8 instead)", custom_border ? "yes" : "no", maintenance5 ? "yes" : "no",
+                 pipeline_library ? "yes" : "no");
     return true;
 }
 
@@ -1054,7 +1111,11 @@ void Engine::Wait(uint64_t value)
         if (reported++ < 32)
             std::fprintf(stderr, "[VULKAN] waited %llu ms for the GPU (%llu, %llu submitted, from +0x%llX)\n",
                          (unsigned long long)waited, (unsigned long long)value, (unsigned long long)value_,
+#ifdef _WIN32
                          (unsigned long long)((uintptr_t)_ReturnAddress() - (uintptr_t)GetModuleHandleW(nullptr)));
+#else
+                         (unsigned long long)(uintptr_t)__builtin_return_address(0));
+#endif
     }
     Release(completed());
 }
@@ -1404,6 +1465,7 @@ HRESULT CreateImage(Engine &engine, ResourceData &data, VkImageType type, DXGI_F
  * let go once the swap chain is there. RECOMP_VULKAN_WARM=0: not made. */
 namespace vkl {
 
+#ifdef _WIN32
 static std::mutex warm_lock;
 static Microsoft::WRL::ComPtr<ID3D12Device> warm_device;
 static bool warm_over;
@@ -1430,5 +1492,9 @@ void PresentationReady()
     warm_over = true;
     done.Swap(warm_device);
 }
+#else
+void WarmPresentation(IDXGIAdapter1 *) {}
+void PresentationReady() {}
+#endif
 
 }  // namespace vkl

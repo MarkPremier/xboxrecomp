@@ -8,7 +8,11 @@
 #include "nv2a_gfx_d3d11.h"
 #include <d3d11_1.h>
 #include <dxgi1_6.h>
+#ifdef _WIN32
 #include <wrl/client.h>
+#else
+#include "nv2a_gpu_native.h"
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -999,7 +1003,10 @@ public:
 
     void stats(char *text, size_t size) override { if (size) *text = 0; }
 
-    bool lost() override { return FAILED(device_->GetDeviceRemovedReason()); }
+    bool lost() override { return lost_for_test_ || FAILED(device_->GetDeviceRemovedReason()); }
+    uint32_t lost_code() override { return (uint32_t)device_->GetDeviceRemovedReason(); }
+    void lose() override { lost_for_test_ = true; }   /* Direct3D 11 cannot be made to */
+    bool lost_for_test_ = false;
 
     ID3D11Device *native() const { return device_.Get(); }
     ID3D11DeviceContext *native_context() { return context_.native(); }

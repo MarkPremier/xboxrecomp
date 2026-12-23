@@ -2,15 +2,23 @@
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <dxgi1_6.h>
+#ifdef _WIN32
 #include <wrl/client.h>
+#else
+#include "nv2a_gpu_native.h"
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <d3dcompiler.h>
+#ifdef _WIN32
 #include <tlhelp32.h>
+#endif
 #include "nv2a_gpu_shader.h"
+#include "nv2a_shader_specialize.h"
 #include "nv2a_gfx_d3d11.h"
 #include "nv2a_gfx_d3d12.h"
 #include "nv2a_gfx_vulkan.h"
+#include "nv2a_gfx_pipelines.h"   /* compile_threads */
 #include "vulkan/nv2a_vulkan_shader.h"
 #include "../d3d/d3d8_swizzle.h"
 #include <vector>
@@ -72,6 +80,9 @@ static HRESULT shader_compile(LPCVOID source, SIZE_T size, LPCSTR name, const D3
         }
         return nv2a_vulkan_compile(source, size, name, defines, entry, profile, flags1, code, errors);
     }
+#ifndef _WIN32
+    return nv2a_native_compile(source, size, name, defines, include, entry, profile, flags1, flags2, code, errors);
+#else
     static ShaderCompiler bundled;
     static std::once_flag once;
     std::call_once(once, []() {
@@ -92,6 +103,7 @@ static HRESULT shader_compile(LPCVOID source, SIZE_T size, LPCSTR name, const D3
     if (SUCCEEDED(result) && code && *code && nv2a_vulkan_check_enabled())
         nv2a_vulkan_check(source, size, name, defines, entry, profile, flags1, *code);
     return result;
+#endif
 }
 
 /* Clear the NV2A WC-flush/idle handshake bits the guest spins on (KickOff).
@@ -664,7 +676,7 @@ static float automatic_render_scale()
     if (!EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &mode) || !mode.dmPelsHeight) return 1.0f;
     float automatic = std::min(std::max(mode.dmPelsHeight / 480.0f, 1.0f), 8.0f);
     std::fprintf(stderr, "[GPU] render scale %gx (monitor %lux%lu)\n", automatic,
-                 mode.dmPelsWidth, mode.dmPelsHeight);
+                 (unsigned long)mode.dmPelsWidth, (unsigned long)mode.dmPelsHeight);
     return automatic;
 }
 
@@ -1605,12 +1617,27 @@ static HRESULT compile_shader_cached(const char *source, size_t size, const char
     if (!directory.empty()) {
         uint64_t key[2] = {0xCBF29CE484222325ull, 0x84222325CBF29CE4ull};
         shader_key_mix(key, source, size);
+#ifdef RECOMP_GPU_NATIVE
+        static const char compiler_key[] = "vkd3d-1.19-native-combiners-v2";
+        shader_key_mix(key, compiler_key, sizeof compiler_key);
+#endif
+        if (vulkan_shaders && nv2a_specialize::wanted(defines)) {
+            static const char written_out[] = "written-out-v1";   /* nv2a_shader_specialize.h */
+            shader_key_mix(key, written_out, sizeof written_out);
+        }
         shader_key_mix(key, entry, std::strlen(entry));
         shader_key_mix(key, profile, std::strlen(profile));
         shader_key_mix(key, &flags, sizeof flags);
         for (const D3D_SHADER_MACRO *macro = defines; macro && macro->Name; macro++) {
             shader_key_mix(key, macro->Name, std::strlen(macro->Name));
             shader_key_mix(key, macro->Definition, std::strlen(macro->Definition));
+#ifdef RECOMP_GPU_NATIVE
+            if (!std::strcmp(macro->Name, "NV_DEPTH_SEMANTIC") &&
+                !std::strcmp(macro->Definition, "SV_DepthGreaterEqual") && nv2a_native_conservative_depth()) {
+                static const char depth_key[] = "native-conservative-depth";
+                shader_key_mix(key, depth_key, sizeof depth_key);
+            }
+#endif
         }
         wchar_t file[40];
         swprintf(file, 40, vulkan_shaders ? L"\\%016llx%016llx.spv" : L"\\%016llx%016llx.dxbc",
@@ -1641,7 +1668,7 @@ static HRESULT compile_shader_cached(const char *source, size_t size, const char
         /* Written under a unique name and renamed into place, so a reader
          * (or a second compile of the same shader) never sees half a file. */
         wchar_t suffix[32];
-        swprintf(suffix, 32, L".%lu.%lu.tmp", GetCurrentProcessId(), GetCurrentThreadId());
+        swprintf(suffix, 32, L".%lu.%lu.tmp", (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId());
         std::wstring temporary = path + suffix;
         HANDLE handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
         if (handle != INVALID_HANDLE_VALUE) {
@@ -1730,12 +1757,16 @@ struct PixelCompileJob {
     gfx::Ref<gfx::VertexInput> vertex_input;
     uint32_t vertex_mask = 0;
     bool preload = false;   /* from the preload list, not a draw's (see preload_shader_variants) */
+    std::chrono::steady_clock::time_point queued, started;   /* a draw's: see report_late_shader */
     /* key[44] set: per-pixel lighting, this the program's pixel half (pixel_lighting_function). */
     std::string light_source;
 };
 static std::mutex pixel_jobs_lock;
 static std::condition_variable pixel_jobs_signal;
 static std::deque<std::shared_ptr<PixelCompileJob>> pixel_jobs_queued;
+/* Vertex programs go first: until one is ready its draws are left out, while
+ * a pixel shader's are drawn with the generic one. */
+static std::deque<std::shared_ptr<PixelCompileJob>> vertex_jobs_queued;
 /* Preloads: taken only when no draw's compile is queued. */
 static std::deque<std::shared_ptr<PixelCompileJob>> pixel_jobs_preload;
 static std::vector<std::shared_ptr<PixelCompileJob>> pixel_jobs_done;
@@ -1873,11 +1904,15 @@ static void pixel_compile_worker()
         std::shared_ptr<PixelCompileJob> job;
         {
             std::unique_lock<std::mutex> hold(pixel_jobs_lock);
-            pixel_jobs_signal.wait(hold, [] { return !pixel_jobs_queued.empty() || !pixel_jobs_preload.empty(); });
-            auto &queue = !pixel_jobs_queued.empty() ? pixel_jobs_queued : pixel_jobs_preload;
+            pixel_jobs_signal.wait(hold, [] {
+                return !vertex_jobs_queued.empty() || !pixel_jobs_queued.empty() || !pixel_jobs_preload.empty();
+            });
+            auto &queue = !vertex_jobs_queued.empty() ? vertex_jobs_queued :
+                          !pixel_jobs_queued.empty() ? pixel_jobs_queued : pixel_jobs_preload;
             job = queue.front();
             queue.pop_front();
         }
+        job->started = std::chrono::steady_clock::now();
         if (job->preload) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         /* The device is free-threaded: the driver's own compile of the
          * bytecode (long for the generic shader) happens here too. */
@@ -1897,8 +1932,7 @@ static void start_compile_workers()
 {
     static std::once_flag started;
     std::call_once(started, [] {
-        unsigned threads = std::max(1u, std::min(3u, std::thread::hardware_concurrency() / 4));
-        for (unsigned index = 0; index < threads; index++) std::thread(pixel_compile_worker).detach();
+        for (unsigned index = 0, threads = gfx::compile_threads(); index < threads; index++) std::thread(pixel_compile_worker).detach();
     });
 }
 
@@ -1908,8 +1942,58 @@ static void queue_pixel_compile(std::shared_ptr<PixelCompileJob> job)
     std::lock_guard<std::mutex> hold(pixel_jobs_lock);
     if (job->vertex) vertex_jobs_pending.emplace_back(job->vertex_key, job->vertex_mask);
     else if (!job->generic) pixel_jobs_pending.push_back(job->key);
-    if (job->generic) pixel_jobs_queued.push_front(job); else pixel_jobs_queued.push_back(job);
+    job->queued = std::chrono::steady_clock::now();
+    if (job->vertex) vertex_jobs_queued.push_back(job);
+    else if (job->generic) pixel_jobs_queued.push_front(job);
+    else pixel_jobs_queued.push_back(job);
     pixel_jobs_signal.notify_one();
+}
+
+/* Something new to the screen came late by this much: a vertex program's
+ * draws were left out, a pixel shader's drawn with the generic one. Those
+ * over a quarter of a second, for reading a player's log. */
+static void report_late_shader(const PixelCompileJob &job)
+{
+    using ms = std::chrono::duration<double, std::milli>;
+    static int shown;
+    double all = ms(std::chrono::steady_clock::now() - job.queued).count(), waited = ms(job.started - job.queued).count();
+    if (all < 250 || shown++ >= 40) return;
+    std::fprintf(stderr, "[GPU] late %s shader: ready after %.0f ms, %.0f of them in the queue\n",
+                 job.vertex ? "vertex" : job.generic ? "generic" : "pixel", all, waited);
+}
+
+/* How late something new came on screen: from the first draw left out for want
+ * of its vertex shader or its pipeline to the first one made, by its programs
+ * and first texture. Those over a quarter of a second are reported, and all of
+ * them with RECOMP_LATE_LOG=1. Costs nothing while no draw is being left out. */
+static void track_late_draw(const Nv2aGpuDraw &state, bool left_out)
+{
+    struct Late { std::chrono::steady_clock::time_point first, last; };
+    static std::map<uint64_t, Late> outstanding;
+    static const bool all = std::getenv("RECOMP_LATE_LOG") != nullptr;
+    static int shown;
+    if (!left_out && outstanding.empty()) return;
+    using ms = std::chrono::duration<double, std::milli>;
+    uint64_t hash = 0xCBF29CE484222325ull;
+    auto add = [&hash](uint64_t value) { hash = (hash ^ value) * 0x100000001B3ull; hash ^= hash >> 29; };
+    if (state.vertex_program)
+        for (uint32_t i = 0, words = vertex_program_word_count(state); i < words; i++) add(state.vertex_program[state.vertex_start][i]);
+    add(state.combiners.control); add(state.stage_program); add(state.combiners.rgb_input[0]);
+    add((uint64_t)(uintptr_t)state.textures[0].source);
+    auto now = std::chrono::steady_clock::now();
+    auto found = outstanding.find(hash);
+    if (left_out) {
+        if (found == outstanding.end()) outstanding.emplace(hash, Late{now, now});
+        else found->second.last = now;
+    } else if (found != outstanding.end()) {
+        double late = ms(now - found->second.first).count();
+        if (all || (late >= 250 && shown++ < 40))
+            std::fprintf(stderr, "[GPU] late draw: on screen %.0f ms after it was first wanted\n", late);
+        outstanding.erase(found);
+    }
+    /* Gone from view before it was ready. */
+    for (auto one = outstanding.begin(); one != outstanding.end();)
+        if (ms(now - one->second.last).count() > 3000) one = outstanding.erase(one); else ++one;
 }
 
 /* Shader preloading. Each variant this machine creates is noted in
@@ -2125,6 +2209,7 @@ static void install_compiled_pixel_shaders()
         }
     }
     for (const auto &job : done) {
+        if (!job->preload) report_late_shader(*job);
         if (job->vertex) {
             bool present = std::any_of(vertex_variants.begin(), vertex_variants.end(), [&](const VertexVariant &variant) {
                 return variant.input_mask == job->vertex_mask && variant.key == job->vertex_key;
@@ -3885,7 +3970,8 @@ static void dlss_warm_up();
  * walked, twice, 600 ms apart; threads with a frame in the program are
  * reported as module+offset (the program's against its .map): where a
  * pause mid-play was spent, without a debugger. Six stalls reported at
- * most. RECOMP_STALL_MS sets the time (0: off). */
+ * most. RECOMP_STALL_MS sets the time (0: off). Windows only. */
+#ifdef _WIN32
 static std::atomic<ULONGLONG> stall_last_flip{0};
 static DWORD stall_flip_thread = 0;
 
@@ -3980,6 +4066,9 @@ static void stall_watch()
         }
     }).detach();
 }
+#else
+static void stall_watch() {}
+#endif
 
 /* DIAG, RECOMP_DRAW_LOG=1: F9 logs every draw of the next frame, in order
  * ([DRAW] lines: its first texture, blending, depth state). RECOMP_DRAW_LOG=<n> above 1 logs flip n too. */
@@ -4000,7 +4089,11 @@ static void draw_log_flip()
         std::fprintf(stderr, "[DRAW] end of frame: %u draws\n", draw_log_index);
         draw_log_frame = 0;
     }
+#ifdef _WIN32
     bool down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+#else
+    bool down = false;   /* a frame number, or nv2a_gpu_draw_log_ask */
+#endif
     bool asked = InterlockedExchange(&draw_log_asked, 0) != 0;
     if ((down && !was_down) || asked || (at > 1 && flips == at)) {
         draw_log_frame = 1;
@@ -4169,6 +4262,46 @@ static void present_dump(gfx::Texture *texture, bool window)
     gctx->unmap(staging.get());
 }
 
+static void dlss_recent_report();
+static std::atomic<void (*)(const char *)> lost_handler{nullptr};
+
+extern "C" void nv2a_gpu_set_lost_handler(void (*handler)(const char *why))
+{
+    lost_handler = handler;
+}
+
+extern "C" int nv2a_gpu_check_lost(void)
+{
+    static bool told;
+    if (!gpu) return 0;
+    /* DIAG RECOMP_GPU_LOSE=<seconds>: lose the device that long after the first check,
+     * with a whole frame to be drawn on it before the next. */
+    static const int lose_after = [] {
+        const char *setting = std::getenv("RECOMP_GPU_LOSE");
+        return setting ? std::atoi(setting) : 0;
+    }();
+    if (lose_after > 0) {
+        static const ULONGLONG started = GetTickCount64();
+        static bool done;
+        if (!done && GetTickCount64() - started >= (ULONGLONG)lose_after * 1000) { done = true; gpu->lose(); return 0; }
+    }
+    if (!gpu->lost()) return 0;
+    if (told) return 1;
+    told = true;
+    uint32_t code = gpu->lost_code();
+    const char *what = code == 0x887A0006u ? "the graphics card stopped answering (hung)"
+                     : code == 0x887A0007u ? "the graphics driver was reset"
+                     : code == 0x887A0005u ? "the graphics device was removed"
+                     : code == 0x887A0020u ? "an error inside the graphics driver" : "the graphics device was lost";
+    char why[128];
+    std::snprintf(why, sizeof why, "%s, code 0x%08X", what, code);
+    std::fprintf(stderr, "[GPU] device lost at frame %llu: %s\n", (unsigned long long)surface_frame_serial, why);
+    dlss_recent_report();
+    std::fflush(stderr);
+    if (auto handler = lost_handler.load()) handler(why);
+    return 1;
+}
+
 struct Presenter {
     HWND window = nullptr;
     gfx::Ref<gfx::SwapChain> chain;
@@ -4182,8 +4315,6 @@ struct Presenter {
     bool failed = false;
 };
 static Presenter presenter;
-
-static void dlss_recent_report();
 
 static bool presenter_failed(const char *what)
 {
@@ -4890,7 +5021,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
                 char path[MAX_PATH + 64];
                 DWORD length = GetModuleFileNameA(nullptr, path, MAX_PATH);
                 while (length && path[length - 1] != '\\' && path[length - 1] != '/') length--;
-                std::snprintf(path + length, sizeof path - length, "capture_%ld_shadow_%u_%ux%u.pgm", capture,
+                std::snprintf(path + length, sizeof path - length, "capture_%ld_shadow_%u_%ux%u.pgm", (long)capture,
                               (unsigned)dumped.size(), shadow->width, shadow->height);
                 write_depth_pgm(*shadow, path, true);
             }
@@ -5066,7 +5197,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
             if (listed.insert(direct->memory).second)
                 std::fprintf(stderr, "[GPU] capture %ld: texture %p %ux%u format %X read from its target "
                              "(texture %ux%u, dirty %u snapshot %u, last drawn %llu frames ago)\n",
-                             capture, (const void *)direct->memory, direct->width, direct->height, binding.format,
+                             (long)capture, (const void *)direct->memory, direct->width, direct->height, binding.format,
                              direct->texture_width, direct->texture_height, (unsigned)direct->dirty,
                              (unsigned)direct->snapshot_valid,
                              (unsigned long long)(surface_frame_serial - direct->used_frame));
@@ -7487,7 +7618,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     }
     bool vertex_pending = false;
     VertexVariant *guest_vertex = state->vertex_program ? get_vertex_shader(*state, &vertex_pending, light_slot != 0) : nullptr;
-    if (vertex_pending) return 1;   /* its shader is compiling: drawn once it exists */
+    if (vertex_pending) {   /* its shader is compiling: drawn once it exists */
+        track_late_draw(*state, true);
+        return 1;
+    }
     if (state->vertex_program && !guest_vertex) return reject("unsupported vertex program");
     if (guest_vertex && (guest_vertex->input_mask & ~kLitVertexMask) != state->attribute_mask) {
         static unsigned shown;
@@ -7553,8 +7687,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     /* On Direct3D 12 and Vulkan a game draw's new pipeline state is made in
      * the background, the draw skipped until then (as for its shaders above). */
     gpu->background_pipelines(true);
+    gctx->set_stand_in(uncombined || see_fade ? nullptr : generic_pixel_shader.get());
     if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
     else gctx->draw(count, 0);
+    track_late_draw(*state, gctx->left_out());
     if (see_record) {
         /* The same draw again, its pixels' distance into the see-through
          * target, the nearest kept. */
@@ -7585,6 +7721,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             nearest.write_mask = 15;
             gctx->set_blend(nearest);
             gctx->set_shader(gfx::Stage::Pixel, recorder);
+            gctx->set_stand_in(nullptr);
             gctx->set_viewport(viewport);
             gctx->set_scissor({(int32_t)clip.left, (int32_t)clip.top, (int32_t)clip.right, (int32_t)clip.bottom});
             if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
@@ -7672,7 +7809,7 @@ extern "C" int nv2a_gpu_compile(void)
     uncombined_shader = gpu->create_shader(gfx::Stage::Pixel, pixel_code->GetBufferPointer(), pixel_code->GetBufferSize());
     if (!uncombined_shader) return 0;
     const struct { const char *entry; gfx::Ref<gfx::Shader> *shader; } geometries[] = {
-        {"gs_main", &geometry_shader}, {"gs_lines_main", &line_geometry_shader}, {"gs_points_main", &point_geometry_shader}
+        {"gs_main", std::addressof(geometry_shader)}, {"gs_lines_main", std::addressof(line_geometry_shader)}, {"gs_points_main", std::addressof(point_geometry_shader)}
     };
     {
         const D3D_SHADER_MACRO lit[] = {{"NV_PIXEL_LIGHTING", "1"}, {nullptr, nullptr}};
@@ -7707,8 +7844,10 @@ extern "C" int nv2a_gpu_compile(void)
  * dllexport still reaches the program's export table) and start it on the
  * discrete GPU; DXGI is asked for the high-performance adapter as well. */
 extern "C" {
+#ifdef _WIN32
 __declspec(dllexport) unsigned long NvOptimusEnablement = 1;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+#endif
 }
 
 static ComPtr<IDXGIAdapter1> high_performance_adapter()
@@ -7748,9 +7887,14 @@ extern "C" int nv2a_gpu_available(void)
     if (!attempted) {
         attempted = true;
         D3D_FEATURE_LEVEL level = {};
-        ComPtr<IDXGIAdapter1> adapter = high_performance_adapter();
         HRESULT result = E_FAIL;
         const char *renderer = std::getenv("RECOMP_RENDERER");
+        ComPtr<IDXGIAdapter1> adapter;
+#ifndef _WIN32
+        /* DXGI is DXVK's here: the Vulkan renderer picks its GPU without it. */
+        if (!renderer || _stricmp(renderer, "vulkan"))
+#endif
+            adapter = high_performance_adapter();
         /* RECOMP_RENDERER=d3d12 or vulkan: the renderer's own backend on
          * that (nv2a_gfx_d3d12.cpp; nv2a_gfx_vulkan.cpp, its shaders SPIR-V
          * from DXC), no Direct3D 11 device at all. Direct3D 11 if it fails. */
@@ -7771,6 +7915,7 @@ extern "C" int nv2a_gpu_available(void)
                 return 1;
             }
             std::fprintf(stderr, "[GPU] %s: unavailable, Direct3D 11\n", name);
+            if (!adapter) adapter = high_performance_adapter();
         }
         if (FAILED(result) && adapter)
             result = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,

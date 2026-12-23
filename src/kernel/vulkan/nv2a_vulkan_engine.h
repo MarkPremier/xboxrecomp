@@ -18,7 +18,11 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#ifdef _WIN32
 #include <wrl/client.h>
+#else
+#include "../nv2a_gpu_native.h"
+#endif
 
 namespace vkl {
 
@@ -117,6 +121,9 @@ public:
     void SavePipelineCache(size_t pipelines, bool now);
     Memory memory;
     bool custom_border = false, maintenance5 = false, d24s8 = false, a4r4g4b4 = false;
+    /* Pipelines put together from parts made earlier, quickly (the generic
+     * pixel shader's: nv2a_gfx_vulkan.cpp). RECOMP_VULKAN_PIPELINE_LIBRARY=0: not. */
+    bool pipeline_library = false;
     float max_anisotropy = 1.0f;
     /* For GPU timers: the queue's timestamp bits (0: none), and whether
      * pipeline statistics and resetting queries from the CPU are on. */

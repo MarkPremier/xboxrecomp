@@ -1,9 +1,17 @@
 /* HLSL to SPIR-V for the Vulkan backend (see the header), with Microsoft's
  * DXC: dxcompiler.dll beside the program (the Windows SDK's build of it has
- * no SPIR-V back end; the release on GitHub does). */
+ * no SPIR-V back end; the release on GitHub does). On Linux it is
+ * libdxcompiler.so, called in nv2a_vulkan_dxc_linux.cpp. */
 #include "nv2a_vulkan_shader.h"
+#include "../nv2a_shader_specialize.h"
+#ifdef _WIN32
 #include <d3d11shader.h>
+#endif
+#ifdef _WIN32
 #include <wrl/client.h>
+#else
+#include "../nv2a_gpu_native.h"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -14,7 +22,11 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
 #include "dxcapi.h"
+#else
+#include "nv2a_vulkan_dxc_linux.h"
+#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -145,6 +157,7 @@ bool finish_module(std::vector<uint32_t> &words, std::string &problem)
 
 /* ── DXC ────────────────────────────────────────────────────────────── */
 
+#ifdef _WIN32
 DxcCreateInstanceProc dxc_create()
 {
     static DxcCreateInstanceProc create;
@@ -165,6 +178,7 @@ DxcCreateInstanceProc dxc_create()
     });
     return create;
 }
+#endif
 
 std::wstring wide(const char *text)
 {
@@ -204,6 +218,7 @@ HRESULT compile_words(const void *source, size_t size, const char *name, const D
                       const char *entry, const char *profile, unsigned flags, std::vector<uint32_t> &words,
                       std::string &errors)
 {
+#ifdef _WIN32
     DxcCreateInstanceProc create = dxc_create();
     if (!create) { errors = "dxcompiler.dll not found"; return E_FAIL; }
     /* An instance per thread: the renderer compiles on several. */
@@ -212,6 +227,7 @@ HRESULT compile_words(const void *source, size_t size, const char *name, const D
         errors = "no DXC compiler";
         return E_FAIL;
     }
+#endif
     Shifts shifts;
     std::wstring target;
     if (!stage_shifts(profile, shifts, target)) { errors = std::string("profile ") + (profile ? profile : "?"); return E_INVALIDARG; }
@@ -249,6 +265,14 @@ HRESULT compile_words(const void *source, size_t size, const char *name, const D
         source = edited.data();
         size = edited.size();
     }
+    if (entry && !std::strcmp(entry, "ps_main") && nv2a_specialize::wanted(defines)) {
+        if (edited.empty()) edited.assign((const char *)source, size);
+        nv2a_specialize::combiners(edited, defines);
+        nv2a_specialize::texture_stages(edited);
+        source = edited.data();
+        size = edited.size();
+    }
+#ifdef _WIN32
     DxcBuffer buffer = {source, size, DXC_CP_UTF8};
     ComPtr<IDxcResult> result;
     if (FAILED(compiler->Compile(&buffer, pointers.data(), (UINT32)pointers.size(), nullptr, IID_PPV_ARGS(&result))) ||
@@ -267,6 +291,9 @@ HRESULT compile_words(const void *source, size_t size, const char *name, const D
     if (!object || object->GetBufferSize() % 4) { errors += "no SPIR-V out"; return E_FAIL; }
     words.assign((const uint32_t *)object->GetBufferPointer(),
                  (const uint32_t *)object->GetBufferPointer() + object->GetBufferSize() / 4);
+#else
+    if (!nv2a_dxc_compile(source, size, pointers.data(), (unsigned)pointers.size(), words, errors)) return E_FAIL;
+#endif
     std::string problem;
     if (!finish_module(words, problem)) {
         errors += problem;
@@ -279,7 +306,11 @@ HRESULT compile_words(const void *source, size_t size, const char *name, const D
 
 }  // namespace
 
+#ifdef _WIN32
 bool nv2a_vulkan_compiler_present() { return dxc_create() != nullptr; }
+#else
+bool nv2a_vulkan_compiler_present() { return nv2a_dxc_present(); }
+#endif
 
 HRESULT nv2a_vulkan_compile(const void *source, size_t size, const char *name, const D3D_SHADER_MACRO *defines,
                             const char *entry, const char *profile, unsigned flags, ID3DBlob **code, ID3DBlob **errors)
@@ -316,6 +347,7 @@ std::string nv2a_spirv_entry_name(const void *code, size_t size)
 
 /* ── RECOMP_SPIRV_CHECK ─────────────────────────────────────────────── */
 
+#ifdef _WIN32
 bool nv2a_vulkan_check_enabled()
 {
     static const bool on = [] {
@@ -387,3 +419,8 @@ void nv2a_vulkan_check(const void *source, size_t size, const char *name, const 
         std::fprintf(stderr, "[SPIRV-CHECK] %s %s (%s):%s\n", name ? name : "?", entry, profile, differences.c_str());
     summary();
 }
+#else   /* it compares with Direct3D's own compiler: Windows only */
+bool nv2a_vulkan_check_enabled() { return false; }
+void nv2a_vulkan_check(const void *, size_t, const char *, const D3D_SHADER_MACRO *, const char *, const char *,
+                       unsigned, ID3DBlob *) {}
+#endif

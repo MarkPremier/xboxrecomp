@@ -1,10 +1,10 @@
-/* Vulkan through vulkan-1.dll, loaded at run time (no import library): the
+/* Vulkan through vulkan-1.dll (libvulkan.so.1 on Linux), loaded at run time (no import library): the
  * functions the backend calls, as pointers in namespace vkl. */
 #pragma once
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
-#ifndef VK_USE_PLATFORM_WIN32_KHR
+#if defined(_WIN32) && !defined(VK_USE_PLATFORM_WIN32_KHR)
 #define VK_USE_PLATFORM_WIN32_KHR
 #endif
 #include <vulkan/vulkan.h>
@@ -16,6 +16,13 @@ namespace vkl {
     X(vkEnumerateInstanceVersion)             \
     X(vkEnumerateInstanceExtensionProperties) \
     X(vkEnumerateInstanceLayerProperties)
+
+/* The window's surface: SDL makes it on Linux. */
+#ifdef _WIN32
+#define VKL_INSTANCE_WINDOW(X) X(vkCreateWin32SurfaceKHR)
+#else
+#define VKL_INSTANCE_WINDOW(X)
+#endif
 
 #define VKL_INSTANCE(X)                             \
     X(vkDestroyInstance)                            \
@@ -31,7 +38,7 @@ namespace vkl {
     X(vkEnumerateDeviceExtensionProperties)         \
     X(vkCreateDevice)                               \
     X(vkGetDeviceProcAddr)                          \
-    X(vkCreateWin32SurfaceKHR)                      \
+    VKL_INSTANCE_WINDOW(X)                          \
     X(vkDestroySurfaceKHR)                          \
     X(vkGetPhysicalDeviceSurfaceSupportKHR)         \
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)    \
@@ -99,6 +106,13 @@ namespace vkl {
     X(vkCmdSetScissor)                       \
     X(vkCmdSetBlendConstants)                \
     X(vkCmdSetStencilReference)              \
+    X(vkCmdSetDepthTestEnable)               \
+    X(vkCmdSetDepthWriteEnable)              \
+    X(vkCmdSetDepthCompareOp)                \
+    X(vkCmdSetStencilTestEnable)             \
+    X(vkCmdSetStencilOp)                     \
+    X(vkCmdSetStencilCompareMask)            \
+    X(vkCmdSetStencilWriteMask)              \
     X(vkCmdDraw)                             \
     X(vkCmdDrawIndexed)                      \
     X(vkCreateQueryPool)                     \

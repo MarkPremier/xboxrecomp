@@ -262,6 +262,13 @@ public:
 
     virtual void set_input(VertexInput *input) = 0;   /* the vertex shader and its layout */
     virtual void set_shader(Stage stage, Shader *shader) = 0;   /* Geometry/Pixel/Compute; null unbinds */
+    /* The pixel shader that draws as any of the title's do, only slower (null:
+     * none for this draw). With pipelines made in the background, a draw whose
+     * own is not ready keeps the one made with this shader, if there is one,
+     * rather than being left out. */
+    virtual void set_stand_in(Shader *) {}
+    /* Whether the last draw was left out, its pipeline not made yet. */
+    virtual bool left_out() const { return false; }
     virtual void set_topology(Topology topology) = 0;
     virtual void set_blend(const BlendDesc &blend, const float factor[4] = nullptr) = 0;   /* null: 1,1,1,1 */
     virtual void set_raster(const RasterDesc &raster) = 0;
@@ -388,6 +395,8 @@ public:
     /* A string for the log: memory, objects, pipelines... */
     virtual void stats(char *text, size_t size) = 0;
     virtual bool lost() = 0;   /* the device was removed */
+    virtual uint32_t lost_code() { return 0; }   /* why, in the API's own number */
+    virtual void lose() = 0;   /* DIAG: as if the driver had been reset */
 };
 
 /* The backends. adapter: an IDXGIAdapter1 (null: the default). Null when the

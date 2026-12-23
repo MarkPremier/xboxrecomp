@@ -9,6 +9,13 @@ extern "C" {
 #endif
 
 int nv2a_gpu_available(void);
+/* The graphics device was lost (the driver stopped answering and was reset, or
+ * was updated): nothing more can be drawn. `handler` is told once, with why,
+ * on the thread that draws, and is expected to tell the player and end the
+ * program. nv2a_gpu_check_lost: whether it is, telling the handler; called at
+ * each flip and where a failed draw would end the program. */
+void nv2a_gpu_set_lost_handler(void (*handler)(const char *why));
+int nv2a_gpu_check_lost(void);
 int nv2a_gpu_compile(void);
 void nv2a_gpu_sync(void);
 void nv2a_gpu_wait(void);

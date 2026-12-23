@@ -17,6 +17,13 @@ if(WIN32)
     # Offline smoke test for the pure format layer (no D3D11 device needed).
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/d3d8_smoke
                      ${CMAKE_CURRENT_BINARY_DIR}/d3d8_smoke)
+elseif(XBOXRECOMP_GPU_NATIVE)
+    # A title drawn from its own pushbuffer (nv2a_gpu.cpp) calls none of this:
+    # the headers alone, so that OpenGL and libepoxy are not needed.
+    add_library(xbox_d3d8 INTERFACE)
+    target_link_libraries(xbox_d3d8 INTERFACE platform)
+    target_include_directories(xbox_d3d8 INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+    return()
 else()
     add_library(xbox_d3d8 STATIC
         d3d8_gl.c
