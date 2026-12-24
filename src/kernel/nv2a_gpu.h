@@ -40,9 +40,6 @@ void nv2a_gpu_set_render_scale(float scale);
  * registers (most specific first; D3D's c0, c[96], by default) and 2D draws
  * kept at 4:3. From the next flip; any thread. */
 void nv2a_gpu_set_wide_factor(float factor);
-/* With a wide factor, 3D draws keep their 4:3 view and fill the width by
- * losing some of their top and bottom (1), not see more at the sides (0). */
-void nv2a_gpu_set_wide_fill(int fill);
 void nv2a_gpu_set_projection_registers(const int *registers, int count);
 /* Draw `bgra` (width x height, B8G8R8A8) wherever the title binds a texture
  * whose bytes in guest memory hash (FNV-1a 64) to `hash`. Before the title
