@@ -688,6 +688,9 @@ its own D3D8LTCG. All by [@sp00nznet](https://github.com/sp00nznet).*
 - `RECOMP_PAD_SCRIPT` and `RECOMP_PAD_LIVE` drive a pad headless (#144)
 - Up to four pads (`RECOMP_USB_PADS`), stick steps in pad scripts, and a
   rumble transfer no longer ends a control request (#154)
+- A title whose XInput functions are replaced needs none of it:
+  `src/usb/native_pads.h` gives it the same four pads (host pads, scripts,
+  keyboard and mouse) as reports at the console's rate, without a bus
 
 **NV2A**
 

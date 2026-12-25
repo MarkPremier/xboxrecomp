@@ -353,6 +353,16 @@ void xbox_KbmSetRawMouse(int on)
     InterlockedExchange(&kbm_raw_mouse, on != 0);
 }
 
+/* The mouse as a stick moves it by the counts since the last poll, so its
+ * speed is the polls': one that polls more often than its settings were made
+ * for says over how many polls to gather counts. */
+static volatile LONG kbm_mouse_polls = 1;
+
+void xbox_KbmSetMousePolls(int polls)
+{
+    InterlockedExchange(&kbm_mouse_polls, polls < 1 ? 1 : polls);
+}
+
 /* A title's own presses (a menu pointer's click, say): `target` (a
  * RECOMP_KBM_MAP name) reads as held for `ms` from now. Any thread. */
 static volatile LONG kbm_pulse_until[KB_COUNT];
@@ -577,7 +587,17 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
      * With raw mouse look (xbox_KbmSetRawMouse) the title takes the deltas
      * itself and the stick is left to the keys. */
     dx = dy = 0;
-    if (!kbm_raw_mouse) xbox_FramebufferMouseDelta(&dx, &dy);
+    if (!kbm_raw_mouse) {
+        static int gathered_x, gathered_y;
+        static LONG polls;
+        if (++polls >= kbm_mouse_polls) {
+            polls = 0;
+            gathered_x = gathered_y = 0;
+            xbox_FramebufferMouseDelta(&gathered_x, &gathered_y);
+        }
+        dx = gathered_x;
+        dy = gathered_y;
+    }
     if (dx >  (int)maxdelta) dx =  (int)maxdelta;
     if (dx < -(int)maxdelta) dx = -(int)maxdelta;
     if (dy >  (int)maxdelta) dy =  (int)maxdelta;
