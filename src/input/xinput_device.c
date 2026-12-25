@@ -330,15 +330,17 @@ static int kbm_vk_name(const char *name)
  * targets it lists other keys while the title says it is in a menu
  * (xbox_KbmSetMenuMode) -- Escape as Back there and as Start in play, say. A
  * change waits until every key either set names for those targets is up, so
- * the Escape that opened a menu is not also its Back. */
+ * the Escape that opened a menu is not also its Back. Mode 2 is a menu that
+ * START closes and B does nothing in (a pause menu's first page): the keys for
+ * B press START there, as do START's own from either set. */
 static struct kbm_bind kbm_menu_binds[KB_COUNT];
 static int kbm_menu_listed[KB_COUNT];
 static volatile LONG kbm_menu_requested;
 static int kbm_menu_active;
 
-void xbox_KbmSetMenuMode(int on)
+void xbox_KbmSetMenuMode(int mode)
 {
-    InterlockedExchange(&kbm_menu_requested, on != 0);
+    InterlockedExchange(&kbm_menu_requested, mode == 2 ? 2 : mode != 0);
 }
 
 /* Raw mouse look: the title reads xbox_FramebufferMouseDelta itself (turning
@@ -478,12 +480,21 @@ int xbox_KbmInputDown(int code)
     return !kbm_capture && !kbm_menu_requested && !kbm_menu_active && kbm_input_down(code);
 }
 
+static BOOL kbm_any_down(const int *vk)
+{
+    return kbm_input_down(vk[0]) || kbm_input_down(vk[1]) || kbm_input_down(vk[2]);
+}
+
 static BOOL kbm_down(int target)
 {
     const int *vk = kbm_menu_active && kbm_menu_listed[target] ? kbm_menu_binds[target].vk : kbm_binds[target].vk;
     /* GetTickCount wraps at 32 bits; Linux's long is 64 bits. */
     if ((int32_t)(GetTickCount() - (DWORD)kbm_pulse_until[target]) < 0) return TRUE;
-    return kbm_input_down(vk[0]) || kbm_input_down(vk[1]) || kbm_input_down(vk[2]);
+    if (kbm_menu_active == 2 && kbm_menu_listed[KB_B]) {
+        if (target == KB_B) return FALSE;
+        if (target == KB_START && (kbm_any_down(kbm_menu_binds[KB_B].vk) || kbm_any_down(kbm_binds[KB_START].vk))) return TRUE;
+    }
+    return kbm_any_down(vk);
 }
 
 /* Into or out of the menu bindings, once their keys are all up. */
