@@ -34,6 +34,11 @@ cbuffer State : register(b0) {
  /* Temporal AA (nv2a_gpu_set_taa): xy the frame's jitter in clip units, z 1
     when previousConstants hold this draw's constants of the frame before. */
  float4 taa;
+ /* The shadow map's light: r/q = x-y/q, q the distance from it (y 0: not known). */
+ float4 shadowLight;
+ /* level_shadow: the place in the shadow map (s/q, t/q) and the distance from
+    the light (q), for a clip position's x, y and w. */
+ float4 levelShadow[3];
 };
 cbuffer Previous : register(b2) { float4 previousConstants[192]; };
 #ifndef NV_WINDOW_CLIP_MODE
@@ -88,6 +93,11 @@ Texture2D<float4> seeThroughW : register(t7);
 TextureCube cube3 : register(t7);
 #endif
 Texture3D volume3 : register(t11);
+/* The shadow limit (shadow_limit_map, nv2a_gpu.cpp): how deep, from the
+   light, the shadow of what is at a place in the shadow map goes -- to the
+   first of the level's surfaces beyond it, and its thickness more. */
+Texture2D<float> shadowLimit : register(t12);
+Texture2D<float> shadowMap : register(t13);   /* the shadow map itself, for level_shadow */
 SamplerState sampler0 : register(s0); SamplerState sampler1 : register(s1);
 SamplerState sampler2 : register(s2); SamplerState sampler3 : register(s3);
 struct Vertex {
@@ -138,7 +148,7 @@ float4 guest_multiply(float4 left,float4 right) {
 float3 guest_project(float4 coordinate) {
  return guest_multiply(float4(coordinate.xyz,0),(1/coordinate.w).xxxx).xyz;
 }
-/* Enhanced+ fades shadows that travel far enough downward to reach the
+/* Without the level's surfaces: fades shadows that travel far enough downward to reach the
    next floor. The full-strength range includes the height of a standing
    guard, so its torso and legs can both cast a solid floor shadow. */
 float2 balcony_shadow_gap(float3 projected) {
@@ -156,13 +166,13 @@ float2 balcony_shadow_gap(float3 projected) {
     projective coordinates together when interpolating across a face. */
  float a=dot(r.xyz,q.xyz)/dot(q.xyz,q.xyz);
  float b=a*q.w-r.w;
- if(!(a>65535 && a<65635 && b>5900 && b<7300))return 0;
+ if(!(a>65535 && b>0))return 0;
  float lightDepth=b/(a-projected.z);
  float2 distance=min(float2(3.1,3.65)/down,float2(3.9,4.5));
  if(!(lightDepth>distance.y+0.01))return 0;
  return b*distance/(lightDepth*(lightDepth-distance));
 }
-/* Enhanced+ again: whether the caster shadowing this point reaches down to
+/* The same: whether the caster shadowing this point reaches down to
    near the floor it is on -- a creature standing there, however tall (one
    taller than a guard had its upper body's shadow faded, see-through) --
    rather than standing on a floor above. From the shadowing texel (light
@@ -763,6 +773,39 @@ float2 gamecube_heat_offset(uint stage,float2 uv) {
 #ifdef NV_PIXEL_LIGHTING
 void pixel_lighting(inout Pixel pixel);
 #endif
+#ifndef NV_SHADOW_TOLERANCE
+#define NV_SHADOW_TOLERANCE 0.25
+#endif
+#ifdef NV_LEVEL_SHADOW
+/* The shadow on a level surface whose four textures leave no stage for the
+   shadow map (level_shadow_rows, nv2a_gpu.cpp): the compare the title's other
+   surfaces make in stage 3 (below), at the place found from the screen's.
+   1 lit, 0 shadowed. A surface turned from the light takes none, as in the
+   title's terrain programs: the camera and the light on different sides of
+   its plane, both at known places in the light's own measure (the light at
+   its origin). */
+float level_shadow(Pixel input) {
+ float4 at=float4(input.motionNow.xy,input.motionNow.w,1);
+ float3 place=float3(dot(levelShadow[0],at),dot(levelShadow[1],at),dot(levelShadow[2],at));
+ float3 across=ddx(place),down=ddy(place),normal=cross(across,down);
+ float3 camera=float3(levelShadow[0].w,levelShadow[1].w,levelShadow[2].w);
+ if(!(place.z>0) || dot(normal,camera-place)*dot(normal,-place)<=0)return 1;
+ float2 uv=place.xy/place.z;
+ if(any(uv<=0) || any(uv>=1))return 1;
+ float left=shadowLight.y/place.z,depth=shadowLight.x-left;
+ float reference=min(depth+max(NV_SHADOW_TOLERANCE*left*left/shadowLight.y,0.012),65534.5);
+ float2 size,limitSize;
+ shadowMap.GetDimensions(size.x,size.y); shadowLimit.GetDimensions(limitSize.x,limitSize.y);
+ float2 first=floor(uv*size-0.5),blend=frac(uv*size-0.5);
+ float4 lit;
+ [unroll]for(uint corner=0;corner<4;corner++) {
+  float2 texel=clamp(first+float2(corner&1,corner>>1),0,size-1);
+  lit[corner]=shadowMap.Load(int3(texel,0))*65535>reference ||
+              depth>shadowLimit.Load(int3(texel*limitSize/size,0))*65535?1:0;
+ }
+ return lerp(lerp(lit.x,lit.y,blend.x),lerp(lit.z,lit.w,blend.x),blend.y);
+}
+#endif
 PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
 #ifdef NV_PIXEL_LIGHTING
  pixel_lighting(input);
@@ -879,21 +922,35 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    float3 uvw=guest_project(coordinate);
    float2 uv=uvw.xy;
    if(textureInfo[stage].z!=0)uv/=textureInfo[stage].xy;
+   /* 262144: a level surface (level_shadow_placed, nv2a_gpu.cpp). Its own
+    * coordinate is no place in the map on a face partly turned from the
+    * light, but its q is the true one's share turned to it. */
+   float facing=1;
+   if((textureFlags&262144) && stage==3) {
+    float4 at=float4(input.motionNow.xy,input.motionNow.w,1);
+    float3 place=float3(dot(levelShadow[0],at),dot(levelShadow[1],at),dot(levelShadow[2],at));
+    facing=place.z>0?saturate(coordinate.w/place.z):0;
+    if(facing>0) {
+     uv=place.xy/place.z;
+     uvw.z=shadowLight.x-shadowLight.y/place.z;
+    }
+   }
    float maxDepth=(textureFlags&128)?16777215.0:65535.0;
    float reference=clamp(uvw.z,0,maxDepth);   /* stored OP reference, as xemu does */
    uint func=(textureFlags>>8)&7;
    /* An exact (float) map resolves depth to float noise: where a body lies
     * on the ground the two meet within it, and the shadow broke up in
-    * blotches. A twentieth of a 16-bit step counts as touching -- in shadow
-    * -- for GREATER/GEQUAL (lit while the stored depth is beyond the
-    * reference; Turok's). */
-   /* NV_SHADOW_TOLERANCE (RECOMP_SHADOW_TOLERANCE, in 16-bit steps; a
-    * diagnostic): how far a surface may lie behind the stored caster and
-    * still count as touching it. */
-#ifndef NV_SHADOW_TOLERANCE
-#define NV_SHADOW_TOLERANCE 0.05
-#endif
-   if((textureFlags&4096) && (func==4 || func==6))reference+=NV_SHADOW_TOLERANCE;
+    * blotches. A little counts as touching -- in shadow -- for
+    * GREATER/GEQUAL (lit while the stored depth is beyond the reference;
+    * Turok's): NV_SHADOW_TOLERANCE of the light's units
+    * (RECOMP_SHADOW_TOLERANCE, a diagnostic), or a few of the map's own
+    * float steps where those are more. A light that is not known: a
+    * twentieth of a 16-bit step, which was several units under a far light
+    * -- surfaces that far above a creature took its shadow. */
+   if((textureFlags&4096) && (func==4 || func==6)) {
+    float left=shadowLight.x-uvw.z;   /* y/q */
+    reference+=shadowLight.y>0 && left>0?max(NV_SHADOW_TOLERANCE*left*left/shadowLight.y,0.012):0.05;
+   }
    /* At or near the end of the light's depth range (the sky, a distant
     * backdrop) the reference clamps to the map's maximum, which is also what
     * a texel no caster reached holds, so GREATER failed and the far sky
@@ -928,9 +985,24 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
               func==4?depth>reference:func==5?depth!=reference:func==6?depth>=reference:func==7)?1:0;
     if(gap.y>gap.x)lit[tap]=max(lit[tap],smoothstep(gap.x,gap.y,uvw.z-depth));
    }
+   if(textureFlags&131072) {
+    /* Each of the four texels against the limit of its own block. */
+    float2 limitSize;
+    shadowLimit.GetDimensions(limitSize.x,limitSize.y);
+    float2 first=floor(uv*size-0.5);
+    bool ended=false;
+    [unroll]for(uint corner=0;corner<4;corner++) {
+     float2 texel=clamp(first+float2(corner==1||corner==2,corner<2),0,size-1);
+     if(lit[corner]<1 && uvw.z>shadowLimit.Load(int3(texel*limitSize/size,0))*maxDepth) {lit[corner]=1;ended=true;}
+    }
+#ifdef NV_SHADOW_LIMIT_SHOW
+    if(ended)discard;
+#endif
+   }
    float2 blend=frac(uv*size-0.5);   /* gather order: x (0,1) y (1,1) z (1,0) w (0,0) */
    if(!all(isfinite(blend)))blend=0;   /* q == 0 with a nonzero s or t */
    value=lerp(lerp(lit.w,lit.z,blend.x),lerp(lit.x,lit.y,blend.x),blend.y);
+   value=lerp(1,value,facing);
   }
   else if(mode==2) {
    float3 uvw=guest_project(coordinate);
@@ -978,6 +1050,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
   store(registers,COMBINER_STAGES[stage].z,false,rgbAB,rgbCD,rgbSum);
   store(registers,COMBINER_STAGES[stage].w,true,alphaAB,alphaCD,alphaSum);
  }
+#ifdef NV_LEVEL_SHADOW
+ registers[12].rgb*=0.5+0.5*level_shadow(input);   /* half the light, as the title's own */
+#endif
  registers[1]=factors[16];registers[2]=factors[17];
  float4 specular=registers[5],temporary=registers[12];
  if(NV_FINAL1&0x40)specular=1-specular;

@@ -1243,6 +1243,290 @@ static void test_gpu(void)
     nv2a_gpu_invalidate();
 }
 
+/* Enhanced shadows end at the level's own surfaces. A light straight above,
+ * a creature at height 2 over a floor at 0, another floor at -8 below it and
+ * a ceiling at 10. The light's s, t, r and q for a point of the world are
+ * c144..c147, as in the title's terrain programs. */
+static float shadow_light[4][4];
+
+static void shadow_light_at(float height, float near_plane, float far_plane)
+{
+    double a = 65535.0 * far_plane / (far_plane - near_plane), zoom = 10.0 * height;
+    memset(shadow_light, 0, sizeof shadow_light);
+    shadow_light[0][0] = shadow_light[1][2] = (float)zoom;
+    shadow_light[0][1] = shadow_light[1][1] = -1024;
+    shadow_light[0][3] = shadow_light[1][3] = (float)(1024.0 * height - 4 * zoom);
+    shadow_light[2][1] = (float)-a; shadow_light[2][3] = (float)(a * height - a * near_plane);
+    shadow_light[3][1] = -1; shadow_light[3][3] = height;
+}
+
+static void shadow_place(float x, float y, float z, float out[4])
+{
+    int row;
+    for (row = 0; row < 4; row++)
+        out[row] = shadow_light[row][0] * x + shadow_light[row][1] * y + shadow_light[row][2] * z + shadow_light[row][3];
+}
+
+static void shadow_cast(uint8_t *map)
+{
+    Nv2aGpuDraw state = {0};
+    Nv2aGpuVertex vertices[6] = {0};
+    static const float corners[6][2] = {{3,3},{5,3},{3,5},{3,5},{5,3},{5,5}};
+    uint32_t vertex;
+    state.depth = map; state.width = state.height = state.clip_width = state.clip_height = 2048;
+    state.depth_pitch = state.pitch = 4096; state.bytes_per_pixel = 2;
+    state.depth_format = 1; state.depth_enable = state.depth_mask = 1; state.depth_function = 0x207;
+    for (vertex = 0; vertex < 6; vertex++) {
+        float place[4];
+        shadow_place(corners[vertex][0], 2, corners[vertex][1], place);
+        vertices[vertex].position[0] = place[0] / place[3];
+        vertices[vertex].position[1] = place[1] / place[3];
+        vertices[vertex].position[2] = place[2] / place[3];
+        vertices[vertex].position[3] = 1;
+    }
+    check("shadow map draw accepted", nv2a_gpu_draw(&state, vertices, 6));
+}
+
+/* The colour of a surface at a place in the world: white lit, black in shadow. */
+static uint32_t shadow_receive(uint8_t *map, uint32_t stage, float x, float y, float z)
+{
+    static uint32_t color[64];
+    uint32_t valid[136] = {15,15,15};
+    uint32_t program[136][4] = {
+        {0, (3u << 21) | 0x1Bu, (2u << 26) | (0x1Bu << 2), (3u << 28) | 0xF800u},
+        {0, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, 0xF800u | (3u << 3)},
+        {0, (1u << 21) | ((9u + stage) << 9) | 0x1Bu, 2u << 26, 0xF800u | ((9u + stage) << 3) | 1u}
+    };
+    float constants[192][4] = {{0}};
+    Nv2aGpuDraw state = {0};
+    Nv2aGpuVertex vertices[3] = {0};
+    Nv2aGpuTexture *texture = &state.textures[stage];
+    uint32_t vertex, component;
+    memcpy(constants[144], shadow_light, sizeof shadow_light);
+    state.color = (uint8_t *)color; state.width = state.height = state.clip_width = state.clip_height = 8;
+    state.pitch = 32; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
+    state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
+    state.attribute_mask = (1u << 0) | (1u << 3) | (1u << (9 + stage));
+    state.stage_program = 2u << (stage * 5);
+    state.combiners.control = 1;
+    state.combiners.rgb_input[0] = ((8u + stage) << 24) | 0x00040000u; state.combiners.alpha_input[0] = 0x00002014;
+    state.combiners.rgb_output[0] = state.combiners.alpha_output[0] = 0xC00;
+    state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
+    texture->source = map; texture->source_bytes = 4096 * 2048; texture->width = texture->height = 2048;
+    texture->pitch = 4096; texture->format = 0x30; texture->linear = 1; texture->address_u = texture->address_v = texture->address_w = 3;
+    texture->filter = 0x02022000; texture->shadow = 1; texture->shadow_func = 4;
+    for (vertex = 0; vertex < 3; vertex++) {
+        vertices[vertex].attributes[0][3] = 1;
+        for (component = 0; component < 4; component++) vertices[vertex].attributes[3][component] = 1;
+        shadow_place(x, y, z, vertices[vertex].attributes[9 + stage]);
+    }
+    vertices[1].attributes[0][0] = 16; vertices[2].attributes[0][1] = 16;
+    check("shadow receiver accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
+    return color[3 * 8 + 3];
+}
+
+/* The same for a surface whose four textures leave no stage for the shadow
+ * map (a shiny floor: two for the shine, the light map in stage 3): the
+ * renderer finds the place in the map from the screen's. A camera above or
+ * below, not square to the surface, sees the place at pixel 3, 3. */
+static uint32_t shadow_shiny(float x, float y, float z, int from_below)
+{
+    static uint32_t color[64], depth[64], white[16];
+    static const float corners[3][2] = {{-60,-60}, {60,-60}, {0,80}};
+    const float along = 20, view[3][3] = {{4, 0.5f, 0.3f}, {0.2f, 1.0f, 4}, {0.1f, from_below ? 1.0f : -1.0f, 0.05f}};
+    uint32_t valid[136] = {15,15,15};
+    uint32_t program[136][4] = {
+        {0, (1u << 21) | (96u << 13) | 0x1Bu, 3u << 26, 0xF800u | (4u << 3)},   /* reads the projection, as the title's do */
+        {0, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, 0xF800u | (3u << 3)},
+        {0, (3u << 21) | 0x1Bu, (2u << 26) | (0x1Bu << 2), (3u << 28) | 0xF800u | 1u}
+    };
+    float constants[192][4] = {{0}};
+    const float place[3] = {x, y, z}, middle[3] = {-along / 8, along / 8, along};
+    Nv2aGpuDraw state = {0};
+    Nv2aGpuVertex vertices[3] = {0};
+    uint32_t vertex, stage, row, axis;
+    for (row = 0; row < 3; row++) {
+        float *to = constants[row == 2 ? 99 : 96 + row];
+        to[3] = middle[row];
+        for (axis = 0; axis < 3; axis++) { to[axis] = view[row][axis]; to[3] -= view[row][axis] * place[axis]; }
+        constants[100 + row][row] = 1;
+    }
+    constants[58][0] = 4; constants[58][1] = -4; constants[59][0] = constants[59][1] = 4;
+    memset(white, 0xFF, sizeof white); memset(depth, 0xFF, sizeof depth); memset(color, 0, sizeof color);
+    state.color = (uint8_t *)color; state.depth = (uint8_t *)depth; state.depth_pitch = 32; state.depth_format = 2;
+    state.depth_enable = state.depth_mask = 1; state.depth_function = 0x207;
+    state.width = state.height = state.clip_width = state.clip_height = 8;
+    state.pitch = 32; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
+    state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
+    state.attribute_mask = (1u << 0) | (1u << 3);
+    state.stage_program = 0x8421;
+    state.combiners.control = 2;
+    state.combiners.rgb_input[0] = 0xCB204420; state.combiners.rgb_output[0] = 0xD00;   /* r1 = t3 + (2 v0 - 1) */
+    state.combiners.rgb_input[1] = 0xCD200000; state.combiners.rgb_output[1] = 0x0C0;
+    state.combiners.alpha_input[1] = 0x00002014; state.combiners.alpha_output[1] = 0xC00;
+    state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
+    for (stage = 0; stage < 4; stage++) {
+        Nv2aGpuTexture *texture = &state.textures[stage];
+        texture->decode = gpu_decode; texture->decode_context = white; texture->source = (uint8_t *)white; texture->source_bytes = sizeof white; texture->width = texture->height = 4;
+        texture->pitch = 16; texture->format = 0x12; texture->linear = 1; texture->filter = 0x02022000;
+        texture->address_u = texture->address_v = texture->address_w = 3;
+    }
+    for (vertex = 0; vertex < 3; vertex++) {
+        float at[3] = {x + corners[vertex][0], y, z + corners[vertex][1]}, seen[3];
+        for (row = 0; row < 3; row++) {
+            const float *from = constants[row == 2 ? 99 : 96 + row];
+            seen[row] = from[0] * at[0] + from[1] * at[1] + from[2] * at[2] + from[3];
+        }
+        /* The program doubles its input, all but w. */
+        vertices[vertex].attributes[0][0] = (4 * seen[0] / seen[2] + 4) / 2;
+        vertices[vertex].attributes[0][1] = (4 - 4 * seen[1] / seen[2]) / 2;
+        vertices[vertex].attributes[0][3] = seen[2];
+        vertices[vertex].attributes[3][0] = vertices[vertex].attributes[3][1] = vertices[vertex].attributes[3][2] = 0.5f;
+        vertices[vertex].attributes[3][3] = 1;
+    }
+    check("shiny surface accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
+    return color[3 * 8 + 3];
+}
+
+/* A face with the shadow map in stage 3 and one corner at `from`, seen at a
+ * place `share` of the way from its far side to that corner. The far side's
+ * two corners are turned from the light where asked: the title's programs
+ * give those a place in the map of 0, 0, 0, 0. */
+static uint32_t shadow_face(uint8_t *map, const float from[3], const float at[3], float share, int turned)
+{
+    static uint32_t color[64], depth[64];
+    const float view[3][3] = {{4, 0.5f, 0.3f}, {0.2f, 1.0f, 4}, {0.1f, -1.0f, 0.05f}}, middle[3] = {-2.5f, 2.5f, 20};
+    const float beyond = share / (1 - share);
+    uint32_t valid[136] = {15,15,15,15};
+    uint32_t program[136][4] = {
+        {0, (1u << 21) | (96u << 13) | 0x1Bu, 3u << 26, 0xF800u | (4u << 3)},
+        {0, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, 0xF800u | (3u << 3)},
+        {0, (1u << 21) | (12u << 9) | 0x1Bu, 2u << 26, 0xF800u | (12u << 3)},
+        {0, (3u << 21) | 0x1Bu, (2u << 26) | (0x1Bu << 2), (3u << 28) | 0xF800u | 1u}
+    };
+    float constants[192][4] = {{0}};
+    Nv2aGpuDraw state = {0};
+    Nv2aGpuVertex vertices[3] = {0};
+    Nv2aGpuTexture *texture = &state.textures[3];
+    uint32_t vertex, row, axis;
+    for (row = 0; row < 3; row++) {
+        float *to = constants[row == 2 ? 99 : 96 + row];
+        to[3] = middle[row];
+        for (axis = 0; axis < 3; axis++) { to[axis] = view[row][axis]; to[3] -= view[row][axis] * at[axis]; }
+        constants[100 + row][row] = 1;
+    }
+    constants[58][0] = 4; constants[58][1] = -4; constants[59][0] = constants[59][1] = 4;
+    memcpy(constants[144], shadow_light, sizeof shadow_light);
+    memset(depth, 0xFF, sizeof depth); memset(color, 0, sizeof color);
+    state.color = (uint8_t *)color; state.depth = (uint8_t *)depth; state.depth_pitch = 32; state.depth_format = 2;
+    state.depth_enable = state.depth_mask = 1; state.depth_function = 0x207;
+    state.width = state.height = state.clip_width = state.clip_height = 8;
+    state.pitch = 32; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
+    state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
+    state.attribute_mask = (1u << 0) | (1u << 3) | (1u << 12);
+    state.stage_program = 2u << 15;
+    state.combiners.control = 1;
+    state.combiners.rgb_input[0] = (11u << 24) | 0x00040000u; state.combiners.alpha_input[0] = 0x00002014;
+    state.combiners.rgb_output[0] = state.combiners.alpha_output[0] = 0xC00;
+    state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
+    texture->source = map; texture->source_bytes = 4096 * 2048; texture->width = texture->height = 2048;
+    texture->pitch = 4096; texture->format = 0x30; texture->linear = 1; texture->address_u = texture->address_v = texture->address_w = 3;
+    texture->filter = 0x02022000; texture->shadow = 1; texture->shadow_func = 4;
+    for (vertex = 0; vertex < 3; vertex++) {
+        float corner[3], seen[3];
+        memcpy(corner, from, sizeof corner);
+        if (vertex) {
+            for (axis = 0; axis < 3; axis++) corner[axis] = at[axis] + beyond * (at[axis] - from[axis]);
+            corner[2] += vertex == 1 ? -30 : 30;
+        }
+        for (row = 0; row < 3; row++) {
+            const float *by = constants[row == 2 ? 99 : 96 + row];
+            seen[row] = by[0] * corner[0] + by[1] * corner[1] + by[2] * corner[2] + by[3];
+        }
+        vertices[vertex].attributes[0][0] = 4 * seen[0] / seen[2] + 4;
+        vertices[vertex].attributes[0][1] = 4 - 4 * seen[1] / seen[2];
+        vertices[vertex].attributes[0][3] = seen[2];
+        for (axis = 0; axis < 4; axis++) vertices[vertex].attributes[3][axis] = 1;
+        if (!vertex || !turned) shadow_place(corner[0], corner[1], corner[2], vertices[vertex].attributes[12]);
+    }
+    check("face accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
+    return color[3 * 8 + 3];
+}
+
+static int near_grey(uint32_t color, uint32_t grey)
+{
+    int shift;
+    for (shift = 0; shift < 24; shift += 8)
+        if (abs((int)((color >> shift) & 255) - (int)grey) > 2) return 0;
+    return 1;
+}
+
+static void test_gpu_shadow_level(float height, float near_plane)
+{
+    static const float heights[3] = {10, 0, -8};
+    static const float corners[6][2] = {{-10,-10},{18,-10},{-10,18},{-10,18},{18,-10},{18,18}};
+    const uint32_t lit = 0xFFFFFFFF, dark = 0xFF000000;
+    float level[18][3];
+    uint32_t vertex;
+    uint8_t *map = malloc(4096 * 2048);
+    if (!map) { check("shadow map memory", 0); return; }
+    shadow_light_at(height, near_plane, height + 400);
+    memset(map, 0xFF, 4096 * 2048);
+    for (vertex = 0; vertex < 18; vertex++) {
+        level[vertex][0] = corners[vertex % 6][0]; level[vertex][1] = heights[vertex / 6]; level[vertex][2] = corners[vertex % 6][1];
+    }
+    nv2a_gpu_set_shadow_mode(1);
+    shadow_cast(map);
+    shadow_receive(map, 3, 4, 0, 4);   /* known as a shadow map from here: float depth */
+    shadow_cast(map);
+    check_color("shadow on the floor under its caster", shadow_receive(map, 3, 4, 0, 4), dark);
+    check_color("no shadow beside it", shadow_receive(map, 3, 7, 0, 4), lit);
+    check_color("nor on what is a little above it", shadow_receive(map, 3, 4, 5, 4), lit);
+    check_color("without the level, the shadow goes on through the floor", shadow_receive(map, 3, 4, -8, 4), dark);
+    nv2a_gpu_set_shadow_level(level[0], 18);
+    check_color("with the level, still a shadow on the floor under its caster", shadow_receive(map, 3, 4, 0, 4), dark);
+    check_color("and at the shadow's edge", shadow_receive(map, 3, 4.9f, 0, 4.9f), dark);
+    check_color("and none on the floor below", shadow_receive(map, 3, 4, -8, 4), lit);
+    check_color("nor on the ceiling above", shadow_receive(map, 3, 4, 10, 4), lit);
+    check_color("a placed thing on the floor below is lit too", shadow_receive(map, 2, 4, -7, 4), lit);
+    check_color("a placed thing under the caster is not", shadow_receive(map, 2, 4, 0.5f, 4), dark);
+    {
+        /* A shiny surface has the other's shadow at half the light, all over. */
+        static const float floors[4] = {0, -8, 10, 0.5f};
+        int step, wrong = 0, shaded = 0;
+        for (step = 0; step < 120; step++) {
+            float x = 2.05f + 0.31f * (step % 13), z = 2.1f + 0.29f * (step / 4 % 12), y = floors[step % 4];
+            uint32_t other = shadow_receive(map, 3, x, y, z), shiny = shadow_shiny(x, y, z, 0);
+            if (other != lit && other != dark) continue;   /* on its edge */
+            shaded += other == dark;
+            if (!near_grey(shiny, other == dark ? 128 : 255) && ++wrong < 4)
+                printf("  shiny at %g %g %g: %08X, other %08X\n", x, y, z, shiny, other);
+        }
+        check("a shiny surface takes the same shadows", !wrong && shaded >= 10);
+        check("half the light in it", near_grey(shadow_shiny(4, 0, 4, 0), 128));
+        check("none on one turned from the light", near_grey(shadow_shiny(4, 0, 4, 1), 255));
+        nv2a_gpu_set_shadow_mode(0);
+        check("nor with the console's shadows", near_grey(shadow_shiny(4, 0, 4, 0), 255));
+        nv2a_gpu_set_shadow_mode(1);
+    }
+    {
+        /* A face partly turned from the light. The place of what is left of
+         * its map coordinates is always the lit corner's: a shadow there was
+         * drawn out along the face, one elsewhere on it was lost. */
+        static const float in_shadow[3] = {4, 0, 4}, beside[3] = {14, 0, 4}, away[3] = {-6, 0, 4};
+        check("a face turned to the light has no shadow beside the caster's", near_grey(shadow_face(map, in_shadow, beside, 0.8f, 0), 255));
+        check("and its shadow in place", near_grey(shadow_face(map, away, in_shadow, 0.8f, 0), 0));
+        check("a face partly turned away does not draw its shadow out", near_grey(shadow_face(map, in_shadow, beside, 0.8f, 1), 255));
+        check("nor where little of it is turned to the light", near_grey(shadow_face(map, in_shadow, beside, 0.2f, 1), 255));
+        check("and has it in place, fading as it turns", near_grey(shadow_face(map, away, in_shadow, 0.8f, 1), 51));
+        check("gone where it is turned away", near_grey(shadow_face(map, away, in_shadow, 0.02f, 1), 250));
+    }
+    nv2a_gpu_set_shadow_level(NULL, 0);
+    check_color("a level taken away", shadow_receive(map, 3, 4, -8, 4), dark);
+    nv2a_gpu_set_shadow_mode(1);
+    nv2a_gpu_invalidate();
+}
+
 int main(void)
 {
     TestVertex *vertices;
@@ -1291,6 +1575,9 @@ int main(void)
     test_gpu();
     test_gpu_depth_minimal();
     test_gpu_scissor_coverage();
+    test_gpu_shadow_level(100, 0.1f);
+    test_gpu_shadow_level(1005, 0.1f);    /* the title's farthest light seen */
+    test_gpu_shadow_level(1005, 251);
     _putenv_s("RECOMP_FB_DUMP", "");
     _putenv_s("RECOMP_TEX_DUMP", "");
     _putenv_s("RECOMP_RASTER_TEST", "");

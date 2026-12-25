@@ -182,7 +182,7 @@ public:
 
     /* Unbound slots: t0-3 2D, t4-7 cube, t8-11 3D (as the renderer's shaders
      * declare them); a 64 KB buffer of zeros for unbound constants. */
-    VkImageView null_views[12] = {};
+    VkImageView null_views[14] = {};
     VkBuffer zero_buffer = VK_NULL_HANDLE;
     VkSampler default_sampler = VK_NULL_HANDLE;
 

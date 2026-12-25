@@ -12,7 +12,7 @@
  * used are made ahead (nv2a_gfx_pipelines.h). Resource states are
  * tracked per resource and changed by barriers before the work that needs
  * them. One root signature serves every draw: vertex b0-b2, pixel b0-b2 and
- * geometry b0 as root constant buffers, the pixel shader's t0-t11 and s0-s3
+ * geometry b0 as root constant buffers, the pixel shader's t0-t13 and s0-s3
  * as tables; compute has b0-b1 and u0 at the root. */
 #include "nv2a_gfx_d3d12.h"
 #include "nv2a_gfx_pipelines.h"
@@ -428,7 +428,7 @@ public:
 
     void set_textures(uint32_t first, uint32_t count, Texture *const *textures) override
     {
-        for (uint32_t i = 0; i < count && first + i < 12; i++) {
+        for (uint32_t i = 0; i < count && first + i < kTextureSlots; i++) {
             D12Texture *texture = textures && textures[i] ? of(textures[i]) : nullptr;
             if (texture && bound_as_target(texture)) texture = nullptr;   /* a target now: not readable */
             if (textures_[first + i].get() != texture) { textures_[first + i] = texture; views_dirty_ = true; }
@@ -1345,23 +1345,23 @@ private:
             samplers_dirty_ = false;
         }
         if (views_dirty_) {
-            uint64_t ids[12];
-            for (int i = 0; i < 12; i++) ids[i] = textures_[i] ? textures_[i]->id : 0;
+            uint64_t ids[kTextureSlots];
+            for (uint32_t i = 0; i < kTextureSlots; i++) ids[i] = textures_[i] ? textures_[i]->id : 0;
             uint64_t hash = d12::HashBytes(ids, sizeof ids);
             auto found = view_tables_.find(hash);
             if (found != view_tables_.end()) view_table_ = found->second;
             else {
                 counts.view_tables++;
-                uint32_t at = engine_.AllocateViews(12);   /* may begin a new list, which forgets the tables */
-                D3D12_CPU_DESCRIPTOR_HANDLE sources[12];
-                UINT ones[12];
-                for (int i = 0; i < 12; i++) {
+                uint32_t at = engine_.AllocateViews(kTextureSlots);   /* may begin a new list, which forgets the tables */
+                D3D12_CPU_DESCRIPTOR_HANDLE sources[kTextureSlots];
+                UINT ones[kTextureSlots];
+                for (uint32_t i = 0; i < kTextureSlots; i++) {
                     sources[i] = textures_[i] && textures_[i]->srv.ptr ? textures_[i]->srv : engine_.null_views[i];
                     ones[i] = 1;
                 }
                 D3D12_CPU_DESCRIPTOR_HANDLE target = engine_.ViewCpu(at);
-                UINT twelve = 12;
-                engine_.device()->CopyDescriptors(1, &target, &twelve, 12, sources, ones, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                UINT all = kTextureSlots;
+                engine_.device()->CopyDescriptors(1, &target, &all, kTextureSlots, sources, ones, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 view_table_ = engine_.ViewGpu(at);
                 view_tables_[hash] = view_table_;
             }
@@ -1453,7 +1453,7 @@ private:
     uint64_t blend_hash_ = hash_of(blend_key_), raster_hash_ = hash_of(raster_key_), depth_hash_ = hash_of(depth_key_);
     float blend_factor_[4] = {1, 1, 1, 1};
     uint32_t stencil_ref_ = 0;
-    Ref<D12Texture> textures_[12];
+    Ref<D12Texture> textures_[kTextureSlots];
     Ref<D12Sampler> samplers_[4];
     ConstantSlot vertex_constants_[3], pixel_constants_[3], geometry_constants_[1], compute_constants_[2];
     Ref<D12Buffer> vertex_buffer_, index_buffer_, storage_;
@@ -1879,8 +1879,8 @@ private:
     bool make_root_signatures()
     {
         /* Graphics: vertex b0-b2, pixel b0-b2, geometry b0 as root constant
-         * buffers; the pixel shader's t0-t11 and s0-s3 as tables. */
-        D3D12_DESCRIPTOR_RANGE views = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 12, 0, 0, 0};
+         * buffers; the pixel shader's t0-t13 and s0-s3 as tables. */
+        D3D12_DESCRIPTOR_RANGE views = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kTextureSlots, 0, 0, 0};
         D3D12_DESCRIPTOR_RANGE samplers = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 4, 0, 0, 0};
         D3D12_ROOT_PARAMETER parameters[9] = {};
         const D3D12_SHADER_VISIBILITY stages[] = {D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_VERTEX,

@@ -945,6 +945,7 @@ bool Engine::CreateNullResources()
         VkImageView made;
         if (vkCreateImageView(device, &view, nullptr, &made) != VK_SUCCESS) return false;
         for (int slot = kind * 4; slot < kind * 4 + 4; slot++) null_views[slot] = made;
+        if (kind == 0) null_views[12] = null_views[13] = made;
     }
     VkSamplerCreateInfo sampler = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sampler.magFilter = sampler.minFilter = VK_FILTER_LINEAR;

@@ -11,8 +11,8 @@
  * last use and issued before the next command that needs it. Draws go in
  * dynamic rendering instances, begun when the targets change and ended before
  * any copy, clear of something else, dispatch or barrier. Descriptors are
- * pushed (one set: vertex b0-b2, pixel b0-b2, geometry b0 at 0-6, t0-t11 at
- * 7-18, s0-s3 at 19-22; compute b0-b1 at 0-1, u0 at 2). Pipelines are cached
+ * pushed (one set: vertex b0-b2, pixel b0-b2, geometry b0 at 0-6, t0-t13 at
+ * 7-20, s0-s3 at 21-24; compute b0-b1 at 0-1, u0 at 2). Pipelines are cached
  * by key and made on worker threads while the renderer asks for that. */
 #include "nv2a_gfx_vulkan.h"
 #include "nv2a_gfx_pipelines.h"
@@ -476,7 +476,7 @@ public:
 
     void set_textures(uint32_t first, uint32_t count, gfx::Texture *const *textures) override
     {
-        for (uint32_t i = 0; i < count && first + i < 12; i++) {
+        for (uint32_t i = 0; i < count && first + i < gfx::kTextureSlots; i++) {
             VTexture *texture = textures && textures[i] ? of(textures[i]) : nullptr;
             if (textures_[first + i].get() == texture) continue;
             if (texture && bound_as_target(texture)) texture = nullptr;   /* a target now: not readable */
@@ -1610,7 +1610,7 @@ private:
         buffers[6] = constants_info(geometry_constants_[0]);
         bool changed = !pushed_valid_ || views_dirty_ || samplers_dirty_;
         if (views_dirty_) {
-            for (int i = 0; i < 12; i++) {
+            for (uint32_t i = 0; i < gfx::kTextureSlots; i++) {
                 VTexture *t = textures_[i].get();
                 images_[i] = {VK_NULL_HANDLE, t && t->srv ? t->srv : engine_.null_views[i], VK_IMAGE_LAYOUT_GENERAL};
             }
@@ -1632,10 +1632,10 @@ private:
         writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         writes[0].pBufferInfo = buffers;
         writes[1].dstBinding = 7;
-        writes[1].descriptorCount = 12;
+        writes[1].descriptorCount = gfx::kTextureSlots;
         writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         writes[1].pImageInfo = images_;
-        writes[2].dstBinding = 19;
+        writes[2].dstBinding = 7 + gfx::kTextureSlots;
         writes[2].descriptorCount = 4;
         writes[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
         writes[2].pImageInfo = sampler_infos_;
@@ -1765,7 +1765,7 @@ private:
     uint64_t blend_hash_ = hash_of(blend_key_), raster_hash_ = hash_of(raster_key_), depth_hash_ = hash_of(depth_key_);
     float blend_factor_[4] = {1, 1, 1, 1};
     uint32_t stencil_ref_ = 0;
-    gfx::Ref<VTexture> textures_[12];
+    gfx::Ref<VTexture> textures_[gfx::kTextureSlots];
     gfx::Ref<VSampler> samplers_[4];
     ConstantSlot vertex_constants_[3], pixel_constants_[3], geometry_constants_[1], compute_constants_[2];
     gfx::Ref<VBuffer> vertex_buffer_, index_buffer_, storage_;
@@ -1785,7 +1785,7 @@ private:
     bool pipeline_dirty_ = true;
     VkPipeline current_pipeline_ = VK_NULL_HANDLE;
     bool views_dirty_ = true, samplers_dirty_ = true, pushed_valid_ = false;
-    VkDescriptorImageInfo images_[12] = {}, sampler_infos_[4] = {};
+    VkDescriptorImageInfo images_[gfx::kTextureSlots] = {}, sampler_infos_[4] = {};
     VkDescriptorBufferInfo pushed_buffers_[7] = {};
     struct Sent {
         bool valid = false;
@@ -2288,17 +2288,17 @@ public:
 private:
     bool make_layouts()
     {
-        VkDescriptorSetLayoutBinding bindings[23] = {};
-        for (uint32_t i = 0; i < 23; i++) {
+        VkDescriptorSetLayoutBinding bindings[25] = {};
+        for (uint32_t i = 0; i < 25; i++) {
             bindings[i].binding = i;
             bindings[i].descriptorCount = 1;
             bindings[i].stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS;
             bindings[i].descriptorType = i < 7 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                                       : i < 19 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
+                                       : i < 7 + gfx::kTextureSlots ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
         }
         VkDescriptorSetLayoutCreateInfo set = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         set.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-        set.bindingCount = 23;
+        set.bindingCount = 25;
         set.pBindings = bindings;
         if (vkCreateDescriptorSetLayout(engine_.device, &set, nullptr, &graphics_set_) != VK_SUCCESS) return false;
         VkDescriptorSetLayoutBinding compute[3] = {};

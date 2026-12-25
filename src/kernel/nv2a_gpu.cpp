@@ -652,7 +652,9 @@ struct DepthSurface {
     gfx::Ref<gfx::Texture> ms_texture;         /* as Surface */
     bool ms_newer, ms_stale;
     bool exact;   /* a shadow map kept as float depth (see exact_shadow_depth) */
+    uint64_t drawn;   /* when it was last a target (depth_drawn_serial) */
 };
+static uint64_t depth_drawn_serial;
 
 /* RECOMP_RENDER_SCALE=<n> (1 to 8, may be fractional): colour targets, and
  * the depth targets drawn with them, are n times the title's size on each
@@ -844,6 +846,32 @@ extern "C" void nv2a_gpu_set_shadow_indoor(int indoor)
     shadow_indoor.store(indoor != 0, std::memory_order_relaxed);
 }
 
+/* The level's own surfaces (nv2a_gpu_set_shadow_level), as triangles in the
+ * world: kept until the title hands over others. */
+static std::mutex shadow_level_lock;
+static std::vector<float> shadow_level_positions;
+static std::atomic<uint32_t> shadow_level_serial{0};
+
+extern "C" void nv2a_gpu_set_shadow_level(const float *positions, uint32_t vertices)
+{
+    std::lock_guard<std::mutex> hold(shadow_level_lock);
+    if (positions && vertices) shadow_level_positions.assign(positions, positions + (size_t)vertices * 3);
+    else shadow_level_positions.clear();
+    shadow_level_serial.fetch_add(1, std::memory_order_relaxed);
+}
+
+/* The level is asked for with enhanced shadows; RECOMP_SHADOW_LEVEL=0: never. */
+static bool shadow_limit_wanted()
+{
+    static const bool off = []() {
+        const char *value = std::getenv("RECOMP_SHADOW_LEVEL");
+        return value && *value == '0';
+    }();
+    return !off && shadow_mode.load(std::memory_order_relaxed) != 0;
+}
+
+extern "C" int nv2a_gpu_shadow_level_wanted(void) { return shadow_limit_wanted(); }
+
 static bool exact_shadow_depth()
 {
     static const int forced = []() {
@@ -855,7 +883,7 @@ static bool exact_shadow_depth()
 
 static bool balcony_shadow_fade(bool exact, uint32_t stage, uint32_t format)
 {
-    return exact && stage == 3 && format == 0x30 && shadow_mode.load(std::memory_order_relaxed) == 2 &&
+    return exact && stage == 3 && format == 0x30 && shadow_mode.load(std::memory_order_relaxed) != 0 &&
            shadow_indoor.load(std::memory_order_relaxed);
 }
 
@@ -931,6 +959,8 @@ struct Constants {
     uint32_t window_clip_control[4], window_clip_rects[8][4];
     float heat_transform[4][4];
     float taa[4];   /* temporal AA: jitter in clip units, previous constants valid */
+    float shadow_light[4];   /* shadow_light_of, for the shadow map a stage reads */
+    float level_shadow[3][4];   /* level_shadow_rows */
 };
 
 static_assert(sizeof(Constants) % 16 == 0 && sizeof(Constants) <= 65536, "D3D11 constant-buffer extent");
@@ -1599,6 +1629,9 @@ static HRESULT compile_shader_cached(const char *source, size_t size, const char
         std::string text;
         const char *depth = std::getenv("RECOMP_DEPTH_INTERP");
         if (depth && !std::strcmp(depth, "screen")) text += "#define NV_DEPTH_SCREEN 1\n";
+        /* RECOMP_SHADOW_LEVEL=show: a hole where the shadow limit ended a shadow. */
+        const char *limit = std::getenv("RECOMP_SHADOW_LEVEL");
+        if (limit && !std::strcmp(limit, "show")) text += "#define NV_SHADOW_LIMIT_SHOW 1\n";
         return text;
     }();
     std::string prefixed;
@@ -1614,6 +1647,10 @@ static HRESULT compile_shader_cached(const char *source, size_t size, const char
         if (vulkan_shaders && nv2a_specialize::wanted(defines)) {
             static const char written_out[] = "written-out-v1";   /* nv2a_shader_specialize.h */
             shader_key_mix(key, written_out, sizeof written_out);
+        }
+        if (vulkan_shaders) {   /* where a slot's binding is (nv2a_vulkan_shader.h) */
+            static const char bindings[] = "t7-s21";
+            shader_key_mix(key, bindings, sizeof bindings);
         }
         shader_key_mix(key, entry, std::strlen(entry));
         shader_key_mix(key, profile, std::strlen(profile));
@@ -1774,24 +1811,23 @@ static bool pixel_compiles_async()
     return enabled;
 }
 
-/* RECOMP_SHADOW_TOLERANCE=<16-bit steps>: the exact shadow map's touching
- * tolerance (NV_SHADOW_TOLERANCE in the shader; 0.05 when unset). A
- * diagnostic, for characters' own shadows flickering on them (issue #34). */
+/* RECOMP_SHADOW_TOLERANCE=<units>: the exact shadow map's touching tolerance
+ * (NV_SHADOW_TOLERANCE in the shader; 0.25 when unset). A diagnostic. */
 static const char *shadow_tolerance()
 {
     static std::string value = []() {
         const char *setting = std::getenv("RECOMP_SHADOW_TOLERANCE");
-        double steps = setting && *setting ? std::atof(setting) : 0.05;
-        if (!(steps >= 0.0 && steps <= 64.0)) steps = 0.05;
+        double units = setting && *setting ? std::atof(setting) : 0.25;
+        if (!(units >= 0.0 && units <= 64.0)) units = 0.25;
         char text[32];
-        std::snprintf(text, sizeof text, "%.6g", steps);
-        if (setting && *setting) std::fprintf(stderr, "[GPU] shadow tolerance %s steps\n", text);
+        std::snprintf(text, sizeof text, "%.6g", units);
+        if (setting && *setting) std::fprintf(stderr, "[GPU] shadow tolerance %s units\n", text);
         return std::string(text);
     }();
     return value.c_str();
 }
 
-/* RECOMP_SHADOW_GROUNDED=0: Enhanced+ fades every shadow from more than a
+/* RECOMP_SHADOW_GROUNDED=0: the balcony fade takes every shadow from more than a
  * guard's height above, as before its grounded-caster check (a diagnostic,
  * to weigh that check's cost; NV_SHADOW_GROUNDED in the shader). */
 static const char *shadow_grounded()
@@ -1799,7 +1835,7 @@ static const char *shadow_grounded()
     static const char *value = []() {
         const char *setting = std::getenv("RECOMP_SHADOW_GROUNDED");
         bool off = setting && *setting == '0';
-        if (off) std::fprintf(stderr, "[GPU] Enhanced+ grounded-caster check off\n");
+        if (off) std::fprintf(stderr, "[GPU] balcony fade: grounded-caster check off\n");
         return off ? "0" : "1";
     }();
     return value;
@@ -1818,6 +1854,10 @@ static bool see_through_debug()
     return on;
 }
 
+/* In a pixel variant's key[42], above the see-through mode: the draw takes
+ * the shadow its stages have no room for (level_shadow). */
+static constexpr uint32_t kLevelShadowKey = 0x1000u;
+
 static HRESULT compile_pixel_variant(const PixelCompileJob &job, ComPtr<ID3DBlob> &code, ComPtr<ID3DBlob> &errors,
                                      bool compile = true)
 {
@@ -1827,7 +1867,7 @@ static HRESULT compile_pixel_variant(const PixelCompileJob &job, ComPtr<ID3DBlob
                                      "ps_main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS,
                                      code, errors, compile);
     const auto &values = job.values;
-    const D3D_SHADER_MACRO definitions[] = {
+    D3D_SHADER_MACRO definitions[] = {
         {"NV_COMPILED","1"}, {"NV_STAGE_COUNT",values[0].c_str()}, {"NV_COMBINER_CONTROL",values[1].c_str()},
         {"NV_STAGE_PROGRAM",values[2].c_str()}, {"NV_FINAL0",values[3].c_str()}, {"NV_FINAL1",values[4].c_str()},
         {"NV_STAGE_WORDS",values[5].c_str()}, {"NV_W_DEPTH",job.key[36] ? "1" : "0"},
@@ -1838,9 +1878,14 @@ static HRESULT compile_pixel_variant(const PixelCompileJob &job, ComPtr<ID3DBlob
         {"NV_SHADOW_TOLERANCE",shadow_tolerance()}, {"NV_SHADOW_GROUNDED",shadow_grounded()},
         /* key[42] above the window clip: the see-through mode (see_through_mode), only when set, so
          * every other variant keeps its cached code */
-        {(job.key[42] >> 8) ? "NV_SEE_THROUGH" : nullptr, see_through_digits[(job.key[42] >> 8) & 15u]},
-        {(job.key[42] >> 8) && see_through_debug() ? "NV_SEE_DEBUG" : nullptr, "1"}, {nullptr,nullptr}
+        {nullptr,nullptr}, {nullptr,nullptr}, {nullptr,nullptr}, {nullptr,nullptr}
     };
+    size_t extra = sizeof definitions / sizeof *definitions - 4;
+    if ((job.key[42] >> 8) & 15u) {
+        definitions[extra++] = {"NV_SEE_THROUGH", see_through_digits[(job.key[42] >> 8) & 15u]};
+        if (see_through_debug()) definitions[extra++] = {"NV_SEE_DEBUG", "1"};
+    }
+    if (job.key[42] & kLevelShadowKey) definitions[extra++] = {"NV_LEVEL_SHADOW", "1"};
     if (job.key[44]) {
         if (job.light_source.empty()) return E_FAIL;
         std::string source = std::string("#define NV_PIXEL_LIGHTING 1\n") + nv2a_gpu_shader_source + job.light_source;
@@ -2075,6 +2120,17 @@ static void pixel_job_values(PixelCompileJob &job)
     values[7] = std::to_string(key[42] & 255u) + "u";
 }
 
+static const uint32_t *shader_seed;
+static uint32_t shader_seed_words;
+
+extern "C" void nv2a_gpu_set_shader_seed(const uint32_t *pixel_shaders, uint32_t words)
+{
+    const char *setting = std::getenv("RECOMP_SHADER_SEED");
+    if (setting && *setting == '0') return;
+    shader_seed = pixel_shaders;
+    shader_seed_words = words;
+}
+
 static void preload_shader_variants()
 {
     const std::wstring &path = manifest_path();
@@ -2124,6 +2180,21 @@ static void preload_shader_variants()
     }
     const char *setting = std::getenv("RECOMP_SHADER_PRELOAD");
     if (setting && *setting == '0') return;
+    /* The title's own list goes in front of the machine's, as if used before
+     * all of it: made last, and not written to the file. */
+    std::set<std::vector<uint32_t>> listed;
+    for (const auto &note : notes) {
+        if (note.tag != MANIFEST_PIXEL) continue;
+        auto words = note.words;
+        words.resize(std::tuple_size<decltype(PixelCompileJob::key)>::value);   /* an older list's are a word short */
+        listed.insert(std::move(words));
+    }
+    std::vector<Note> seeds;
+    for (uint32_t at = 0; at < shader_seed_words && shader_seed[at] < shader_seed_words - at; at += 1 + shader_seed[at]) {
+        std::vector<uint32_t> words(shader_seed + at + 1, shader_seed + at + 1 + shader_seed[at]);
+        if (listed.insert(words).second) seeds.push_back({MANIFEST_PIXEL, std::move(words)});
+    }
+    notes.insert(notes.begin(), std::make_move_iterator(seeds.begin()), std::make_move_iterator(seeds.end()));
     std::vector<std::shared_ptr<PixelCompileJob>> jobs;
     size_t pixels = 0, vertices = 0;
     for (size_t index = notes.size(); index-- > 0;) {   /* newest first */
@@ -2344,7 +2415,7 @@ static VertexVariant *get_vertex_shader(const Nv2aGpuDraw &state, bool *pending,
 {
     const uint32_t mask = state.attribute_mask | (lit ? kLitVertexMask : 0u);
     *pending = false;
-    start_shader_preload();
+    if (!shader_variants.empty()) start_shader_preload();
     uint32_t words = vertex_program_word_count(state);
     if (!words) return nullptr;
     /* Finished compiles are installed by get_pixel_shader, which runs first:
@@ -2426,7 +2497,7 @@ static gfx::Shader *get_pixel_shader(const Nv2aGpuDraw &state, uint32_t window_c
         variant.key[4+stage*4] = state.combiners.rgb_input[stage]; variant.key[5+stage*4] = state.combiners.alpha_input[stage];
         variant.key[6+stage*4] = state.combiners.rgb_output[stage]; variant.key[7+stage*4] = state.combiners.alpha_output[stage];
     }
-    start_shader_preload();
+    if (!shader_variants.empty()) start_shader_preload();   /* not while the first draw waits for its own */
     install_compiled_pixel_shaders();
     /* RECOMP_SHADER_GENERIC=1: every draw with the generic shader, to check it
      * against the compiled variants. */
@@ -3073,6 +3144,7 @@ static DepthSurface *get_depth(const Nv2aGpuDraw &state, bool preserve = true, T
             surface.texture_width == texture_width && surface.texture_height == texture_height) {
             surface.last_used = ++surface_use_serial;
             surface.used_frame = surface_frame_serial;
+            surface.drawn = ++depth_drawn_serial;
             if (surface.exact != exact) {
                 /* Now known as a shadow map (or no longer): its texture
                  * changes kind, what it holds carries over. */
@@ -3094,6 +3166,7 @@ static DepthSurface *get_depth(const Nv2aGpuDraw &state, bool preserve = true, T
     surface.texture_width = texture_width; surface.texture_height = texture_height;
     surface.last_used = ++surface_use_serial;
     surface.used_frame = surface_frame_serial;
+    surface.drawn = ++depth_drawn_serial;
     surface.exact = exact;
     if (!create_depth_textures(surface) || !create_ms_depth(surface)) return nullptr;
     gfx::TextureDesc description;
@@ -5091,8 +5164,250 @@ static bool shadow_far_lit()
     return forced >= 0 ? forced != 0 : shadow_mode.load(std::memory_order_relaxed) != 0;
 }
 
-/* Whether the shadow map get_texture last returned is exact (float depth). */
+/* Whether the shadow map get_texture last returned is exact (float depth),
+ * its texture's size, and when it was last drawn to. */
 static bool shadow_view_exact;
+static uint64_t shadow_view_drawn;
+
+/* The light a shadow map is drawn from, out of rows: its s, t, r and q for a
+ * point in the world, as the title's terrain programs take them from
+ * c144..c147. r/q, the map's 16-bit depth, is a - b/q for near and far planes
+ * between b/a and b/(a - 65535), q the distance from the light in units. */
+static bool shadow_light_of(const float (*rows)[4], float light[2])
+{
+    const float *r = rows[2], *q = rows[3];
+    float length = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
+    if (!(length > 0.9f && length < 1.1f)) return false;
+    light[0] = (r[0] * q[0] + r[1] * q[1] + r[2] * q[2]) / length;
+    light[1] = light[0] * q[3] - r[3];
+    return light[0] > 65535.0f && light[0] < 6.5e6f && light[1] > 0 && light[1] < 1e12f;
+}
+static float shadow_light[2];   /* the last such light drawn with, or 0 */
+
+/* The shadow limit (enhanced shadows). The title's shadow map holds only its
+ * creatures, so a shadow went on through every floor, balcony and wall behind
+ * them. Given the level's own surfaces (nv2a_gpu_set_shadow_level), they are
+ * drawn from the light after the creatures, into a map of their own: at each
+ * texel the first surface beyond the creature there -- the one its shadow
+ * falls on -- put kShadowReach further from the light. A receiver deeper than
+ * that has a floor or a wall between, and is lit (nv2a_gpu_shader.h). What
+ * lies before the creature, such as the roof the title's light shines
+ * through, is passed over.
+ *
+ * A texel covers a block of the finer shadow map's, each of which the compare
+ * holds against its own block's limit. The caster's depth is the farthest in
+ * the block, so a surface between two creatures' parts there never ends the
+ * lower one's shadow, and what counts as beyond it starts a little before
+ * (kShadowTouch), for feet a little in the ground. The blocks are gathered
+ * first, once each. The reach is a floor's thickness, more where a surface
+ * runs along the light and a texel covers a longer stretch of it. Both allow
+ * for the step the map's floats have at that depth: half a unit where a light
+ * is a thousand away with its near plane at a tenth. */
+static constexpr uint32_t kShadowLimitSize = 2048;
+static constexpr float kShadowReach = 1.0f, kShadowTouch = 0.25f;   /* world units */
+
+static struct {
+    gfx::Ref<gfx::VertexInput> vertex;
+    gfx::Ref<gfx::VertexInput> gather_vertex;
+    gfx::Ref<gfx::Shader> pixel, gather;
+    gfx::Ref<gfx::Buffer> level;
+    gfx::Ref<gfx::Texture> texture, casters;   /* casters: the farthest in each block, 1 none */
+    uint32_t vertices, level_serial;
+    uint64_t drawn;             /* the shadow map's (DepthSurface::drawn) it was made for */
+    float rows[4][4];
+    bool failed, valid;
+} shadow_limit;
+
+static gfx::Texture *shadow_limit_map(gfx::Texture *casters, uint64_t drawn, const float (*rows)[4], float width, float height)
+{
+    struct Constants { float rows[4][4]; float size[4]; float light[4]; } constants = {};
+    float light[2];
+    if (shadow_limit.failed || !casters || casters->desc().width % kShadowLimitSize || casters->desc().height != casters->desc().width ||
+            !rows || !shadow_limit_wanted()) return nullptr;
+    uint32_t serial = shadow_level_serial.load(std::memory_order_relaxed);
+    if (serial != shadow_limit.level_serial) {
+        std::lock_guard<std::mutex> hold(shadow_level_lock);
+        shadow_limit.level_serial = shadow_level_serial.load(std::memory_order_relaxed);
+        shadow_limit.vertices = (uint32_t)(shadow_level_positions.size() / 3);
+        shadow_limit.level.reset();
+        shadow_limit.valid = false;
+        if (shadow_limit.vertices) {
+            gfx::BufferDesc description;
+            description.bytes = shadow_limit.vertices * 12u;
+            description.usage = gfx::VertexBuffer;
+            shadow_limit.level = gpu->create_buffer(description, shadow_level_positions.data());
+        }
+    }
+    if (!shadow_limit.level) return nullptr;
+    if (shadow_limit.valid && shadow_limit.drawn == drawn && !std::memcmp(shadow_limit.rows, rows, sizeof shadow_limit.rows))
+        return shadow_limit.texture.get();
+    if (!shadow_light_of(rows, light)) return nullptr;
+    if (!shadow_limit.pixel) {
+        static const char text[] =
+            "cbuffer C:register(b0){float4 s,t,r,q;float4 size;float4 light;};"
+            "Texture2D<float> casters:register(t0);"
+            "float4 gather_vs(uint id:SV_VertexID):SV_Position{"
+            "float2 t=float2((id<<1)&2,id&2);return float4(t*float2(2,-2)+float2(-1,1),0,1);}"
+            "float gather_ps(float4 position:SV_Position):SV_Target{float farthest=-1;int block=(int)size.z;"
+            "[loop]for(int i=0;i<block*block;i++){"
+            "float d=casters.Load(int3(int2(position.xy)*block+int2(i%block,i/block),0));if(d<1)farthest=max(farthest,d);}"
+            "return farthest<0?1:farthest;}"
+            "struct V{float4 position:SV_Position;float along:TEXCOORD0;};"
+            "V vs(float3 p:POSITION){float4 w=float4(p,1);V v;float d=dot(q,w);"
+            "v.position=float4(2*dot(s,w)/size.x-d,d-2*dot(t,w)/size.y,dot(r,w)/65535,d);v.along=d;return v;}"
+            "float ps(V v):SV_Depth{"
+            "float slope=min(fwidth(v.along),3),caster=casters.Load(int3(v.position.xy,0));"
+            "if(caster>=1)discard;"
+            "float at=light.y/(light.x-caster*65535),step=at*at/light.y/256;"
+            "if(v.along<at-light.w-step)discard;"
+            "return min((light.x-light.y/(v.along+light.z+slope+step))/65535,1);}";
+        static const gfx::VertexAttribute position = {"POSITION", 0, 0, 3};
+        shadow_limit.vertex = make_vertex_input(text, sizeof text - 1, "NV2A shadow limit", "vs", D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                                                &position, 1, 12);
+        shadow_limit.pixel = make_shader(gfx::Stage::Pixel, text, sizeof text - 1, "NV2A shadow limit", "ps");
+        shadow_limit.gather_vertex = make_vertex_input(text, sizeof text - 1, "NV2A shadow limit", "gather_vs");
+        shadow_limit.gather = make_shader(gfx::Stage::Pixel, text, sizeof text - 1, "NV2A shadow limit", "gather_ps");
+        gfx::TextureDesc description;
+        description.width = description.height = kShadowLimitSize;
+        description.format = gfx::Format::D32F;
+        description.usage = gfx::DepthStencil | gfx::Sampled;
+        shadow_limit.texture = gpu->create_texture(description);
+        description.format = gfx::Format::R32F;
+        description.usage = gfx::RenderTarget | gfx::Sampled;
+        shadow_limit.casters = gpu->create_texture(description);
+        if (!shadow_limit.vertex || !shadow_limit.pixel || !shadow_limit.texture || !shadow_limit.gather_vertex ||
+                !shadow_limit.gather || !shadow_limit.casters) {
+            std::fprintf(stderr, "[GPU] shadow limit unavailable\n");
+            shadow_limit.failed = true;
+            return nullptr;
+        }
+        std::fprintf(stderr, "[GPU] shadow limit: %u level vertices, light %g %g\n", shadow_limit.vertices, light[0], light[1]);
+    }
+    std::memcpy(constants.rows, rows, sizeof constants.rows);
+    constants.size[0] = width; constants.size[1] = height;
+    constants.size[2] = (float)std::max(casters->desc().width / kShadowLimitSize, 1u);
+    constants.light[0] = light[0]; constants.light[1] = light[1]; constants.light[2] = kShadowReach; constants.light[3] = kShadowTouch;
+    gfx::Texture *none[gfx::kTextureSlots] = {};
+    gctx->set_textures(0, gfx::kTextureSlots, none);
+    gfx::Upload memory = gctx->upload(gfx::UploadKind::Constants, sizeof constants, 256);
+    if (!memory) return nullptr;
+    std::memcpy(memory.cpu, &constants, sizeof constants);
+    gctx->set_constants(gfx::VertexStage | gfx::PixelStage, 0, memory);
+    gctx->set_targets(shadow_limit.casters.get(), nullptr);
+    gctx->set_blend(gfx::BlendDesc{});
+    gctx->set_depth(gfx::DepthDesc{}, 0);
+    gctx->set_input(shadow_limit.gather_vertex.get());
+    gctx->set_topology(gfx::Topology::Triangles);
+    gctx->set_shader(gfx::Stage::Geometry, nullptr);
+    gctx->set_shader(gfx::Stage::Pixel, shadow_limit.gather.get());
+    gctx->set_textures(0, 1, &casters);
+    gctx->set_raster(gfx::RasterDesc{});
+    gctx->set_viewport({0, 0, (float)kShadowLimitSize, (float)kShadowLimitSize, 0, 1});
+    gctx->set_scissor({0, 0, (int32_t)kShadowLimitSize, (int32_t)kShadowLimitSize});
+    gctx->draw(3, 0);
+    gctx->set_textures(0, 1, none);
+    gctx->clear_depth(shadow_limit.texture.get(), gfx::ClearDepth, 1.0f, 0);
+    gctx->set_targets(nullptr, shadow_limit.texture.get());
+    gfx::DepthDesc nearest;
+    nearest.depth_enable = nearest.depth_write = true; nearest.depth_compare = gfx::Compare::Less;
+    gctx->set_depth(nearest, 0);
+    gctx->set_input(shadow_limit.vertex.get());
+    gctx->set_shader(gfx::Stage::Pixel, shadow_limit.pixel.get());
+    gfx::Texture *gathered = shadow_limit.casters.get();
+    gctx->set_textures(0, 1, &gathered);
+    gctx->set_vertices(shadow_limit.level.get(), 12, 0);
+    gctx->set_indices(nullptr, 0);
+    gctx->draw(shadow_limit.vertices, 0);
+    gctx->set_textures(0, 1, none);
+    gctx->set_targets(nullptr, nullptr);
+    shadow_limit.drawn = drawn;
+    std::memcpy(shadow_limit.rows, rows, sizeof shadow_limit.rows);
+    shadow_limit.valid = true;
+    return shadow_limit.texture.get();
+}
+
+/* Level surfaces with no room for a shadow. The title draws its level with
+ * the shadow map in stage 3, but a shiny floor (Halls of Battle's) has its
+ * picture, a shine of two more and its light map: all four stages, so
+ * creatures there cast none on it, on the console too. With enhanced shadows
+ * the renderer looks the shadow up itself, in the map and with the light the
+ * frame's other level draws had, and takes half the light as they do. */
+static struct {
+    gfx::Ref<gfx::Texture> map;
+    float rows[4][4], size[2];
+    uint64_t drawn, frame;
+} level_receiver;
+
+static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4]);
+
+/* Such a draw's levelShadow rows, or false where it is not one. */
+static bool level_shadow_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4])
+{
+    if (state.stage_program != 0x8421u || !level_receiver.map || level_receiver.frame != surface_frame_serial ||
+            !shadow_limit_wanted() || !shadow_limit.valid || shadow_limit.drawn != level_receiver.drawn ||
+            !state.vertex_program || !state.vertex_constants || !state.color || state.blend_enable ||
+            !state.depth_enable || !state.depth_mask) return false;
+    /* The light map (t3) plus the vertex light (v0, twice less one): r1. */
+    bool lit = false;
+    for (uint32_t stage = 0; stage < (state.combiners.control & 255u); stage++)
+        lit = lit || (state.combiners.rgb_input[stage] == 0xCB204420u && (state.combiners.rgb_output[stage] & 0xFFFu) == 0xD00u);
+    for (uint32_t stage = 0; lit && stage < 4; stage++) lit = !state.textures[stage].shadow && !state.textures[stage].disabled;
+    return lit && level_screen_rows(state, constants, rows);
+}
+
+/* The rows for a level surface: its place in the world comes back from the
+ * screen: c96, c97 and c99 are the world's x, y and w there (c96 as uploaded,
+ * so with the widescreen factor), c58 and c59 the console screen's scale and
+ * centre. */
+static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4])
+{
+    if (projection_register(state) != 96) return false;
+    const float (*c)[4] = constants.vertex_constants;
+    for (int row = 0; row < 3; row++)   /* a piece at the world's own place */
+        for (int column = 0; column < 4; column++)
+            if (c[100 + row][column] != (row == column ? 1.0f : 0.0f)) return false;
+    double width = constants.viewport[0], height = constants.viewport[1], a[3][4], inverse[3][3];
+    if (!(width > 0) || !(height > 0) || c[58][0] == 0 || c[58][1] == 0) return false;
+    for (int column = 0; column < 4; column++) { a[0][column] = c[96][column]; a[1][column] = c[97][column]; a[2][column] = c[99][column]; }
+    double determinant = 0;
+    for (int row = 0; row < 3; row++)
+        for (int column = 0; column < 3; column++) {
+            int r1 = (column + 1) % 3, r2 = (column + 2) % 3, c1 = (row + 1) % 3, c2 = (row + 2) % 3;
+            inverse[row][column] = a[r1][c1] * a[r2][c2] - a[r1][c2] * a[r2][c1];
+        }
+    for (int column = 0; column < 3; column++) determinant += a[0][column] * inverse[column][0];
+    if (!(std::fabs(determinant) > 1e-9)) return false;
+    double x_scale = width / (2 * (double)c[58][0]), x_offset = (width / 2 - c[59][0]) / c[58][0];
+    double y_scale = -height / (2 * (double)c[58][1]), y_offset = (height / 2 - c[59][1]) / c[58][1];
+    static const int from[3] = {0, 1, 3};   /* s, t, q */
+    for (int row = 0; row < 3; row++) {
+        const float *light = level_receiver.rows[from[row]];
+        double scale = row < 2 ? 1.0 / level_receiver.size[row] : 1.0, g[3] = {};
+        for (int column = 0; column < 3; column++)
+            for (int axis = 0; axis < 3; axis++) g[column] += scale * light[axis] * inverse[axis][column] / determinant;
+        rows[row][0] = (float)(g[0] * x_scale);
+        rows[row][1] = (float)(g[1] * y_scale);
+        rows[row][2] = (float)(g[0] * x_offset + g[1] * y_offset + g[2]);
+        rows[row][3] = (float)(scale * light[3] - g[0] * a[0][3] - g[1] * a[1][3] - g[2] * a[2][3]);
+    }
+    return true;
+}
+
+/* The level's surfaces that do have the shadow map in stage 3. Their vertex
+ * programs give a corner turned from the light a place in the map of 0, 0, 0,
+ * 0. On a face with such a corner and one turned to the light the place then
+ * hardly moves from the lit corner to the other (all four numbers shrink
+ * together), so the bit of shadow at the lit one was drawn out into a spike
+ * across the whole wall. With enhanced shadows each pixel's place is worked
+ * out from the screen's, like a shiny floor's, and what is left of q says how
+ * much of the face there is turned to the light (262144 in textureInfo). */
+static bool level_shadow_placed(const Nv2aGpuDraw &state, const Constants &constants, const gfx::Texture *map, float rows[3][4])
+{
+    return map && level_receiver.map.get() == map && level_receiver.frame == surface_frame_serial &&
+           state.vertex_program && state.vertex_constants &&
+           !std::memcmp(level_receiver.rows, state.vertex_constants + 144, sizeof level_receiver.rows) &&
+           level_screen_rows(state, constants, rows);
+}
 
 static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &destination)
 {
@@ -5138,6 +5453,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
             }
         }
         shadow_view_exact = shadow->exact;
+        shadow_view_drawn = shadow->drawn;
         return shadow->texture.get();
     }
     static const bool mirror_aliases = []() {
@@ -7018,6 +7334,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         (!depth_only && (state->pitch < state->width * 4 || state->bytes_per_pixel != 4)) ||
         (state->combiners.control & 255u) > 8 || !initialize_pipeline()) return 0;
     uint32_t haze_stages = heat_haze_stages(*state);
+    gfx::Texture *shadow_stage_limit = nullptr;   /* shadow_limit_map, for the stage in shadow_limited */
+    uint32_t shadow_limited = 0;
     static const bool heat_trace = std::getenv("RECOMP_HEAT_TRACE") != nullptr;
     if (heat_trace && haze_stages) {
         static unsigned shown;
@@ -7481,7 +7799,32 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             views[stage] = default_white_view();   /* nothing drawn there yet: lit */
             shadow_func = 7;                       /* ALWAYS */
         }
+        else if (binding.shadow && !shadow_stage_limit && shadow_view_exact && binding.format == 0x30) {
+            /* The level's draws (stage 3) have the light for the world and
+             * make the map; a placed thing's have it for their own place, and
+             * look at the same map with it. */
+            shadow_stage_limit = stage == 3 && state->vertex_program && state->vertex_constants
+                ? shadow_limit_map(views[stage].get(), shadow_view_drawn, state->vertex_constants + 144,
+                                   (float)binding.width, (float)binding.height)
+                : shadow_limit_wanted() && shadow_limit.valid && shadow_limit.drawn == shadow_view_drawn ? shadow_limit.texture.get()
+                                                                                                         : nullptr;
+            if (shadow_stage_limit) shadow_limited = 1u << stage;
+            if (shadow_stage_limit && stage == 3 && !std::memcmp(shadow_limit.rows, state->vertex_constants + 144, sizeof shadow_limit.rows)) {
+                level_receiver.map = views[stage];
+                std::memcpy(level_receiver.rows, shadow_limit.rows, sizeof level_receiver.rows);
+                level_receiver.size[0] = (float)binding.width; level_receiver.size[1] = (float)binding.height;
+                level_receiver.drawn = shadow_view_drawn;
+                level_receiver.frame = surface_frame_serial;
+            }
+        }
         if (!views[stage]) return reject("texture upload or resource alias");
+        if (binding.shadow && shadow_view_exact) {
+            /* A placed thing's rows are for its own place; the light is the same. */
+            float light[2];
+            if (stage == 3 && state->vertex_program && state->vertex_constants && shadow_light_of(state->vertex_constants + 144, light))
+                std::memcpy(shadow_light, light, sizeof shadow_light);
+            std::memcpy(constants.shadow_light, shadow_light, sizeof shadow_light);
+        }
         Nv2aGpuTexture smoothed;
         if (bump_source_smoothing(state, stage, binding, smoothed) ? !make_sampler(smoothed, samplers[stage])
                                                                     : !make_sampler(binding, samplers[stage])) {
@@ -7512,13 +7855,22 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             (mapped_haze ? 8192u : 0u) |
             (sharp_haze && heat_haze_mode() == 4 ? 65536u : 0u) |
             (binding.shadow && shadow_far_lit() ? 16384u : 0u) |
-            (binding.shadow && balcony_shadow_fade(shadow_view_exact, stage, binding.format) ? 32768u : 0u));
+            (shadow_limited & (1u << stage) ? 131072u :
+             binding.shadow && balcony_shadow_fade(shadow_view_exact, stage, binding.format) ? 32768u : 0u));
         if (sign_mask) signed_texture_stages++;
         switch (binding.format) {
         case 0x01: case 0x16: case 0x17: case 0x1A: case 0x1B: case 0x20: case 0x28: case 0x29:
         case 0x3A: case 0x3B: case 0x3C: packed_texture_stages++; break;
         default: break;
         }
+    }
+    if ((shadow_limited & 8u) && level_shadow_placed(*state, constants, views[3].get(), constants.level_shadow))
+        constants.texture_info[3][3] += 262144.0f;
+    gfx::Ref<gfx::Texture> level_shadow_map;
+    if (level_shadow_rows(*state, constants, constants.level_shadow)) {
+        level_shadow_map = level_receiver.map;
+        shadow_stage_limit = shadow_limit.texture.get();
+        std::memcpy(constants.shadow_light, shadow_light, sizeof shadow_light);
     }
     phase_timer.next_phase(gpu_timing.draw_streams);
     /* A vertex program reads only the sixteen attributes, so only that block
@@ -7668,7 +8020,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         }
     }
     gfx::Shader *program = uncombined ? uncombined_shader.get()
-                                      : get_pixel_shader(*state, constants.window_clip_control[0], conservative_depth,
+                                      : get_pixel_shader(*state, constants.window_clip_control[0] |
+                                                                     (level_shadow_map ? kLevelShadowKey : 0u), conservative_depth,
                                                                light_slot);
     /* The title draws its see-through world twice, for its water (rippled by a
      * bump map, stage modes 6 and 7) to come before the falls and mist over it. */
@@ -7774,6 +8127,11 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     gctx->set_shader(gfx::Stage::Pixel, program);
     gctx->set_constants(gfx::VertexStage | gfx::PixelStage | gfx::GeometryStage, 0, uploaded_memory);
     gctx->set_textures(0, 12, resources);
+    if (shadow_stage_limit) gctx->set_textures(12, 1, &shadow_stage_limit);
+    if (level_shadow_map) {
+        gfx::Texture *map = level_shadow_map.get();
+        gctx->set_textures(13, 1, &map);
+    }
     gctx->set_samplers(0, 4, sampler_states);
     gfx::Viewport viewport = {0, 0, (float)scale_edge((LONG)state->width, guest_width, target_width),
                               (float)scale_edge((LONG)state->height, guest_height, target_height), 0, 1};
@@ -7877,8 +8235,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
      * refuse alike without a word (Context::ForgetShaderResource), and leaving
      * the views bound lets the next draw's same views cost nothing there. */
     if (gpu->api() == gfx::Api::D3D11) {
-        gfx::Texture *empty[12] = {};
-        gctx->set_textures(0, 12, empty);
+        gfx::Texture *empty[gfx::kTextureSlots] = {};
+        gctx->set_textures(0, gfx::kTextureSlots, empty);
     }
     return 1;
 }
@@ -7887,9 +8245,30 @@ extern "C" int nv2a_gpu_compile(void)
 {
     if (fixed_vertex && uncombined_shader && geometry_shader && line_geometry_shader && point_geometry_shader) return 1;
     if (!nv2a_gpu_available()) return 0;
-    ComPtr<ID3DBlob> pixel_code, errors;
-    HRESULT result = compile_shader_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A", nullptr,
-                               "vs_main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, vertex_code, errors);
+    /* All of them at once, each on its own thread: at a first start they are
+     * compiled, and one after another that held the picture for a second. */
+    static const D3D_SHADER_MACRO lit[] = {{"NV_PIXEL_LIGHTING", "1"}, {nullptr, nullptr}};
+    struct Base {
+        const char *entry, *profile;
+        const D3D_SHADER_MACRO *defines;
+        ComPtr<ID3DBlob> code, errors;
+        HRESULT result = E_FAIL;
+    } base[] = {{"vs_main", "vs_5_0", nullptr}, {"ps_uncombined", "ps_5_0", nullptr}, {"gs_main", "gs_5_0", lit},
+                {"gs_main", "gs_5_0", nullptr}, {"gs_lines_main", "gs_5_0", nullptr}, {"gs_points_main", "gs_5_0", nullptr}};
+    {
+        std::vector<std::thread> threads;
+        for (Base &shader : base)
+            threads.emplace_back([&shader] {
+                shader.result = compile_shader_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1,
+                    shader.defines ? "NV2A-lit" : "NV2A", shader.defines, shader.entry, shader.profile,
+                    (shader.profile[0] == 'v' ? D3DCOMPILE_OPTIMIZATION_LEVEL3 : 0) | D3DCOMPILE_IEEE_STRICTNESS,
+                    shader.code, shader.errors);
+            });
+        for (std::thread &thread : threads) thread.join();
+    }
+    ComPtr<ID3DBlob> pixel_code, errors = base[0].errors;
+    HRESULT result = base[0].result;
+    vertex_code = base[0].code;
     if (FAILED(result)) {
         std::fprintf(stderr, "[GPU] shader compile: %s\n", errors ? (const char *)errors->GetBufferPointer() : "failed");
         return 0;
@@ -7909,20 +8288,16 @@ extern "C" int nv2a_gpu_compile(void)
         std::fprintf(stderr, "[GPU] base vertex shader creation failed%s\n", gpu->lost() ? "; device removed" : "");
         return 0;
     }
-    pixel_code.Reset(); errors.Reset();
-    result = compile_shader_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A", nullptr,
-                       "ps_uncombined", "ps_5_0", D3DCOMPILE_IEEE_STRICTNESS, pixel_code, errors);
-    if (FAILED(result)) return 0;
+    pixel_code = base[1].code;
+    if (FAILED(base[1].result)) return 0;
     uncombined_shader = gpu->create_shader(gfx::Stage::Pixel, pixel_code->GetBufferPointer(), pixel_code->GetBufferSize());
     if (!uncombined_shader) return 0;
     const struct { const char *entry; gfx::Ref<gfx::Shader> *shader; } geometries[] = {
         {"gs_main", std::addressof(geometry_shader)}, {"gs_lines_main", std::addressof(line_geometry_shader)}, {"gs_points_main", std::addressof(point_geometry_shader)}
     };
     {
-        const D3D_SHADER_MACRO lit[] = {{"NV_PIXEL_LIGHTING", "1"}, {nullptr, nullptr}};
-        pixel_code.Reset(); errors.Reset();
-        if (SUCCEEDED(compile_shader_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A-lit", lit,
-                                            "gs_main", "gs_5_0", D3DCOMPILE_IEEE_STRICTNESS, pixel_code, errors)))
+        pixel_code = base[2].code; errors = base[2].errors;
+        if (SUCCEEDED(base[2].result))
             lit_geometry_shader = gpu->create_shader(gfx::Stage::Geometry, pixel_code->GetBufferPointer(),
                                                      pixel_code->GetBufferSize());
         else lit_geometry_shader.reset();
@@ -7931,9 +8306,8 @@ extern "C" int nv2a_gpu_compile(void)
                          errors ? (const char *)errors->GetBufferPointer() : "geometry shader creation failed");
     }
     for (const auto &geometry : geometries) {
-        pixel_code.Reset(); errors.Reset();
-        result = compile_shader_cached(nv2a_gpu_shader_source, sizeof nv2a_gpu_shader_source - 1, "NV2A", nullptr,
-                           geometry.entry, "gs_5_0", D3DCOMPILE_IEEE_STRICTNESS, pixel_code, errors);
+        const Base &made = base[3 + (&geometry - geometries)];
+        pixel_code = made.code; errors = made.errors; result = made.result;
         if (SUCCEEDED(result))
             *geometry.shader = gpu->create_shader(gfx::Stage::Geometry, pixel_code->GetBufferPointer(), pixel_code->GetBufferSize());
         if (FAILED(result) || !*geometry.shader) {

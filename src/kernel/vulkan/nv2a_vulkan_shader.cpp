@@ -198,9 +198,9 @@ bool stage_shifts(const char *profile, Shifts &shifts, std::wstring &target)
 {
     if (!profile || std::strlen(profile) < 2) return false;
     std::string stage(profile, 2);
-    if (stage == "vs") shifts = {0, 7, 19, 23};
-    else if (stage == "ps") shifts = {3, 7, 19, 23};
-    else if (stage == "gs") shifts = {6, 7, 19, 23};
+    if (stage == "vs") shifts = {0, 7, 21, 25};
+    else if (stage == "ps") shifts = {3, 7, 21, 25};
+    else if (stage == "gs") shifts = {6, 7, 21, 25};
     else if (stage == "cs") shifts = {0, 3, 4, 2};
     else return false;
     target = wide(stage.c_str()) + L"_6_0";

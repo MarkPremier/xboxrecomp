@@ -104,7 +104,7 @@ public:
     /* Null shader resource views for unbound slots, of the slot's kind in
      * the renderer's shader (t0-3 2D, t4-7 cube, t8-11 3D): Direct3D 12
      * leaves a null view of the wrong kind undefined. */
-    D3D12_CPU_DESCRIPTOR_HANDLE null_views[12] = {};
+    D3D12_CPU_DESCRIPTOR_HANDLE null_views[14] = {};
 
 private:
     void Begin();

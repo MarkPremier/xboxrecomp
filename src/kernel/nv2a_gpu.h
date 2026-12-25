@@ -210,10 +210,21 @@ void nv2a_gpu_geometry_stats(uint64_t *hits, uint64_t *stores, uint64_t *entries
 int nv2a_pb_exec_batch_spans(float width);
 /* 1 = queued, 0 = use CPU clear, -1 = native resource failure. */
 int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t color, uint32_t depth);
-/* Shadows: 0 Xbox, 1 Enhanced (exact float depth), 2 Enhanced+ (also fades
- * spill across indoor floors). The level and mode can change independently. */
+/* Shadows: 0 as the console, 1 enhanced (exact float depth, ending at the
+ * level's surfaces; where those are not known, fading below indoor floors).
+ * The level and mode can change independently. */
 void nv2a_gpu_set_shadow_mode(int mode);
 void nv2a_gpu_set_shadow_indoor(int indoor);
+/* The level's own surfaces, a triangle list in the world (three floats a
+ * vertex, copied): with enhanced shadows one stops at the first of them
+ * beyond its caster. None: shadows go on through them, as on the console. */
+void nv2a_gpu_set_shadow_level(const float *positions, uint32_t vertices);
+int nv2a_gpu_shadow_level_wanted(void);
+/* Pixel shaders to compile in the background at the first draw, besides those
+ * this machine is known to use: for each its word count, then the words, as
+ * in the <executable>.variants list. The memory stays the caller's and must
+ * stay. Before the title starts drawing. RECOMP_SHADER_SEED=0: not used. */
+void nv2a_gpu_set_shader_seed(const uint32_t *pixel_shaders, uint32_t words);
 int nv2a_gpu_execute_state(const uint32_t program[136][4], const uint32_t valid[136], uint32_t start,
 						  const float attributes[16][4], float constants[192][4]);
 

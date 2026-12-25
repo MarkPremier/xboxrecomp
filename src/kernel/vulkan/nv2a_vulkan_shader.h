@@ -14,7 +14,7 @@
 /* HLSL to SPIR-V, the arguments D3DCompile's (`profile` vs_5_0, ps_5_0, gs_5_0
  * or cs_5_0; flags D3DCOMPILE_*). Registers become bindings of set 0:
  *   vertex b0-b2 -> 0-2, pixel b0-b2 -> 3-5, geometry b0 -> 6,
- *   t0-t11 -> 7-18, s0-s3 -> 19-22; compute b0-b1 -> 0-1, u0 -> 2.
+ *   t0-t13 -> 7-20, s0-s3 -> 21-24; compute b0-b1 -> 0-1, u0 -> 2.
  * Stage inputs and outputs get locations by semantic (the same in every
  * shader), so a vertex shader and a pixel shader meet as Direct3D's do. */
 HRESULT nv2a_vulkan_compile(const void *source, size_t size, const char *name, const D3D_SHADER_MACRO *defines,

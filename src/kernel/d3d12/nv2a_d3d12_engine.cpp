@@ -104,11 +104,11 @@ bool Engine::Init(IDXGIAdapter1 *adapter)
             !cpu_depths.Init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1024) ||
             !cpu_samplers.Init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048))
         return false;
-    for (int slot = 0; slot < 12; slot++) {
+    for (int slot = 0; slot < 14; slot++) {
         D3D12_SHADER_RESOURCE_VIEW_DESC null_desc = {};
         null_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         null_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        if (slot < 4) { null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; null_desc.Texture2D.MipLevels = 1; }
+        if (slot < 4 || slot >= 12) { null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; null_desc.Texture2D.MipLevels = 1; }
         else if (slot < 8) { null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE; null_desc.TextureCube.MipLevels = 1; }
         else { null_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D; null_desc.Texture3D.MipLevels = 1; }
         null_views[slot] = cpu_views.Allocate();
