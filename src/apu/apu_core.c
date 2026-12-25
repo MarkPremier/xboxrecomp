@@ -19,6 +19,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "native_sound.h"
 #include "apu_state.h"
 #include "apu.h"
 #include "apu_xaudio2.h"
@@ -169,6 +170,16 @@ void mcpx_apu_ram_copy(uint64_t addr, void *destination, uint32_t bytes)
  * routine never ran and no voice completion ever reached it. */
 static volatile LONG s_irq_line;
 
+/* xbox_SoundCreate (native_sound.h): the title's function for what the voices
+ * have to tell. With it there is no chip here, only its output. */
+static void (*s_service)(void);
+
+/* The title is to be interrupted. */
+static bool irq_waiting(void)
+{
+    return s_service ? xbox_sound_waiting() != 0 : InterlockedCompareExchange(&s_irq_line, 0, 0) != 0;
+}
+
 static void update_irq(MCPXAPUState *d)
 {
     if (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
@@ -217,17 +228,18 @@ extern APU_TLS uint32_t g_fs_base;
  * a worker stack for the call, a TIB of this thread's own, and a hold-off
  * while a guest thread sits at raised IRQL, which is when the single-CPU
  * console could not have taken the interrupt. The routine acknowledges by
- * writing ISTS, which drops the line through update_irq. */
+ * writing ISTS, which drops the line through update_irq. A title served by
+ * native_sound.c has its function called in the same way. */
 static void apu_deliver_irq(MCPXAPUState *d)
 {
     static int tib_ready;
     static int64_t held_since;   /* by a raised IRQL; 0: it is not */
-    uint32_t kint, routine, context;
+    uint32_t kint = 0, routine = 0, context = 0;
     uint8_t *guest_ram = (uint8_t *)(uintptr_t)xbox_GetMemoryOffset();
-    apu_guest_fn fn;
+    apu_guest_fn fn = s_service;
     int slot, force = 0;
 
-    if (!InterlockedCompareExchange(&s_irq_line, 0, 0))
+    if (!irq_waiting())
         return;
     if (xbox_IrqlBlocksInterrupts()) {
         int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
@@ -237,14 +249,16 @@ static void apu_deliver_irq(MCPXAPUState *d)
         force = 1;   /* a raise that never lowers must not silence audio */
     }
     held_since = 0;
-    kint = xbox_GetConnectedInterrupt(APU_VECTOR);
-    if (!kint)
-        return;
-    routine = *(uint32_t *)(guest_ram + kint + 0);
-    context = *(uint32_t *)(guest_ram + kint + 4);
-    fn = routine ? recomp_lookup(routine) : NULL;
-    if (!fn)
-        return;
+    if (!fn) {
+        kint = xbox_GetConnectedInterrupt(APU_VECTOR);
+        if (!kint)
+            return;
+        routine = *(uint32_t *)(guest_ram + kint + 0);
+        context = *(uint32_t *)(guest_ram + kint + 4);
+        fn = routine ? recomp_lookup(routine) : NULL;
+        if (!fn)
+            return;
+    }
     if (!tib_ready) {
         uint32_t tib = xbox_AllocThreadTib();
         if (!tib)
@@ -296,7 +310,7 @@ static void apu_deliver_irq(MCPXAPUState *d)
 
     {
         static unsigned n;
-        if (n++ < 3) {
+        if (!s_service && n++ < 3) {
             fprintf(stderr, "[APU] interrupt delivered to 0x%08X -> %s\n",
                     routine, (g_eax & 1) ? "claimed" : "declined");
             fflush(stderr);
@@ -509,6 +523,14 @@ static FILE *g_wav_emu, *g_wav_mix, *g_wav_6ch;
 static int g_wav_init;
 extern int mcpx_apu_surround_window(const int16_t (**frames)[6]);
 
+/* The six channels of the window in frame_buf: from the GP, or native_sound.c. */
+static int16_t s_native_six[256][6];
+static void surround_window(const int16_t (**frames)[6])
+{
+    if (s_service) *frames = (const int16_t (*)[6])s_native_six;
+    else mcpx_apu_surround_window(frames);
+}
+
 static void apu_wav_capture(const int16_t (*buf)[2], int n, int mix)
 {
     if (!g_wav_init) {
@@ -530,7 +552,7 @@ static void apu_wav_capture(const int16_t (*buf)[2], int n, int mix)
     }
     if (!mix && g_wav_6ch) {
         const int16_t (*surround)[6];
-        mcpx_apu_surround_window(&surround);
+        surround_window(&surround);
         fwrite(surround, sizeof(int16_t) * 6, n, g_wav_6ch);
     }
 }
@@ -619,7 +641,7 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         if (xa2_channels() == 6) {
             static int16_t surround_out[MIXER_FRAME_SAMPLES][6];
             const int16_t (*rings)[6];
-            mcpx_apu_surround_window(&rings);
+            surround_window(&rings);
             for (int i = 0; i < num_samples; i++) {
                 int left = rings[i][0] + d->monitor.frame_buf[i][0], right = rings[i][2] + d->monitor.frame_buf[i][1];
                 surround_out[i][0] = (int16_t)(left > 32767 ? 32767 : left < -32768 ? -32768 : left);
@@ -784,7 +806,7 @@ static void throttle(MCPXAPUState *d)
     while (!d->pause_requested) {
         /* A voice the title stops meanwhile (which wakes this) is reported at
          * once; it may be waiting for that. */
-        while (mcpx_apu_vp_report_stopped(d)) {
+        while (!s_service && mcpx_apu_vp_report_stopped(d)) {
             update_irq(d);
             d->set_irq = false;
             apu_deliver_irq(d);
@@ -795,14 +817,14 @@ static void throttle(MCPXAPUState *d)
             /* The title was not to be interrupted just then, as a rule for a
              * few microseconds: tried again for a while without a sleep, which
              * takes a millisecond at best. */
-            for (int64_t until = now_us + 1000; InterlockedCompareExchange(&s_irq_line, 0, 0) &&
+            for (int64_t until = now_us + 1000; irq_waiting() &&
                                                 qemu_clock_get_us(QEMU_CLOCK_REALTIME) < until;) {
                 qemu_mutex_unlock(&d->lock);
                 for (int i = 0; i < 64; i++) YieldProcessor();
                 qemu_mutex_lock(&d->lock);
                 apu_deliver_irq(d);
             }
-            if (InterlockedCompareExchange(&s_irq_line, 0, 0)) remaining_us = 1000;
+            if (irq_waiting()) remaining_us = 1000;
             frame_wait(d, remaining_us);
             apu_deliver_irq(d);
         } else {
@@ -880,7 +902,10 @@ static void apu_fault_report(const char *where, unsigned long code)
 
 #endif
 
-static void se_stage(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], bool dsp)
+enum { STAGE_VOICES, STAGE_DSP, STAGE_NATIVE };
+static const char *const k_stages[] = {"the voice processor", "the DSP frame", "the mixer"};
+
+static void se_stage(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME], int stage)
 {
 #if defined(_MSC_VER)
     unsigned long code = 0;
@@ -892,17 +917,20 @@ static void se_stage(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER
     if (sigsetjmp(here, 0)) {
         t_apu_recover = outer;
         memset(mixbins, 0, sizeof(float) * NUM_MIXBINS * NUM_SAMPLES_PER_FRAME);
-        apu_fault_report(dsp ? "the DSP frame" : "the voice processor", SIGSEGV);
+        apu_fault_report(k_stages[stage], SIGSEGV);
+        if (stage == STAGE_NATIVE) xbox_sound_faulted();
         return;
     }
     t_apu_recover = &here;
 #endif
-    if (dsp) mcpx_apu_dsp_frame(d, mixbins);
+    if (stage == STAGE_NATIVE) xbox_sound_mix(mixbins);
+    else if (stage == STAGE_DSP) mcpx_apu_dsp_frame(d, mixbins);
     else mcpx_apu_vp_frame(d, mixbins);
 #if defined(_MSC_VER)
     } __except (apu_fault_filter(code = GetExceptionCode())) {
         memset(mixbins, 0, sizeof(float) * NUM_MIXBINS * NUM_SAMPLES_PER_FRAME);
-        apu_fault_report(dsp ? "the DSP frame" : "the voice processor", code);
+        apu_fault_report(k_stages[stage], code);
+        if (stage == STAGE_NATIVE) xbox_sound_faulted();
     }
 #elif defined(__linux__)
     t_apu_recover = outer;
@@ -965,9 +993,9 @@ static void se_frame(MCPXAPUState *d)
         if (diag < 0) diag = getenv("RECOMP_APU_DIAG") != NULL;
         if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
         QueryPerformanceCounter(&t0);
-        se_stage(d, mixbins, false);
+        se_stage(d, mixbins, STAGE_VOICES);
         QueryPerformanceCounter(&t1);
-        se_stage(d, mixbins, true);
+        se_stage(d, mixbins, STAGE_DSP);
         QueryPerformanceCounter(&t2);
         mcpx_apu_monitor_frame(d);
         QueryPerformanceCounter(&t3);
@@ -985,6 +1013,38 @@ static void se_frame(MCPXAPUState *d)
     d->ep_frame_div++;
 
     mcpx_debug_end_frame();
+}
+
+/* The same block from native_sound.c. */
+static void native_frame(MCPXAPUState *d)
+{
+    static LARGE_INTEGER frequency, report;
+    static double mix_s, longest_s;
+    static int diag = -1;
+    LARGE_INTEGER t0, t1;
+    float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+    const int at = (int)(d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
+
+    if (diag < 0) diag = getenv("RECOMP_APU_DIAG") != NULL;
+    memset(mixbins, 0, sizeof mixbins);
+    QueryPerformanceCounter(&t0);
+    se_stage(d, mixbins, STAGE_NATIVE);
+    xbox_sound_output(mixbins, &d->monitor.frame_buf[at], &s_native_six[at]);
+    QueryPerformanceCounter(&t1);
+    mcpx_apu_monitor_frame(d);
+    d->ep_frame_div++;
+    if (diag) {      /* RECOMP_APU_DIAG, as in se_frame */
+        double s;
+        if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+        s = (double)(t1.QuadPart - t0.QuadPart) / frequency.QuadPart;
+        mix_s += s;
+        if (s > longest_s) longest_s = s;
+        if (t1.QuadPart - report.QuadPart >= frequency.QuadPart) {
+            fprintf(stderr, "[SOUND-TIME] last second: mix %.1f ms, the longest block %.2f ms\n", mix_s * 1000, longest_s * 1000);
+            mix_s = longest_s = 0;
+            report = t1;
+        }
+    }
 }
 
 /* ============================================================
@@ -1012,6 +1072,15 @@ static void *mcpx_apu_frame_thread(void *arg)
          * need continuous frame delivery regardless of APU register state.
          * The VP/DSP pipeline (se_frame) only runs when registers allow it. */
         throttle(d);
+
+        if (s_service) {
+            native_frame(d);
+            apu_deliver_irq(d);
+            qemu_mutex_unlock(&d->lock);   /* a software mixer's call may be waiting */
+            SwitchToThread();
+            qemu_mutex_lock(&d->lock);
+            continue;
+        }
 
         /* The doorbell ack stands in for the GP DSP, which on hardware runs
          * whatever the front end is doing. Tying it to se_frame stopped it
@@ -1150,11 +1219,13 @@ MCPXAPUState *mcpx_apu_init_standalone_mapped(
     qemu_cond_init(&d->cond);
     qemu_cond_init(&d->idle_cond);
 
-    /* Init VP (voice processor) */
-    mcpx_apu_vp_init(d);
+    if (!s_service) {
+        /* Init VP (voice processor) */
+        mcpx_apu_vp_init(d);
 
-    /* Init DSP (GP/EP - stubbed) */
-    mcpx_apu_dsp_init(d);
+        /* Init DSP (GP/EP - stubbed) */
+        mcpx_apu_dsp_init(d);
+    }
 
     /* Init software mixer for DirectSound bridge */
     mixer_init();
@@ -1169,6 +1240,12 @@ MCPXAPUState *mcpx_apu_init_standalone_mapped(
     /* Start background frame thread */
     qemu_thread_create(&d->apu_thread, "mcpx.apu_thread",
                        mcpx_apu_frame_thread, d, QEMU_THREAD_JOINABLE);
+    if (s_service) {
+        d->pause_requested = false;
+        qemu_mutex_unlock(&d->lock);
+        fprintf(stderr, "[SOUND] native mixer, %d voices\n", XBOX_SOUND_VOICES);
+        return d;
+    }
     mcpx_apu_wait_for_idle(d);
     qemu_mutex_unlock(&d->lock);
 
@@ -1177,6 +1254,16 @@ MCPXAPUState *mcpx_apu_init_standalone_mapped(
     fprintf(stderr, "[APU]   MMIO base: 0xFE800000 (512KB)\n");
     fprintf(stderr, "[APU]   VP: %d max voices, %d samples/frame\n",
             MCPX_HW_MAX_VOICES, NUM_SAMPLES_PER_FRAME);
+    return d;
+}
+
+MCPXAPUState *xbox_SoundCreate(void (*service)(void))
+{
+    MCPXAPUState *d;
+    xbox_sound_reset();
+    s_service = service;
+    d = mcpx_apu_init_standalone_mapped((uint8_t *)xbox_GetMemoryBase(), NULL);
+    if (!d) s_service = NULL;
     return d;
 }
 
@@ -1193,7 +1280,7 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
     qemu_mutex_unlock(&d->lock);
 
     qemu_thread_join(&d->apu_thread);
-    mcpx_apu_vp_finalize(d);
+    if (!s_service) mcpx_apu_vp_finalize(d);
     mcpx_apu_monitor_finalize(d);
 
     free(d);

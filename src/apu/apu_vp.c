@@ -19,6 +19,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "native_sound.h"
 #include "apu_state.h"
 #include "fpconv.h"
 #include "../kernel/xbox_memory_layout.h"
@@ -92,7 +93,7 @@ void mcpx_apu_set_resample_quality(int high)
     g_resample_high = high != 0;
 }
 
-static int voice_resampler_type(void)
+int mcpx_apu_resampler_type(void)
 {
     static int forced = -2;
     if (forced == -2) {
@@ -112,7 +113,7 @@ static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
     hrtf_filter_clear_history(&d->vp.filters[v].hrtf);
     d->vp.filters[v].gain_set = false;     /* it starts at its volume */
     if (d->vp.filters[v].resampler &&
-        d->vp.filters[v].resampler_type != voice_resampler_type()) {
+        d->vp.filters[v].resampler_type != mcpx_apu_resampler_type()) {
         /* The quality changed: the voice starts on the new converter. */
         src_delete(d->vp.filters[v].resampler);
         d->vp.filters[v].resampler = NULL;
@@ -214,6 +215,7 @@ static volatile LONG g_marks[8];
 
 void mcpx_apu_mark_voices(const uint32_t centre[8])
 {
+    xbox_sound_mark(centre);       /* a title's served by native_sound.c */
     for (int i = 0; i < 8; i++) InterlockedExchange(&g_marks[i], centre ? (LONG)centre[i] : 0);
 }
 
@@ -1222,7 +1224,7 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
     if (filter->resampler == NULL) {
         filter->voice = v;
         int err;
-        filter->resampler_type = voice_resampler_type();
+        filter->resampler_type = mcpx_apu_resampler_type();
         filter->resampler = src_callback_new(&voice_resample_callback,
                                              filter->resampler_type, 2, &err, filter);
         if (filter->resampler == NULL) {

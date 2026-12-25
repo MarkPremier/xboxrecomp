@@ -109,10 +109,31 @@ correct command results. Guest audio state transitions, sustained playback,
 spatial/effects fidelity and soundtrack coverage require separate validation.
 Audible source output alone does not establish complete audio compatibility.
 
+## Sound Without the Chip
+
+`native_sound.h` is the chip's 256 voices as a library, for a title whose
+DirectSound is replaced where it reaches the hardware. The host tells it what
+DirectSound worked out (formats, bins, volumes, pitch, filters, the filters
+that place a sound), gives it the title's own buffers and packets, and starts
+and stops the voices; there are no registers, lists, page tables, traps or
+effects programs. `xbox_SoundCreate(service)` starts the same output thread
+without the emulated processors; `service` is called, as the APU's interrupt
+was, when a voice has something to tell (`xbox_SoundEvents`): a stream's slot
+that has been played, a sound that has ended.
+
+The voices sound as the emulated ones do: decoding, resampling, low-pass and
+placing are the same arithmetic. What the effects programs made of the 32 bins
+is a fixed mix here (`xbox_sound_output`), measured from Turok Evolution's; a
+title whose programs do more, reverb for one, needs more than that. Envelopes
+other than a release, and the LFOs, are not there either. `RECOMP_APU_RESAMPLE`,
+`RECOMP_APU_WAV` and `RECOMP_AUDIO_SILENT` work as before, and
+`RECOMP_APU_DIAG` prints the time it takes.
+
 ## Files
 
 | File | LOC | Purpose |
 |------|-----|---------|
+| `native_sound.h`, `native_sound.c` | 935 | The voices without the chip, for a replaced DirectSound |
 | `apu.h` | 70 | **Public API** — init, shutdown, MMIO, mixer voices |
 | `apu_state.h` | 525 | APU state struct (VP, GP, EP, DSP core, 256 voices) |
 | `apu_regs.h` | 366 | MCPX APU register definitions and field masks |
