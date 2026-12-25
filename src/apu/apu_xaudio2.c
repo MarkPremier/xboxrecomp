@@ -295,6 +295,19 @@ static int open_device(int quiet)
         close_device();
         return 0;
     }
+    /* RECOMP_AUDIO_SILENT=1: everything runs and nothing is heard, for test
+     * runs. Before a sample is queued; without it there is no output at all. */
+    if (getenv("RECOMP_AUDIO_SILENT")) {
+        float volume = 1.0f;
+        hr = IXAudio2MasteringVoice_SetVolume(g_xa2_master, 0.0f, XAUDIO2_COMMIT_NOW);
+        IXAudio2MasteringVoice_GetVolume(g_xa2_master, &volume);
+        if (FAILED(hr) || volume != 0.0f || FAILED(IXAudio2SourceVoice_SetVolume(g_xa2_source, 0.0f, XAUDIO2_COMMIT_NOW))) {
+            fprintf(stderr, "[XA2] could not be silenced: no output\n");
+            close_device();
+            return 0;
+        }
+        fprintf(stderr, "[XA2] silent (RECOMP_AUDIO_SILENT)\n");
+    }
     apply_matrix();
     g_xa2_next_buf = 0;
     g_xa2_started = 0;

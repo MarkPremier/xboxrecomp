@@ -287,14 +287,14 @@ typedef struct MCPXAPUVoiceFilter {
     int resampler_type;            /* its SRC_SINC_* converter */
     sv_filter svf[2];
     HrtfFilter hrtf;
-    float gain[8];                 /* what each of the voice's volumes has reached */
+    float gain[9];                 /* what each of the voice's volumes has reached; the last: the centre */
     bool gain_set;                 /* false until its first block */
 } MCPXAPUVoiceFilter;
 
 /* Where a voice's sound stood at the end of the last block it was played in. */
 typedef struct MCPXAPUVoiceEnd {
-    float level[8];
-    uint8_t bin[8];
+    float level[9];
+    uint8_t bin[9];
     uint8_t list;
     bool heard, now;               /* heard and not yet let go of; played in this block */
 } MCPXAPUVoiceEnd;

@@ -446,6 +446,7 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
 #ifndef _WIN32
     return;
 #endif
+    if (getenv("RECOMP_AUDIO_SILENT")) return;
     fprintf(stderr, "[APU] XAudio2 unavailable, falling back to waveOut\n");
 
     WAVEFORMATEX wfx = { 0 };

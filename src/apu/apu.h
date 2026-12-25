@@ -40,6 +40,11 @@ int mcpx_apu_irq_pending(void);
  * overrides it. A voice takes the change when it next starts. */
 void mcpx_apu_set_resample_quality(int high);
 
+/* Voices the title wants from the centre, 256 bits (NULL: none): the centre
+ * speaker, or both sides alike with a stereo output, as loud as they were. A
+ * voice that starts anew has no mark until this is called again. */
+void mcpx_apu_mark_voices(const uint32_t centre[8]);
+
 /* Play a 440Hz test tone through the APU pipeline to verify audio output.
  * Directly programs a voice without going through DirectSound. */
 void mcpx_apu_play_test_tone(MCPXAPUState *d);

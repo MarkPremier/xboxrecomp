@@ -209,6 +209,21 @@ static void trace_voice_event(MCPXAPUState *d, uint16_t v, const char *event)
             voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFFu), voice_trace_pending[v]);
 }
 
+/* mcpx_apu_mark_voices: those from the centre. */
+static volatile LONG g_marks[8];
+
+void mcpx_apu_mark_voices(const uint32_t centre[8])
+{
+    for (int i = 0; i < 8; i++) InterlockedExchange(&g_marks[i], centre ? (LONG)centre[i] : 0);
+}
+
+static bool voice_marked(uint16_t v) { return ((uint32_t)g_marks[v / 32] >> (v % 32) & 1u) != 0; }
+
+static void voice_unmark(uint16_t v)
+{
+    if (voice_marked(v)) qatomic_and(&g_marks[v / 32], ~(1u << (v % 32)));
+}
+
 static void voice_off(MCPXAPUState *d, uint16_t v)
 {
     if (out_of_range("voice", v, MCPX_HW_MAX_VOICES)) return;
@@ -341,6 +356,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
 
         bool locked = is_voice_locked(d, (uint16_t)selected_handle);
         if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
+        voice_unmark((uint16_t)selected_handle);
 
         if (voice_event_trace()) {
             voice_trace_pending[selected_handle] = true;
@@ -1264,7 +1280,7 @@ static void voice_tail_begin(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAM
     if (!end->heard) return;
     end->heard = false;
     if (!volume_ramp_enabled()) return;
-    for (int b = 0; b < 8; b++) {
+    for (int b = 0; b < 9; b++) {
         float level = end->level[b];
         if (level == 0.0f) continue;
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) mixbins[end->bin[b]][i] += level *= TAIL_KEEP;
@@ -1446,6 +1462,13 @@ static void voice_process(MCPXAPUState *d,
         }
     }
 
+    /* From the centre (mcpx_apu_mark_voices): the sound as it is before it is
+     * placed, in the centre's bin, as loud as all the bins it leaves. */
+    const bool centred = channels == 1 && voice_marked(v);
+    float plain[NUM_SAMPLES_PER_FRAME];
+    if (centred || d->vp.filters[v].gain[8] != 0.0f)
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) plain[i] = samples[i][0];
+
     /* HRTF processing for 3D voices: one sound in, an ear's each out */
     bool placed = false;
     if (v < MCPX_HW_MAX_3D_VOICES && apu_hrtf_enabled()) {
@@ -1464,6 +1487,13 @@ static void voice_process(MCPXAPUState *d,
     MCPXAPUVoiceFilter *state = &d->vp.filters[v];
     MCPXAPUVoiceEnd *end = &d->vp.ends[v];
     if (!state->gain_set) voice_tail_begin(d, mixbins, v);   /* restarted while it played */
+    float centre = 0.0f, ear[2] = {1.0f, 1.0f};
+    if (centred && placed)         /* what its filters make of it, by power */
+        for (int e = 0; e < 2; e++) {
+            const float *c = state->hrtf.ch[e].hrir_coeff_cur;
+            ear[e] = 0.0f;
+            for (int k = 0; k < HRTF_NUM_TAPS; k++) ear[e] += c[k] * c[k];
+        }
     for (int b = 0; b < 8; b++) {
         float g = ea_value;
         float hr;
@@ -1473,6 +1503,10 @@ static void voice_process(MCPXAPUState *d,
             hr = (float)(1 << d->vp.submix_headroom[bin[b]]);
         }
         g *= attenuate(vol[b]) / hr;
+        if (centred && (bin[b] < 2 || (bin[b] > 3 && bin[b] < 10))) {   /* a speaker's, or its submix's */
+            centre += g * g * ear[b < 4 && b > 1];
+            g = 0.0f;
+        }
         /* A placed voice's first four volumes go to the submixes DirectSound
          * sets as front left, back left, front right, back right (6 8 7 9):
          * two for the left ear, two for the right. All four used to get the
@@ -1494,6 +1528,15 @@ static void voice_process(MCPXAPUState *d,
         }
         end->bin[b] = (uint8_t)bin[b];
     }
+    end->level[8] = 0.0f;
+    end->bin[8] = 2;
+    if (centred || (state->gain_set && state->gain[8] != 0.0f)) {
+        float g = fminf(sqrtf(centre), 1.0f);
+        float from = state->gain_set && volume_ramp_enabled() ? state->gain[8] : g;
+        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
+            mixbins[2][i] += end->level[8] = (from + (g - from) * (float)(i + 1) / NUM_SAMPLES_PER_FRAME) * plain[i];
+        state->gain[8] = g;
+    } else state->gain[8] = 0.0f;
     state->gain_set = true;
     end->heard = end->now = true;
     end->list = (uint8_t)voice_list;
