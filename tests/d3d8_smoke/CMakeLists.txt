@@ -19,6 +19,7 @@ if(WIN32)
         test_nv2a_shader.c
         ../../src/kernel/nv2a_pb_scan.c
         ../../src/kernel/nv2a_pb_exec.c
+        ../../src/kernel/gpu_queue.c
         ../../src/kernel/nv2a_gpu.cpp
         ../../src/kernel/nv2a_gfx_d3d11.cpp
         ../../src/kernel/nv2a_gfx_d3d12.cpp

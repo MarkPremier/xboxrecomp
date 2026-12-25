@@ -2474,6 +2474,32 @@ void xbox_Nv2aSetVblankRate(double hz)
         InterlockedExchange(&g_vblank_rate_request, (LONG)(hz * 1000.0 + 0.5));
 }
 
+/* The routine a title's native graphics library wants at every blank, instead
+ * of the chip's interrupt: there is no chip then, no registers to say what
+ * happened and no ISR or DPC to read them. It runs where the DPC would, on the
+ * timer thread with its guest stack, at DISPATCH_LEVEL. */
+static void (*volatile s_vblank_routine)(void);
+static volatile LONG s_vblank_waiting;
+
+static int kernel_start_timer(void);
+
+int xbox_SetVblankRoutine(void (*routine)(void))
+{
+    s_vblank_routine = routine;
+    return kernel_start_timer();
+}
+
+static void kernel_vblank_routine(void)
+{
+    void (*routine)(void) = s_vblank_routine;
+    int irql;
+    if (!InterlockedExchange(&s_vblank_waiting, 0) || !routine)
+        return;
+    irql = xbox_IrqlEnterInterrupt(2);
+    routine();
+    xbox_IrqlLeaveInterrupt(irql);
+}
+
 static void kernel_vblank_tick(void)
 {
     static int enabled = -1;
@@ -2516,6 +2542,10 @@ static void kernel_vblank_tick(void)
     g_vblank_last_raised = now.QuadPart;
     InterlockedIncrement(&g_vblank_count);
 
+    if (s_vblank_routine) {
+        InterlockedExchange(&s_vblank_waiting, 1);   /* one, like a queued DPC */
+        return;
+    }
     if (!xbox_GetConnectedInterrupt(NV2A_VECTOR))
         return;
 
@@ -3057,6 +3087,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         /* And not alongside the audio ISR (which only try-enters this): DirectSound's DPC
          * and ISR edit the same voice lists, which one CPU never interleaves. */
         xbox_GuestAudioGuardEnter();
+        kernel_vblank_routine();
         kernel_drain_dpcs();   /* deferred work, before due timers */
         now = (long long)GetTickCount64();
 

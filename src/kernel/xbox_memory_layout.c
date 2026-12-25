@@ -238,6 +238,9 @@ static int xbox_GuestWindowsFree(uintptr_t base)
 }
 
 static HANDLE g_nv2a_ack_thread = NULL;
+static HANDLE g_tick_count_thread = NULL;
+static volatile LONG g_tick_count_stop = 0;
+static int g_nv2a_none;
 static volatile LONG g_nv2a_ack_stop = 0;
 
 /*
@@ -1331,6 +1334,8 @@ void xbox_Nv2aAcknowledgeHandshakes(void)
      * xbox_Nv2aRegisterPointer) once per run. */
     static volatile int offsets_checked;
     uint8_t *base = (uint8_t *)g_nv2a_memory;
+    if (g_nv2a_none)
+        return;         /* the renderer's waits for the host's GPU call this too */
     if (!offsets_checked || !base) {
         for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++)
             if (!xbox_Nv2aRegisterPointer(NV2A_ACK[i].offset, 4)) {
@@ -1606,6 +1611,41 @@ fence_mirrors_tick();
 
         Sleep(0);  /* yield; the waiter is spinning on another core */
     }
+    return 0;
+}
+
+/* Before xbox_MemoryLayoutInit: a title whose graphics library is native needs
+ * no graphics chip. There are no registers then and no thread to answer for
+ * them; what still touches one faults. */
+void xbox_Nv2aNone(void)
+{
+    g_nv2a_none = 1;
+}
+
+/* The kernel's tick count, which the chip's thread keeps otherwise. */
+static DWORD WINAPI tick_count_thread(LPVOID unused)
+{
+#ifdef _WIN32       /* where Sleep(1) can be 15 ms */
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS);
+#endif
+    (void)unused;
+    while (!InterlockedCompareExchange(&g_tick_count_stop, 0, 0)) {
+        *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+                               + g_memory_offset) = GetTickCount();
+#ifdef _WIN32
+        LARGE_INTEGER due;
+        due.QuadPart = -10000;      /* 1 ms */
+        if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+            WaitForSingleObject(timer, INFINITE);
+            continue;
+        }
+#endif
+        Sleep(1);
+    }
+#ifdef _WIN32
+    if (timer)
+        CloseHandle(timer);
+#endif
     return 0;
 }
 
@@ -3030,7 +3070,9 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
      * is to bridge the D3D8 entry point that owns the loop, not to start
      * emulating NV2A. Nothing has needed that yet.
      */
-    {
+    if (g_nv2a_none) {
+        fprintf(stderr, "  NV2A: none, the title's graphics are native\n");
+    } else {
         uintptr_t nv2a_native = XBOX_NV2A_BASE + g_memory_offset;
         g_nv2a_memory = VirtualAlloc(
             (LPVOID)nv2a_native,
@@ -3211,6 +3253,8 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 
     if (g_nv2a_memory) {
         xbox_Nv2aAckStart();
+    } else if (g_nv2a_none) {
+        g_tick_count_thread = CreateThread(NULL, 0, tick_count_thread, NULL, 0, NULL);
     }
 
     /*
@@ -3485,6 +3529,12 @@ void xbox_MemoryLayoutShutdown(void)
         WaitForSingleObject(g_nv2a_ack_thread, 1000);
         CloseHandle(g_nv2a_ack_thread);
         g_nv2a_ack_thread = NULL;
+    }
+    if (g_tick_count_thread) {
+        InterlockedExchange(&g_tick_count_stop, 1);
+        WaitForSingleObject(g_tick_count_thread, 1000);
+        CloseHandle(g_tick_count_thread);
+        g_tick_count_thread = NULL;
     }
     if (g_nv2a_memory) {
         VirtualFree(g_nv2a_memory, 0, MEM_RELEASE);

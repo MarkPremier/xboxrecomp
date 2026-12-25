@@ -41,7 +41,8 @@
 /* The swizzle decoder the D3D8 layer already uses -- one implementation of
  * Morton order, not a second one that can disagree with it. */
 #include "../d3d/d3d8_swizzle.h"
-#include "../d3d/nv2a_shader_cpu.h"
+#include "gpu_state.h"
+#include "gpu_queue.h"
 #if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
 #include "nv2a_gpu.h"
 #endif
@@ -426,176 +427,13 @@ static int surface_write_refused(uint32_t base, uint32_t bytes, const char *what
 #define NV097_SET_VERTEX_DATA4F_M         0x1A00   /* + attr*16, 4 floats */
 #define NV097_SET_VERTEX_DATA4UB          0x1940
 
-/* One immediate vertex, as this file packs it for the shared draw path:
- * position float4, diffuse D3DCOLOR, texcoord0 float2. */
-#define IMM_VERTEX_DWORDS 7
-
 #define NV097_CLEAR_COLOR_MASK            0xF0   /* R,G,B,A bits */
 
-/* One vertex attribute stream, as the title describes it. Attribute 0 is
- * position; the rest are colours, texture coordinates and so on. */
-typedef struct {
-    uint32_t offset;      /* guest address of element 0 */
-    uint32_t type;        /* NV097 data type nibble */
-    uint32_t size;        /* components per element */
-    uint32_t stride;      /* bytes between elements */
-} VertexAttr;
+static GpuState s_gpu = {.cull_face = 0x405, .front_face = 0x900, .polygon_front = 0x1B02, .polygon_back = 0x1B02, .point_size = 8, .specular_power = 1.0f};
 
-#define NV_VERTEX_ATTRS 16
-#define NV_VERTEX_CACHE_SIZE 4096
-/* Dwords of INLINE_ARRAY per batch. The NV2A has no such limit: at 4096 a
- * batch of particle quads stopped at 682 vertices and the rest were dropped
- * unseen -- Turok's blood splats, which Keep decals lets pile up, vanished
- * by where the camera looked. 1 MB holds 43690 such vertices, within the
- * backend's NV2A_GPU_MAX_VERTICES. */
-#define NV_MAX_INLINE   (1u << 18)
-#define NV_MAX_IMMEDIATE 4096          /* dwords of immediate-mode vertices per batch */
-
-/* Texture stage 0, decoded from what the title programmed.
- *
- * Only stage 0: it is the only one the dashboard configures, and a stage
- * nothing writes to is a stage nothing can be sampled from. The rest arrive
- * as unhandled methods and are counted as such, which is how the next title
- * that needs them will say so. */
-typedef struct {
-    uint32_t offset;                    /* resolved guest address of texel (0,0) */
-    uint32_t raw_offset;                /* address as written by the pushbuffer */
-    uint32_t width, height;             /* from IMAGE_RECT               */
-    uint32_t pitch;                     /* bytes per row, from CONTROL1  */
-    uint32_t color;                     /* NV097 colour-format code      */
-    uint32_t raw_format;
-    uint32_t addr_u, addr_v;            /* wrap mode per axis            */
-    uint32_t addr_w, filter, control0, control0_valid, border_color;
-    uint32_t color_key;
-    float bump_matrix[4], bump_scale, bump_offset;
-    int      valid;
-} Texture;
-
-static struct {
-    VertexAttr attr[NV_VERTEX_ATTRS];
-    float uniform_attr[NV_VERTEX_ATTRS][4];
-    uint32_t uniform_valid;
-    uint32_t   prim;                    /* SET_BEGIN_END parameter, 0 = ended */
-    uint32_t   *idx;
-    uint32_t   idx_count, idx_capacity, max_index_count;
-    uint32_t   batch_array32_count;
-    uint64_t   array16_indices, array32_indices, draw_array_indices, wide_indices;
-    uint64_t   native_array32_batches;
-    /* INLINE_ARRAY payload: vertices written straight into the pushbuffer
-     * instead of into a buffer the title points at. Same vertex format, a
-     * different place to read them from. */
-    uint32_t   inline_buf[NV_MAX_INLINE];
-    uint32_t   inline_count;
-    /* Current values of the immediate-mode attributes, and how many complete
-     * vertices they have produced in this batch. */
-    float      imm_pos[4];
-    uint32_t   imm_diffuse;
-    float      imm_tex[2];
-    uint32_t   imm_count;
-    float      imm_attributes[NV_MAX_IMMEDIATE / IMM_VERTEX_DWORDS][NV_VERTEX_ATTRS][4];
-    int        immediate_active;
-    int        inline_active;
-    uint32_t   draws, verts, nonzero_draws;
-    float      min_x, max_x, min_y, max_y;
-    uint32_t color_offset, color_base, pitch, format;
-    /* The surface the last batch actually drew into. A double-buffered title
-     * has already pointed color_offset at the next buffer and cleared it by
-     * the time the flip arrives, so dumping the current one dumps the frame
-     * that has not been drawn yet -- which is how a correctly rendered
-     * sequence came out as 12 black BMPs. */
-    uint32_t drawn_offset;
-    /* The pitch and height of that surface when it was drawn. By the flip the
-     * title has usually set up the next frame's surface, and its pitch is not
-     * this one's: Turok draws its 1280x480 scene, resolves it into the
-     * 640x480 display buffer, then rebinds the scene surface before
-     * FLIP_STALL. Presenting the display buffer at the scene's 5120-byte
-     * pitch showed its top half doubled with alternate rows garbled. */
-    uint32_t drawn_pitch, drawn_height;
-    uint64_t pixels;
-    uint32_t pixel_max;   /* brightest value any pixel write carried */
-    uint32_t clip_x, clip_w, clip_y, clip_h;
-    uint32_t window_clip_valid, window_clip_type;
-    uint32_t window_clip_horizontal[8], window_clip_vertical[8];
-    uint32_t clear_color;
-    /* Clear rectangle (SET_CLEAR_RECT_*): the region CLEAR_SURFACE is meant to
-     * touch. Recorded, not applied -- the software clear uses the surface clip,
-     * which the title sets to the same region when it matters.
-     * ponytail: honour clear_rect_* here if a title is ever seen clearing a
-     * sub-region it expects the rest of the surface to survive. */
-    uint32_t clear_rect_x, clear_rect_w, clear_rect_y, clear_rect_h;
-    /* Benign render state captured so it is classified rather than counted.
-     * The software rasteriser does not act on any of it. */
-    uint32_t anti_alias_control, swath_width, stipple_enable, occlude_zstencil_en;
-    uint32_t point_params_enable, point_smooth_enable, dither_enable;
-    uint32_t transform_cxt_write_en;
-    uint32_t clears, unhandled_total;
-    /* A flush is a full GPU->CPU readback, so which guest event drives it says
-     * where to make it cheaper. See nv2a_pb_exec_report. */
-    uint32_t flush_flip, flush_semaphore, flush_wait_idle, flush_fence,
-             flush_clear, flush_raster, flush_report, flush_present;
-    uint32_t semaphore_context, semaphore_offset;
-    uint32_t report_context;
-    uint64_t report_timestamp;
-    uint32_t flip_read, flip_write, flip_modulo, flips;
-    uint32_t tris_drawn, tris_skipped_offscreen, batches_untransformed;
-    /* Why a batch came out flat. "Untextured" has two causes that look
-     * identical on screen and want opposite fixes: the batch carried no
-     * texture coordinates, or it did and the stage was not usable. */
-    uint32_t batches_textured, batches_no_uv, batches_no_tex;
-    uint32_t blend_enable, blend_sfactor, blend_dfactor;
-    uint32_t blend_equation, blend_constant, color_mask;
-    uint32_t combiner_control, shader_stage_program, transform_execution_mode;
-    uint32_t shader_clip_mode, shader_other_stage_input;
-    uint32_t shader_dot_mapping;
-    float shader_eye_vector[3];
-    uint32_t shader_eye_vector_valid;
-    uint32_t vp_program[136][4], vp_valid[136];
-    float vp_constants[192][4], viewport_offset[4], viewport_scale[4];
-    uint32_t vp_load, vp_start, constant_load, vp_words, constant_words;
-    Nv2aCpuCombiners combiners;
-    uint32_t shade_mode, alpha_enable, alpha_func, alpha_ref;
-    uint32_t shadow_func;          /* SET_SHADOW_DEPTH_FUNC, for shadow-map stages */
-    uint32_t depth_offset, depth_pitch, depth_clear, depth_enable, depth_func, depth_mask, control0;
-    uint32_t zmin_max_control, depth_range_valid;
-    float depth_clip_min, depth_clip_max;
-    uint32_t fog_enable, fog_mode;
-    float fog_parameters[3];
-    uint32_t fog_gen_mode;
-    float fog_plane[4];
-    uint32_t stencil_enable, stencil_func, stencil_ref, stencil_read_mask, stencil_write_mask;
-    uint32_t stencil_fail, stencil_depth_fail, stencil_pass;
-    uint32_t cull_enable, cull_face, front_face, polygon_front, polygon_back, point_size;
-    uint32_t polygon_offset_enable;
-    float polygon_offset_scale, polygon_offset_bias;
-    uint32_t depth_rejected, depth_written;
-    /* Fixed-function lighting. Only consulted when transform_execution_mode
-     * selects the fixed-function transform (not a vertex program); vertex
-     * programs light via microcode instead. */
-    uint32_t lighting_enable, specular_enable, light_enable_mask, color_material, light_control;
-    uint32_t normalization_enable, skin_mode, texgen_view_model;
-    uint32_t texgen[4][4], texture_matrix_enable[4];
-    float material_alpha, specular_power;
-    float specular_params[6];
-    float scene_ambient[4], material_emission[4];
-    float light_ambient[8][4], light_diffuse[8][4], light_specular[8][4];
-    float light_local_position[8][4];    /* xyz = position, w = range */
-    float light_local_attenuation[8][4]; /* xyz = constant/linear/quadratic coefficients */
-    float light_infinite_direction[8][4];
-    float light_infinite_half_vector[8][4];
-    float light_spot_direction[8][4];    /* xyz = direction, w = spot cone parameter */
-    uint32_t shader_vertices, shader_failures, shader_pixels;
-    uint32_t composite_valid;
-    float transform_data[4];
-    uint32_t state_shader_runs, state_shader_failures;
-    double raster_seconds;
-    uint64_t gpu_attribute_fetches, gpu_attribute_skips, gpu_zero_bytes_saved;
-    uint64_t gpu_memset_bytes, gpu_unique_vertices;
-    double gpu_prepare_seconds, gpu_submit_seconds;
-    uint32_t gpu_batches, cpu_batches;
-    int combiners_configured;
-    Texture extra_tex[3];
-    Texture  tex;
-} s_gpu = {.cull_face = 0x405, .front_face = 0x900, .polygon_front = 0x1B02, .polygon_back = 0x1B02, .point_size = 8, .specular_power = 1.0f};
+static void compare_draw(void);          /* gpu_queue_run.inl */
+static void compare_clear(uint32_t flags);
+static void compare_present(void);
 
 /* Mirrored for the flip-stall sampler in xbox_memory_layout.c: that sampler
  * watches for a completed present, which is exactly what s_gpu.flips counts. */
@@ -1617,6 +1455,7 @@ static void clear_surface(uint32_t param)
     uint32_t sx, sy, clip_x, clip_y, clip_w, clip_h;
     int native_clear = 0;
 
+    if (xbox_GpuQueueUse() == GPU_QUEUE_COMPARE) compare_clear(param);
     cpu_surface_scale(&sx, &sy);
     clip_x = s_gpu.clip_x * sx; clip_w = s_gpu.clip_w * sx;
     clip_y = s_gpu.clip_y * sy; clip_h = s_gpu.clip_h * sy;
@@ -2206,6 +2045,7 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
  * into the guest-RAM frame, so that frame has to take the CPU route. */
 static int pvideo_overlay_active(void)
 {
+    if (xbox_GpuQueueUse() == GPU_QUEUE_DRAW) return 0;     /* no chip: a movie is a draw like any other */
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     const volatile uint32_t *regs = (const volatile uint32_t *)(mem + 0xFD008000u);
     uint32_t buffer = regs[0x700 / 4];
@@ -2214,7 +2054,7 @@ static int pvideo_overlay_active(void)
         && ((regs[0x958 / 4 + slot] >> 16) & 3u) == 1u;
 }
 
-static void present_pvideo_overlay(uint32_t destination)
+static void present_pvideo_overlay_registers(uint32_t destination)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     const volatile uint32_t *regs = (const volatile uint32_t *)(mem + 0xFD008000u);
@@ -2283,6 +2123,12 @@ static void present_pvideo_overlay(uint32_t destination)
     if (pb_surf_trace())
         fprintf(stderr, "  [GPU] PVIDEO overlay 0x%08X %ux%u -> %ux%u at %u,%u\n",
                 source, width, height, out_width, out_height, out_x, out_y);
+}
+
+static void present_pvideo_overlay(uint32_t destination)
+{
+    if (xbox_GpuQueueUse() != GPU_QUEUE_DRAW)
+        present_pvideo_overlay_registers(destination);
 }
 
 /* Half-space fill. Barycentric edge functions rather than scanline slopes:
@@ -4081,6 +3927,7 @@ static void draw_primitive(void)
 
     if (!s_gpu.prim || !s_gpu.idx_count)
         return;
+    if (xbox_GpuQueueUse() == GPU_QUEUE_COMPARE) compare_draw();
     s_gpu.draws++;
     if ((s_gpu.draws % 200) == 0 && pb_verbose_trace())
         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
@@ -4665,6 +4512,165 @@ uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc, const uin
     return 0;
 }
 
+/* The window gets the frame just finished (a flip, or a native present). */
+static void show_drawn_surface(void)
+{
+    /* Hand the window a copy of the frame just finished.
+     *
+     * The buffer the title has finished is the one the last batch drew
+     * into, which is what drawn_offset holds and why it exists: by the
+     * flip, color_offset has already moved to the next buffer. Copying
+     * here, rather than letting the window read guest memory on its own
+     * clock, is what stops it showing a surface the rasteriser is still
+     * writing.
+     *
+     * Only that surface is published (nv2a_gpu_flip): a flip needs the
+     * presented buffer in guest RAM, not every dirty surface. Publishing
+     * all of them per flip was most of the sync cost and is what forced a
+     * per-frame re-decode of render-to-texture surfaces. */
+    if (s_gpu.pitch) {
+        extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
+        int drawn = s_gpu.drawn_offset != 0;
+        uint32_t done = drawn ? s_gpu.drawn_offset : s_gpu.color_offset;
+        uint32_t pitch = drawn && s_gpu.drawn_pitch ? s_gpu.drawn_pitch : s_gpu.pitch;
+        uint32_t present_h = drawn ? s_gpu.drawn_height : 0;
+        /* RECOMP_PRESENT_SCANOUT: present the buffer AvSetDisplayMode
+         * registered, which is what the CRTC scans out, rather than the
+         * surface the last draw hit. Turok's last draw before a flip goes
+         * to its 1280x480 scene buffer on some frames and to the 640x480
+         * display buffer on others, and alternating between the two read
+         * as flicker. Opt-in: a title that flips between two front
+         * buffers by rewriting PCRTC_START needs the drawn-surface rule. */
+        {
+            static int scanout = -1;
+            uint32_t scan_pitch = 0, scan;
+            if (scanout < 0) {
+                const char *e = getenv("RECOMP_PRESENT_SCANOUT");
+                scanout = e && *e && *e != '0';
+            }
+            if (scanout && (scan = xbox_GetDisplayFramebuffer(&scan_pitch)) != 0 && scan_pitch) {
+                uint32_t phys = scan & 0x0FFFFFFFu;
+                if (!drawn || (s_gpu.drawn_offset & 0x0FFFFFFFu) != phys)
+                    present_h = 480u;   /* the display buffer's own rows */
+                drawn = 1;
+                done = phys;
+                pitch = scan_pitch;
+            }
+        }
+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+        void *window = present_window();
+        int shown_direct = 0;
+        /* Straight from the GPU surface into the window's swap chain:
+         * no publish, no GPU wait, no CPU conversion. Not for a frame
+         * the movie overlay paints into guest RAM, or one a capture or
+         * dump wants converted on the CPU. */
+#ifdef RECOMP_GPU_NATIVE
+        extern void xbox_FramebufferWindowFrameStats(uint32_t draws);
+        xbox_FramebufferWindowFrameStats(s_gpu.draws);
+#endif
+        if (done && window && !xbox_FramebufferWantsPixels() && !pvideo_overlay_active()) {
+            uint32_t h = present_h ? present_h : s_gpu.clip_y + s_gpu.clip_h;
+            uint32_t frame_w, frame_h;
+            xbox_FramebufferSize(&frame_w, &frame_h);
+            if (nv2a_gpu_present_surface(window, (uint8_t *)xbox_GetMemoryOffset() + dma_resolve(done),
+                                         pitch, h, frame_w, frame_h, present_interval())) {
+                static int announced;
+                if (!announced++)
+                    fprintf(stderr, "[GPU] flip %u: shown from the GPU surface (0x%08X pitch %u)\n",
+                            s_gpu.flips, done, pitch);
+                xbox_FramebufferSetDirectPresent();
+                xbox_FramebufferWindowSet(dma_resolve(done), pitch);
+                xbox_FramebufferFrameShown();
+                shown_direct = 1;
+            }
+        }
+        if (shown_direct) {
+            /* shown above */
+        } else if (done) {
+            uint32_t show = done;
+            if (lazy_flip()) {
+                uint8_t *base = (uint8_t *)xbox_GetMemoryOffset() + dma_resolve(done);
+                uint32_t h = present_h ? present_h : s_gpu.clip_y + s_gpu.clip_h;
+                /* With RECOMP_ASYNC_FLIP the call returns the previous
+                 * frame's buffer (published without a GPU wait); the window
+                 * shows that, one frame behind. */
+                show = nv2a_gpu_flip(base, (size_t)pitch * (h ? h : 1u),
+                                     done, pitch);
+                if (!show) show = done;
+            } else {
+                nv2a_pb_exec_flush();
+            }
+            present_pvideo_overlay(show);
+            xbox_FramebufferWindowSet(dma_resolve(show), pitch);
+            xbox_FramebufferWindowPresent(dma_resolve(show), pitch);
+            if (window) {
+                /* Converted on the CPU; the swap chain still shows it. */
+                uint32_t frame_w, frame_h;
+                const uint32_t *pixels = xbox_FramebufferPixels(&frame_w, &frame_h);
+                static unsigned cpu_frames;
+                if (pixels && nv2a_gpu_present_pixels(window, pixels, frame_w, frame_h, present_interval())) {
+                    xbox_FramebufferSetDirectPresent();
+                    /* 1, 10, 100...: a steady stream here is a surface
+                     * the direct route never finds. */
+                    if (++cpu_frames == 1 || cpu_frames == 10 || cpu_frames == 100 || cpu_frames % 1000 == 0)
+                        fprintf(stderr, "[GPU] flip %u: shown from CPU pixels (%u so far; overlay %d)\n",
+                                s_gpu.flips, cpu_frames, pvideo_overlay_active());
+                }
+            }
+        } else {
+            nv2a_pb_exec_flush();
+        }
+#else
+        if (done) {
+            extern void xbox_FramebufferWindowSetAA(uint32_t sy);
+            extern void xbox_FramebufferWindowFrameStats(uint32_t draws);
+            uint32_t sx, sy;
+            surface_aa_scale(&sx, &sy);
+            xbox_FramebufferWindowSetAA(present_h >= 960u ? sy : 1u);
+            if (pitch == s_gpu.pitch)
+                present_pvideo_overlay(done);
+            xbox_FramebufferWindowFrameStats(s_gpu.draws);
+            xbox_FramebufferWindowSet(dma_resolve(done), pitch);
+            xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
+        }
+#endif
+    } else {
+        nv2a_pb_exec_flush();
+    }
+}
+
+/* What every way into this file starts from. */
+static void gpu_front_init(void)
+{
+    s_gpu.blend_equation = 0x8006;
+    s_gpu.color_mask = 0x01010101u;
+    s_gpu.min_x = s_gpu.min_y = 1e30f;
+    s_gpu.max_x = s_gpu.max_y = -1e30f;
+}
+
+/* A native present: the frame the queue's draws made is finished. */
+static void present_frame(void)
+{
+    s_gpu.flips++;
+    g_present_flips = s_gpu.flips;
+    flip_fps_cap();
+    cloak_marker_idle();
+    xbox_Nv2aFrameCounterFlip();
+    nv2a_gpu_check_lost();
+    show_drawn_surface();
+}
+
+/* A copy between two surfaces of the title, in guest memory. */
+static void surface_copy(uint32_t to, uint32_t to_pitch, uint32_t from, uint32_t from_pitch,
+                         uint32_t row_bytes, uint32_t rows)
+{
+    uint8_t *memory = (uint8_t *)xbox_GetMemoryOffset();
+    uint32_t y;
+    nv2a_pb_exec_flush();
+    for (y = 0; y < rows; y++)
+        memmove(memory + to + (size_t)y * to_pitch, memory + from + (size_t)y * from_pitch, row_bytes);
+}
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     static int inited;
@@ -4682,10 +4688,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     if (!inited) {
         inited = 1;
         verbose = pb_verbose_trace();
-        s_gpu.blend_equation = 0x8006;
-        s_gpu.color_mask = 0x01010101u;
-        s_gpu.min_x = s_gpu.min_y = 1e30f;
-        s_gpu.max_x = s_gpu.max_y = -1e30f;
+        gpu_front_init();
     }
     /* Bring-up: the first parameters each surface method carries. A wrong
      * pitch or clip is indistinguishable from a method never arriving unless
@@ -5449,6 +5452,7 @@ state_switch:
         return;
 
     case NV097_FLIP_STALL:
+        if (xbox_GpuQueueUse() == GPU_QUEUE_COMPARE) compare_present();
         flip_fps_cap();
         s_gpu.flush_flip++;
         cloak_marker_idle();
@@ -5461,128 +5465,7 @@ state_switch:
 #if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
         nv2a_gpu_check_lost();
 #endif
-        /* Hand the window a copy of the frame just finished.
-         *
-         * The buffer the title has finished is the one the last batch drew
-         * into, which is what drawn_offset holds and why it exists: by the
-         * flip, color_offset has already moved to the next buffer. Copying
-         * here, rather than letting the window read guest memory on its own
-         * clock, is what stops it showing a surface the rasteriser is still
-         * writing.
-         *
-         * Only that surface is published (nv2a_gpu_flip): a flip needs the
-         * presented buffer in guest RAM, not every dirty surface. Publishing
-         * all of them per flip was most of the sync cost and is what forced a
-         * per-frame re-decode of render-to-texture surfaces. */
-        if (s_gpu.pitch) {
-            extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
-            int drawn = s_gpu.drawn_offset != 0;
-            uint32_t done = drawn ? s_gpu.drawn_offset : s_gpu.color_offset;
-            uint32_t pitch = drawn && s_gpu.drawn_pitch ? s_gpu.drawn_pitch : s_gpu.pitch;
-            uint32_t present_h = drawn ? s_gpu.drawn_height : 0;
-            /* RECOMP_PRESENT_SCANOUT: present the buffer AvSetDisplayMode
-             * registered, which is what the CRTC scans out, rather than the
-             * surface the last draw hit. Turok's last draw before a flip goes
-             * to its 1280x480 scene buffer on some frames and to the 640x480
-             * display buffer on others, and alternating between the two read
-             * as flicker. Opt-in: a title that flips between two front
-             * buffers by rewriting PCRTC_START needs the drawn-surface rule. */
-            {
-                static int scanout = -1;
-                uint32_t scan_pitch = 0, scan;
-                if (scanout < 0) {
-                    const char *e = getenv("RECOMP_PRESENT_SCANOUT");
-                    scanout = e && *e && *e != '0';
-                }
-                if (scanout && (scan = xbox_GetDisplayFramebuffer(&scan_pitch)) != 0 && scan_pitch) {
-                    uint32_t phys = scan & 0x0FFFFFFFu;
-                    if (!drawn || (s_gpu.drawn_offset & 0x0FFFFFFFu) != phys)
-                        present_h = 480u;   /* the display buffer's own rows */
-                    drawn = 1;
-                    done = phys;
-                    pitch = scan_pitch;
-                }
-            }
-#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
-            void *window = present_window();
-            int shown_direct = 0;
-            /* Straight from the GPU surface into the window's swap chain:
-             * no publish, no GPU wait, no CPU conversion. Not for a frame
-             * the movie overlay paints into guest RAM, or one a capture or
-             * dump wants converted on the CPU. */
-#ifdef RECOMP_GPU_NATIVE
-            extern void xbox_FramebufferWindowFrameStats(uint32_t draws);
-            xbox_FramebufferWindowFrameStats(s_gpu.draws);
-#endif
-            if (done && window && !xbox_FramebufferWantsPixels() && !pvideo_overlay_active()) {
-                uint32_t h = present_h ? present_h : s_gpu.clip_y + s_gpu.clip_h;
-                uint32_t frame_w, frame_h;
-                xbox_FramebufferSize(&frame_w, &frame_h);
-                if (nv2a_gpu_present_surface(window, (uint8_t *)xbox_GetMemoryOffset() + dma_resolve(done),
-                                             pitch, h, frame_w, frame_h, present_interval())) {
-                    static int announced;
-                    if (!announced++)
-                        fprintf(stderr, "[GPU] flip %u: shown from the GPU surface (0x%08X pitch %u)\n",
-                                s_gpu.flips, done, pitch);
-                    xbox_FramebufferSetDirectPresent();
-                    xbox_FramebufferWindowSet(dma_resolve(done), pitch);
-                    xbox_FramebufferFrameShown();
-                    shown_direct = 1;
-                }
-            }
-            if (shown_direct) {
-                /* shown above */
-            } else if (done) {
-                uint32_t show = done;
-                if (lazy_flip()) {
-                    uint8_t *base = (uint8_t *)xbox_GetMemoryOffset() + dma_resolve(done);
-                    uint32_t h = present_h ? present_h : s_gpu.clip_y + s_gpu.clip_h;
-                    /* With RECOMP_ASYNC_FLIP the call returns the previous
-                     * frame's buffer (published without a GPU wait); the window
-                     * shows that, one frame behind. */
-                    show = nv2a_gpu_flip(base, (size_t)pitch * (h ? h : 1u),
-                                         done, pitch);
-                    if (!show) show = done;
-                } else {
-                    nv2a_pb_exec_flush();
-                }
-                present_pvideo_overlay(show);
-                xbox_FramebufferWindowSet(dma_resolve(show), pitch);
-                xbox_FramebufferWindowPresent(dma_resolve(show), pitch);
-                if (window) {
-                    /* Converted on the CPU; the swap chain still shows it. */
-                    uint32_t frame_w, frame_h;
-                    const uint32_t *pixels = xbox_FramebufferPixels(&frame_w, &frame_h);
-                    static unsigned cpu_frames;
-                    if (pixels && nv2a_gpu_present_pixels(window, pixels, frame_w, frame_h, present_interval())) {
-                        xbox_FramebufferSetDirectPresent();
-                        /* 1, 10, 100...: a steady stream here is a surface
-                         * the direct route never finds. */
-                        if (++cpu_frames == 1 || cpu_frames == 10 || cpu_frames == 100 || cpu_frames % 1000 == 0)
-                            fprintf(stderr, "[GPU] flip %u: shown from CPU pixels (%u so far; overlay %d)\n",
-                                    s_gpu.flips, cpu_frames, pvideo_overlay_active());
-                    }
-                }
-            } else {
-                nv2a_pb_exec_flush();
-            }
-#else
-            if (done) {
-                extern void xbox_FramebufferWindowSetAA(uint32_t sy);
-                extern void xbox_FramebufferWindowFrameStats(uint32_t draws);
-                uint32_t sx, sy;
-                surface_aa_scale(&sx, &sy);
-                xbox_FramebufferWindowSetAA(present_h >= 960u ? sy : 1u);
-                if (pitch == s_gpu.pitch)
-                    present_pvideo_overlay(done);
-                xbox_FramebufferWindowFrameStats(s_gpu.draws);
-                xbox_FramebufferWindowSet(dma_resolve(done), pitch);
-                xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
-            }
-#endif
-        } else {
-            nv2a_pb_exec_flush();
-        }
+        show_drawn_surface();
         if (pb_verbose_trace()) {
             static unsigned n;
             if (n++ < 8) {
@@ -6058,3 +5941,5 @@ void nv2a_pb_exec_report(void)
     }
     }    fflush(stderr);
 }
+
+#include "gpu_queue_run.inl"
