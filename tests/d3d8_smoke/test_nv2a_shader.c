@@ -1520,6 +1520,10 @@ static void test_gpu_shadow_level(float height, float near_plane)
         check("nor where little of it is turned to the light", near_grey(shadow_face(map, in_shadow, beside, 0.2f, 1), 255));
         check("and has it in place, fading as it turns", near_grey(shadow_face(map, away, in_shadow, 0.8f, 1), 51));
         check("gone where it is turned away", near_grey(shadow_face(map, away, in_shadow, 0.02f, 1), 250));
+        /* The light runs down a wall: no bands of the map's texels on it. */
+        static const float under[3] = {4.4f, 0.3f, 4}, up_wall[3] = {4.5f, 9, 4}, up_ramp[3] = {14, 10, 4};
+        check("a slope has its whole shadow", near_grey(shadow_face(map, up_ramp, under, 0.8f, 0), 0));
+        check("a wall the light runs along has none", near_grey(shadow_face(map, up_wall, under, 0.8f, 0), 255));
     }
     nv2a_gpu_set_shadow_level(NULL, 0);
     check_color("a level taken away", shadow_receive(map, 3, 4, -8, 4), dark);

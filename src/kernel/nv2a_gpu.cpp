@@ -5195,7 +5195,22 @@ static bool shadow_light_of(const float (*rows)[4], float light[2])
     light[1] = light[0] * q[3] - r[3];
     return light[0] > 65535.0f && light[0] < 6.5e6f && light[1] > 0 && light[1] < 1e12f;
 }
-static float shadow_light[2];   /* the last such light drawn with, or 0 */
+/* And how far from its middle, as a share of the map, it puts what stands a
+ * unit aside at a unit's distance: across and down. For the angle its light
+ * meets a surface at (light_grazing, nv2a_gpu_shader.h); 0 where its middle is
+ * not the map's. */
+static void shadow_light_spread(const float (*rows)[4], float width, float height, float spread[2])
+{
+    const float *q = rows[3], size[2] = {width, height};
+    spread[0] = spread[1] = 0;
+    for (int row = 0; row < 2; row++) {
+        float along = rows[row][0] * q[0] + rows[row][1] * q[1] + rows[row][2] * q[2], aside = 0;
+        for (int axis = 0; axis < 3; axis++) aside += (rows[row][axis] - along * q[axis]) * (rows[row][axis] - along * q[axis]);
+        if (!(size[row] > 0) || std::fabs(along / size[row] - 0.5f) > 0.01f || !(aside > 0)) { spread[0] = spread[1] = 0; return; }
+        spread[row] = std::sqrt(aside) / size[row];
+    }
+}
+static float shadow_light[4];   /* the last such light drawn with and its spread, or 0 */
 
 /* The shadow limit (enhanced shadows). The title's shadow map holds only its
  * creatures, so a shadow went on through every floor, balcony and wall behind
@@ -7834,8 +7849,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         if (binding.shadow && shadow_view_exact) {
             /* A placed thing's rows are for its own place; the light is the same. */
             float light[2];
-            if (stage == 3 && state->vertex_program && state->vertex_constants && shadow_light_of(state->vertex_constants + 144, light))
-                std::memcpy(shadow_light, light, sizeof shadow_light);
+            if (stage == 3 && state->vertex_program && state->vertex_constants && shadow_light_of(state->vertex_constants + 144, light)) {
+                shadow_light[0] = light[0]; shadow_light[1] = light[1];
+                shadow_light_spread(state->vertex_constants + 144, (float)binding.width, (float)binding.height, shadow_light + 2);
+            }
             std::memcpy(constants.shadow_light, shadow_light, sizeof shadow_light);
         }
         Nv2aGpuTexture smoothed;

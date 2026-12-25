@@ -776,6 +776,19 @@ void pixel_lighting(inout Pixel pixel);
 #ifndef NV_SHADOW_TOLERANCE
 #define NV_SHADOW_TOLERANCE 0.25
 #endif
+/* How much of its shadow a surface takes by the angle the light meets it at:
+   place is a pixel's s/size, t/size and q in the light's measure. Down a wall
+   the light runs along, the map's texels are drawn out into bands from top to
+   bottom, and hardly any of that light falls on it for a shadow to take away.
+   All of it from a quarter up (four times the length of what casts it), none
+   under a twelfth. */
+float light_grazing(float3 place) {
+ if(!(shadowLight.z>0 && shadowLight.w>0))return 1;
+ float3 at=float3((place.xy-0.5*place.z)/shadowLight.zw,place.z);
+ float3 normal=cross(ddx(at),ddy(at));
+ float size=dot(normal,normal)*dot(at,at);
+ return size>0?smoothstep(0.08,0.25,abs(dot(normal,at))/sqrt(size)):1;
+}
 #ifdef NV_LEVEL_SHADOW
 /* The shadow on a level surface whose four textures leave no stage for the
    shadow map (level_shadow_rows, nv2a_gpu.cpp): the compare the title's other
@@ -788,6 +801,7 @@ float level_shadow(Pixel input) {
  float4 at=float4(input.motionNow.xy,input.motionNow.w,1);
  float3 place=float3(dot(levelShadow[0],at),dot(levelShadow[1],at),dot(levelShadow[2],at));
  float3 across=ddx(place),down=ddy(place),normal=cross(across,down);
+ float grazing=light_grazing(place);
  float3 camera=float3(levelShadow[0].w,levelShadow[1].w,levelShadow[2].w);
  if(!(place.z>0) || dot(normal,camera-place)*dot(normal,-place)<=0)return 1;
  float2 uv=place.xy/place.z;
@@ -803,7 +817,7 @@ float level_shadow(Pixel input) {
   lit[corner]=shadowMap.Load(int3(texel,0))*65535>reference ||
               depth>shadowLimit.Load(int3(texel*limitSize/size,0))*65535?1:0;
  }
- return lerp(lerp(lit.x,lit.y,blend.x),lerp(lit.z,lit.w,blend.x),blend.y);
+ return lerp(1,lerp(lerp(lit.x,lit.y,blend.x),lerp(lit.z,lit.w,blend.x),blend.y),grazing);
 }
 #endif
 PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
@@ -929,7 +943,8 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    if((textureFlags&262144) && stage==3) {
     float4 at=float4(input.motionNow.xy,input.motionNow.w,1);
     float3 place=float3(dot(levelShadow[0],at),dot(levelShadow[1],at),dot(levelShadow[2],at));
-    facing=place.z>0?saturate(coordinate.w/place.z):0;
+    facing=light_grazing(place);
+    facing*=place.z>0?saturate(coordinate.w/place.z):0;
     if(facing>0) {
      uv=place.xy/place.z;
      uvw.z=shadowLight.x-shadowLight.y/place.z;
