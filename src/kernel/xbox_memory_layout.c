@@ -665,6 +665,7 @@ int xbox_PosixMmioFault(void *context, uintptr_t fault)
     extern int apu_hook_handle_mmio_posix(void *ctx, uint32_t va);
     extern int xbox_OhciOwnsAddress(uint32_t va);
     extern int xbox_OhciHandleMmio(void *ctx, uint32_t va);
+    extern void xbox_ApuFaultRecover(uintptr_t pc, uintptr_t address);
 
     uintptr_t va = fault - (uintptr_t)xbox_GetMemoryOffset();
     if (va >= 0xFE800000u && va < 0xFE880000u)
@@ -673,6 +674,9 @@ int xbox_PosixMmioFault(void *context, uintptr_t fault)
         return 1;
     if (va <= UINT32_MAX && xbox_OhciOwnsAddress((uint32_t)va))
         return xbox_OhciHandleMmio(context, (uint32_t)va);
+    /* Within the emulated APU: it goes on without that frame, and this does
+     * not come back. */
+    xbox_ApuFaultRecover((uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP], fault);
 #else
     (void)context;
     (void)fault;

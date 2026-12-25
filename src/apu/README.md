@@ -52,8 +52,19 @@ XAudio2 queue saturation applies backpressure while releasing the APU lock.
 The waveOut fallback also waits before reusing an in-flight buffer. Submission
 failures and two-second queue stalls are reported and stop host output,
 rather than silently dropping packets or overwriting a playing buffer.
-Windows requests 1ms timer resolution for this audio cadence and balances
-the request on monitor shutdown.
+Windows waits between packets on a high-resolution timer of the frame
+thread's own; the process's timer resolution is left alone.
+
+A title's Stop can spin until its voice is reported idle. The hardware walks
+its lists every 0.67ms, but the frames here are made eight at a time, so a
+voice the title stops wakes the frame thread and is reported between frames
+(`mcpx_apu_vp_report_stopped`). An interrupt the title cannot take at that
+instant is tried again for up to a millisecond without sleeping.
+
+A fault inside the emulated APU is contained: that frame or register write
+is dropped, the fault logged, and the title goes on. Windows uses structured
+exceptions; on Linux the host's SIGSEGV handler must pass faults to
+`xbox_PosixMmioFault` and be installed with SA_NODEFER.
 
 The Windows producer uses MMCSS Audio scheduling. Packet deadlines retain
 up to eight packet intervals of catch-up rather than discarding time after

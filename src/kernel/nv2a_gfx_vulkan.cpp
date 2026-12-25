@@ -92,34 +92,27 @@ VkSamplerAddressMode address_of(gfx::Address address)
     }
 }
 
-template <class... T> std::string key_of(const T &...fields)
+gfx::StateKey blend_key(const gfx::BlendDesc &d)
 {
-    std::string key;
-    (key.append((const char *)&fields, sizeof fields), ...);
-    return key;
-}
-
-std::string blend_key(const gfx::BlendDesc &d)
-{
-    return key_of(d.alpha_to_coverage, d.enable, d.source, d.destination, d.operation, d.source_alpha,
+    return gfx::StateKey::of(d.alpha_to_coverage, d.enable, d.source, d.destination, d.operation, d.source_alpha,
                   d.destination_alpha, d.operation_alpha, d.write_mask);
 }
 
 /* Without the scissor test, which is set per draw. */
-std::string raster_key(const gfx::RasterDesc &d)
+gfx::StateKey raster_key(const gfx::RasterDesc &d)
 {
-    return key_of(d.cull, d.front_counter_clockwise, d.wireframe, d.depth_clip, d.multisample, d.line_antialias,
+    return gfx::StateKey::of(d.cull, d.front_counter_clockwise, d.wireframe, d.depth_clip, d.multisample, d.line_antialias,
                   d.depth_bias, d.slope_scaled_depth_bias, d.depth_bias_clamp);
 }
 
-std::string depth_key(const gfx::DepthDesc &d)
+gfx::StateKey depth_key(const gfx::DepthDesc &d)
 {
-    return key_of(d.depth_enable, d.depth_write, d.depth_compare, d.stencil_enable, d.stencil_read_mask,
+    return gfx::StateKey::of(d.depth_enable, d.depth_write, d.depth_compare, d.stencil_enable, d.stencil_read_mask,
                   d.stencil_write_mask, d.front.fail, d.front.depth_fail, d.front.pass, d.front.compare,
                   d.back.fail, d.back.depth_fail, d.back.pass, d.back.compare);
 }
 
-uint64_t hash_of(const std::string &key) { return HashBytes(key.data(), key.size()); }
+uint64_t hash_of(const gfx::StateKey &key) { return HashBytes(key.data(), key.size()); }
 
 void retire_view(Engine &engine, VkImageView view)
 {
@@ -449,8 +442,8 @@ public:
 
     void set_blend(const gfx::BlendDesc &blend, const float factor[4]) override
     {
-        std::string key = blend_key(blend);
-        if (key != blend_key_) { blend_key_ = std::move(key); blend_ = blend; blend_hash_ = hash_of(blend_key_); pipeline_dirty_ = true; }
+        gfx::StateKey key = blend_key(blend);
+        if (key != blend_key_) { blend_key_ = key; blend_ = blend; blend_hash_ = hash_of(blend_key_); pipeline_dirty_ = true; }
         static const float ones[4] = {1, 1, 1, 1};
         const float *wanted = factor ? factor : ones;
         if (std::memcmp(wanted, blend_factor_, sizeof blend_factor_)) {
@@ -461,16 +454,16 @@ public:
 
     void set_raster(const gfx::RasterDesc &raster) override
     {
-        std::string key = raster_key(raster);
-        if (key != raster_key_) { raster_key_ = std::move(key); raster_hash_ = hash_of(raster_key_); pipeline_dirty_ = true; }
+        gfx::StateKey key = raster_key(raster);
+        if (key != raster_key_) { raster_key_ = key; raster_hash_ = hash_of(raster_key_); pipeline_dirty_ = true; }
         if (raster.scissor != raster_.scissor) viewports_dirty_ = true;
         raster_ = raster;
     }
 
     void set_depth(const gfx::DepthDesc &depth, uint32_t reference) override
     {
-        std::string key = depth_key(depth);
-        if (key != depth_key_) { depth_key_ = std::move(key); depth_state_ = depth; depth_hash_ = hash_of(depth_key_); pipeline_dirty_ = true; }
+        gfx::StateKey key = depth_key(depth);
+        if (key != depth_key_) { depth_key_ = key; depth_state_ = depth; depth_hash_ = hash_of(depth_key_); pipeline_dirty_ = true; }
         if (reference != stencil_ref_) { stencil_ref_ = reference; dynamic_dirty_ = true; }
     }
 
@@ -1760,7 +1753,7 @@ private:
     gfx::BlendDesc blend_;
     gfx::RasterDesc raster_;
     gfx::DepthDesc depth_state_;
-    std::string blend_key_ = blend_key(gfx::BlendDesc()), raster_key_ = raster_key(gfx::RasterDesc()),
+    gfx::StateKey blend_key_ = blend_key(gfx::BlendDesc()), raster_key_ = raster_key(gfx::RasterDesc()),
                 depth_key_ = depth_key(gfx::DepthDesc());
     uint64_t blend_hash_ = hash_of(blend_key_), raster_hash_ = hash_of(raster_key_), depth_hash_ = hash_of(depth_key_);
     float blend_factor_[4] = {1, 1, 1, 1};

@@ -2420,8 +2420,16 @@ static VertexVariant *get_vertex_shader(const Nv2aGpuDraw &state, bool *pending,
     if (!words) return nullptr;
     /* Finished compiles are installed by get_pixel_shader, which runs first:
      * installing here could evict the pixel shader this draw just took. */
-    for (auto &cached : vertex_variants) if (cached.input_mask == mask && cached.key.size() == words &&
-        !std::memcmp(cached.key.data(), state.vertex_program + state.vertex_start, words * sizeof(uint32_t))) {
+    const auto matches = [&](const VertexVariant &cached) {
+        return cached.input_mask == mask && cached.key.size() == words &&
+            !std::memcmp(cached.key.data(), state.vertex_program + state.vertex_start, words * sizeof(uint32_t));
+    };
+    /* The one the draw before used, then each. */
+    static size_t last = 0;
+    if (last < vertex_variants.size() && !matches(vertex_variants[last])) last = vertex_variants.size();
+    for (size_t at = last < vertex_variants.size() ? last : 0; at < vertex_variants.size(); at++) if (matches(vertex_variants[at])) {
+        auto &cached = vertex_variants[at];
+        last = at;
         cached.last_used = ++shader_use_serial;
         gpu_timing.vertex_shader_hits++;
         note_vertex_variant(cached);
@@ -2503,7 +2511,12 @@ static gfx::Shader *get_pixel_shader(const Nv2aGpuDraw &state, uint32_t window_c
      * against the compiled variants. */
     static const bool generic_only = std::getenv("RECOMP_SHADER_GENERIC") && *std::getenv("RECOMP_SHADER_GENERIC") == '1';
     if (generic_only && generic_pixel_shader) return generic_pixel_shader.get();
-    for (auto &cached : shader_variants) if (cached.key == variant.key) {
+    /* The one the draw before used, then each. */
+    static size_t last = 0;
+    if (last < shader_variants.size() && !(shader_variants[last].key == variant.key)) last = shader_variants.size();
+    for (size_t at = last < shader_variants.size() ? last : 0; at < shader_variants.size(); at++) if (shader_variants[at].key == variant.key) {
+        auto &cached = shader_variants[at];
+        last = at;
         cached.last_used = ++shader_use_serial;
         gpu_timing.pixel_shader_hits++;
         note_pixel_variant(cached);

@@ -75,7 +75,9 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
      * a title that waits on one waits forever, and the only way to work out
      * what it is waiting for is to see the register traffic that precedes the
      * wait. */
-    if (getenv("RECOMP_APU_TRACE")) {
+    static int trace = -1;   /* asked once: the title comes here many times a frame */
+    if (trace < 0) trace = getenv("RECOMP_APU_TRACE") != NULL;
+    if (trace) {
         static unsigned n;
         if (n++ < 400) {
             uint64_t v = g_apu_state

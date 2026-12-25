@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstring>
 #include <cstdint>
 #include <atomic>
 #include <utility>
@@ -213,6 +214,31 @@ struct SamplerDesc {
 };
 
 class Sampler : public Object {};
+
+/* A state description's fields as a key, compared and hashed by its bytes.
+ * Made for every draw, so it has no memory of its own to ask for. */
+class StateKey {
+public:
+    template <class... T> static StateKey of(const T &...fields)
+    {
+        static_assert((sizeof(T) + ...) <= kRoom, "StateKey::kRoom");
+        StateKey key;
+        ((std::memcpy(key.bytes_ + key.size_, &fields, sizeof fields), key.size_ += (uint32_t)sizeof fields), ...);
+        return key;
+    }
+    const char *data() const { return bytes_; }
+    size_t size() const { return size_; }
+    bool operator==(const StateKey &other) const
+    {
+        return size_ == other.size_ && !std::memcmp(bytes_, other.bytes_, size_);
+    }
+    bool operator!=(const StateKey &other) const { return !(*this == other); }
+
+private:
+    static constexpr size_t kRoom = 60;
+    char bytes_[kRoom];
+    uint32_t size_ = 0;
+};
 
 /* ---- per-draw memory ----------------------------------------------------- */
 

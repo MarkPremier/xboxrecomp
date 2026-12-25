@@ -123,35 +123,27 @@ D3D12_COMPARISON_FUNC compare_of(Compare compare) { return (D3D12_COMPARISON_FUN
 D3D12_STENCIL_OP stencil_of(StencilOp op) { return (D3D12_STENCIL_OP)((int)op + 1); }
 D3D12_TEXTURE_ADDRESS_MODE address_of(Address address) { return (D3D12_TEXTURE_ADDRESS_MODE)((int)address + 1); }
 
-/* A description's fields as a key (each built field by field: no padding). */
-template <class... T> std::string key_of(const T &...fields)
+StateKey blend_key(const BlendDesc &d)
 {
-    std::string key;
-    (key.append((const char *)&fields, sizeof fields), ...);
-    return key;
-}
-
-std::string blend_key(const BlendDesc &d)
-{
-    return key_of(d.alpha_to_coverage, d.enable, d.source, d.destination, d.operation, d.source_alpha,
+    return StateKey::of(d.alpha_to_coverage, d.enable, d.source, d.destination, d.operation, d.source_alpha,
                   d.destination_alpha, d.operation_alpha, d.write_mask);
 }
 
 /* Without the scissor test: that is set per draw, not in the pipeline. */
-std::string raster_key(const RasterDesc &d)
+StateKey raster_key(const RasterDesc &d)
 {
-    return key_of(d.cull, d.front_counter_clockwise, d.wireframe, d.depth_clip, d.multisample, d.line_antialias,
+    return StateKey::of(d.cull, d.front_counter_clockwise, d.wireframe, d.depth_clip, d.multisample, d.line_antialias,
                   d.depth_bias, d.slope_scaled_depth_bias, d.depth_bias_clamp);
 }
 
-std::string depth_key(const DepthDesc &d)
+StateKey depth_key(const DepthDesc &d)
 {
-    return key_of(d.depth_enable, d.depth_write, d.depth_compare, d.stencil_enable, d.stencil_read_mask,
+    return StateKey::of(d.depth_enable, d.depth_write, d.depth_compare, d.stencil_enable, d.stencil_read_mask,
                   d.stencil_write_mask, d.front.fail, d.front.depth_fail, d.front.pass, d.front.compare,
                   d.back.fail, d.back.depth_fail, d.back.pass, d.back.compare);
 }
 
-uint64_t hash_of(const std::string &key) { return d12::HashBytes(key.data(), key.size()); }
+uint64_t hash_of(const StateKey &key) { return d12::HashBytes(key.data(), key.size()); }
 
 bool writable_state(D3D12_RESOURCE_STATES state)
 {
@@ -405,24 +397,24 @@ public:
 
     void set_blend(const BlendDesc &blend, const float factor[4]) override
     {
-        std::string key = blend_key(blend);
-        if (key != blend_key_) { blend_key_ = std::move(key); blend_ = blend; blend_hash_ = hash_of(blend_key_); pipeline_dirty_ = true; }
+        StateKey key = blend_key(blend);
+        if (key != blend_key_) { blend_key_ = key; blend_ = blend; blend_hash_ = hash_of(blend_key_); pipeline_dirty_ = true; }
         static const float ones[4] = {1, 1, 1, 1};
         std::memcpy(blend_factor_, factor ? factor : ones, sizeof blend_factor_);
     }
 
     void set_raster(const RasterDesc &raster) override
     {
-        std::string key = raster_key(raster);
-        if (key != raster_key_) { raster_key_ = std::move(key); raster_hash_ = hash_of(raster_key_); pipeline_dirty_ = true; }
+        StateKey key = raster_key(raster);
+        if (key != raster_key_) { raster_key_ = key; raster_hash_ = hash_of(raster_key_); pipeline_dirty_ = true; }
         if (raster.scissor != raster_.scissor) viewports_dirty_ = true;
         raster_ = raster;
     }
 
     void set_depth(const DepthDesc &depth, uint32_t reference) override
     {
-        std::string key = depth_key(depth);
-        if (key != depth_key_) { depth_key_ = std::move(key); depth_state_ = depth; depth_hash_ = hash_of(depth_key_); pipeline_dirty_ = true; }
+        StateKey key = depth_key(depth);
+        if (key != depth_key_) { depth_key_ = key; depth_state_ = depth; depth_hash_ = hash_of(depth_key_); pipeline_dirty_ = true; }
         stencil_ref_ = reference;
     }
 
@@ -1448,7 +1440,7 @@ private:
     BlendDesc blend_;
     RasterDesc raster_;
     DepthDesc depth_state_;
-    std::string blend_key_ = blend_key(BlendDesc()), raster_key_ = raster_key(RasterDesc()),
+    StateKey blend_key_ = blend_key(BlendDesc()), raster_key_ = raster_key(RasterDesc()),
                 depth_key_ = depth_key(DepthDesc());
     uint64_t blend_hash_ = hash_of(blend_key_), raster_hash_ = hash_of(raster_key_), depth_hash_ = hash_of(depth_key_);
     float blend_factor_[4] = {1, 1, 1, 1};

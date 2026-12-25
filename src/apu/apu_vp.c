@@ -240,6 +240,11 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
     set_notify_status(d, v, notifier, NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
 }
 
+/* Voices the title has stopped and not heard back about: a bit each. */
+static volatile LONG g_stopped[MCPX_HW_MAX_VOICES / 32];
+
+static bool voice_stopped(uint16_t v) { return ((uint32_t)g_stopped[v / 32] >> (v % 32) & 1u) != 0; }
+
 /* Wait only for this voice's current slice before granting the guest's lock.
  * An atomic bit alone let the VP keep advancing a locked active voice, or
  * finish an old slice after VOICE_ON reset its position and resampler.
@@ -256,6 +261,7 @@ static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
         InterlockedAnd64(word, (LONG64)~mask);
     }
     qemu_mutex_unlock(&d->vp.voice_guard[v]);
+    if (!lock && voice_stopped(v)) mcpx_apu_wake(d);
 }
 
 static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
@@ -357,6 +363,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         bool locked = is_voice_locked(d, (uint16_t)selected_handle);
         if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
         voice_unmark((uint16_t)selected_handle);
+        qatomic_and(&g_stopped[selected_handle / 32], ~(1u << (selected_handle % 32)));
 
         if (voice_event_trace()) {
             voice_trace_pending[selected_handle] = true;
@@ -448,6 +455,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         bool locked = is_voice_locked(d, (uint16_t)selected_handle);
         if (!locked) voice_lock(d, (uint16_t)selected_handle, true);
 
+        trace_voice_event(d, (uint16_t)selected_handle, "release");
         uint16_t rr;
         rr = (uint16_t)voice_get_mask(d, (uint16_t)selected_handle,
             NV_PAVS_VOICE_TAR_LFO_ENV, NV_PAVS_VOICE_TAR_LFO_ENV_EA_RELEASERATE);
@@ -475,6 +483,10 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         qemu_mutex_lock(&d->vp.voice_guard[selected_handle]);
         voice_off(d, (uint16_t)selected_handle);
         qemu_mutex_unlock(&d->vp.voice_guard[selected_handle]);
+        /* The frame thread reports it now if it is between frames
+         * (mcpx_apu_vp_report_stopped). */
+        qatomic_or(&g_stopped[selected_handle / 32], 1u << (selected_handle % 32));
+        mcpx_apu_wake(d);
         break;
 
     case NV1BA0_PIO_VOICE_PAUSE:
@@ -1654,10 +1666,53 @@ static void voice_lock_wait_report(const VoiceLockWait *wait)
  * Simplified single-threaded version (no worker threads initially)
  * ============================================================ */
 
+static uint32_t idle_reported[MCPX_HW_MAX_VOICES], idle_serial;   /* when each was last reported idle */
+
+/* The front end's trap for a voice found idle, checked under its guard. */
+static bool voice_report_idle(MCPXAPUState *d, uint16_t v)
+{
+    bool report = false;
+    if ((d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) == NV_PAPU_FECTL_FEMETHMODE_TRAPPED) return false;
+    qemu_mutex_lock(&d->vp.voice_guard[v]);
+    if (!is_voice_locked(d, v) &&
+        !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
+        idle_reported[v] = ++idle_serial;
+        qatomic_and(&g_stopped[v / 32], ~(1u << (v % 32)));
+        fe_method(d, SE2FE_IDLE_VOICE, v);
+        report = true;
+    }
+    qemu_mutex_unlock(&d->vp.voice_guard[v]);
+    return report;
+}
+
+/* Between frames: a voice the title has just stopped, reported idle.
+ *
+ * DirectSound's Stop spins until the voice is reported (sub_001B404B in Turok
+ * Evolution, reading the clock). The hardware walks its lists every 0.67 ms,
+ * so that is short; the frames here are made eight at a time, every 5.3 ms,
+ * and each sound stopped held the game up for as much -- two or three in one
+ * of its frames made a hitch of 10 to 15 ms, several a second.
+ *
+ * True with a trap raised; the caller delivers the interrupt and asks again. */
+bool mcpx_apu_vp_report_stopped(MCPXAPUState *d)
+{
+    uint32_t any = 0;
+    for (int i = 0; i < MCPX_HW_MAX_VOICES / 32; i++) any |= (uint32_t)g_stopped[i];
+    if (!any) return false;
+    for (int list = 0; list < 3; list++) {
+        uint32_t v = d->regs[voice_list_regs[list].top];
+        for (int i = 0; i < MCPX_HW_MAX_VOICES && v < MCPX_HW_MAX_VOICES; i++) {
+            if (voice_stopped((uint16_t)v) && voice_report_idle(d, (uint16_t)v)) return true;
+            v = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                               NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+        }
+    }
+    return false;
+}
+
 void mcpx_apu_vp_frame(MCPXAPUState *d,
                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
-    static uint32_t idle_reported[MCPX_HW_MAX_VOICES], idle_serial;   /* when each was last reported idle */
     int idle_pick = -1;
     uint16_t waiting[MCPX_HW_MAX_VOICES];     /* active, but locked as the walk came by */
     uint8_t waiting_list[MCPX_HW_MAX_VOICES];
@@ -1859,16 +1914,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
      * leaves linked -- a stereo stream's other half, whose report it ignores
      * -- and the title's wait for the voice it stopped (sub_001B404B) ran to
      * its 5 s timeout: Turok Evolution's New Game, after the start press. */
-    if (idle_pick >= 0 && (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) != NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
-        uint16_t v = (uint16_t)idle_pick;
-        qemu_mutex_lock(&d->vp.voice_guard[v]);
-        if (!is_voice_locked(d, v) &&
-            !voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
-            idle_reported[v] = ++idle_serial;
-            fe_method(d, SE2FE_IDLE_VOICE, v);
-        }
-        qemu_mutex_unlock(&d->vp.voice_guard[v]);
-    }
+    if (idle_pick >= 0) voice_report_idle(d, (uint16_t)idle_pick);
 
     /* VP monitor output */
     if (d->monitor.point == MCPX_APU_DEBUG_MON_VP) {

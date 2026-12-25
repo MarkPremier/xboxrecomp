@@ -221,7 +221,7 @@ extern APU_TLS uint32_t g_fs_base;
 static void apu_deliver_irq(MCPXAPUState *d)
 {
     static int tib_ready;
-    static unsigned held_off;
+    static int64_t held_since;   /* by a raised IRQL; 0: it is not */
     uint32_t kint, routine, context;
     uint8_t *guest_ram = (uint8_t *)(uintptr_t)xbox_GetMemoryOffset();
     apu_guest_fn fn;
@@ -230,11 +230,13 @@ static void apu_deliver_irq(MCPXAPUState *d)
     if (!InterlockedCompareExchange(&s_irq_line, 0, 0))
         return;
     if (xbox_IrqlBlocksInterrupts()) {
-        if (++held_off <= 50)
+        int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+        if (!held_since) held_since = now;
+        if (now - held_since < 33000)   /* 50 frames */
             return;
         force = 1;   /* a raise that never lowers must not silence audio */
     }
-    held_off = 0;
+    held_since = 0;
     kint = xbox_GetConnectedInterrupt(APU_VECTOR);
     if (!kint)
         return;
@@ -693,6 +695,52 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
  * Throttle (timing control for frame pacing)
  * ============================================================ */
 
+#if defined(_WIN32)
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+static HANDLE g_frame_wake;   /* mcpx_apu_wake, for a thread in frame_wait */
+#endif
+
+/* The frame thread has something to look at: a pause, a voice stopped. */
+void mcpx_apu_wake(MCPXAPUState *d)
+{
+    qemu_cond_signal(&d->cond);
+#if defined(_WIN32)
+    if (g_frame_wake) SetEvent(g_frame_wake);
+#endif
+}
+
+/* The frame thread's wait between frames, d->lock let go meanwhile, over
+ * early at a mcpx_apu_wake. By a high-resolution timer: a condition's wait
+ * ends on the system's 15.6 ms tick, so waits of 5 ms took 8 to 15 and the
+ * frames came in bursts. (timeBeginPeriod would do too, but for the whole
+ * process, and that slowed Turok Evolution's intro movie to a few fps.) */
+static void frame_wait(MCPXAPUState *d, int64_t us)
+{
+#if defined(_WIN32)
+    static HANDLE timer;
+    static bool tried;
+    if (!tried) {
+        tried = true;
+        timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (timer) g_frame_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    }
+    if (timer && g_frame_wake) {
+        LARGE_INTEGER due;
+        due.QuadPart = -us * 10;
+        if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+            HANDLE either[2] = {timer, g_frame_wake};
+            qemu_mutex_unlock(&d->lock);
+            WaitForMultipleObjects(2, either, FALSE, (DWORD)(us / 1000 + 20));
+            qemu_mutex_lock(&d->lock);
+            return;
+        }
+    }
+#endif
+    qemu_cond_timedwait(&d->cond, &d->lock, (int)((us + 999) / 1000));
+}
+
 static void throttle(MCPXAPUState *d)
 {
     if (d->ep_frame_div % 8) {
@@ -734,10 +782,29 @@ static void throttle(MCPXAPUState *d)
     }
 
     while (!d->pause_requested) {
+        /* A voice the title stops meanwhile (which wakes this) is reported at
+         * once; it may be waiting for that. */
+        while (mcpx_apu_vp_report_stopped(d)) {
+            update_irq(d);
+            d->set_irq = false;
+            apu_deliver_irq(d);
+        }
         now_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-        int64_t remaining_ms = (d->next_frame_time_us - now_us) / 1000;
-        if (remaining_ms > 0) {
-            qemu_cond_timedwait(&d->cond, &d->lock, (int)remaining_ms);
+        int64_t remaining_us = d->next_frame_time_us - now_us;
+        if (remaining_us >= 1000) {
+            /* The title was not to be interrupted just then, as a rule for a
+             * few microseconds: tried again for a while without a sleep, which
+             * takes a millisecond at best. */
+            for (int64_t until = now_us + 1000; InterlockedCompareExchange(&s_irq_line, 0, 0) &&
+                                                qemu_clock_get_us(QEMU_CLOCK_REALTIME) < until;) {
+                qemu_mutex_unlock(&d->lock);
+                for (int i = 0; i < 64; i++) YieldProcessor();
+                qemu_mutex_lock(&d->lock);
+                apu_deliver_irq(d);
+            }
+            if (InterlockedCompareExchange(&s_irq_line, 0, 0)) remaining_us = 1000;
+            frame_wait(d, remaining_us);
+            apu_deliver_irq(d);
         } else {
             break;
         }
@@ -753,7 +820,11 @@ static void throttle(MCPXAPUState *d)
 
 static double g_apu_yield_s;     /* RECOMP_APU_DIAG: time given away to the title */
 
-#if defined(_MSC_VER)
+#if defined(__linux__)
+#include <setjmp.h>
+#include <signal.h>
+#endif
+#if defined(_MSC_VER) || defined(__linux__)
 /* Containment. The emulated APU walks voice lists, SGE tables and DSP code
  * that the title is rewriting as it goes, with no lock between them (on
  * hardware a half-written value only plays a wrong sample); each crash so
@@ -766,6 +837,22 @@ static double g_apu_yield_s;     /* RECOMP_APU_DIAG: time given away to the titl
  * the game goes on (register writes still run, as DirectSound waits on them). */
 static volatile LONG g_apu_faults;
 
+#if defined(__linux__)
+/* Where a fault on this thread goes on from, while a stage or a write runs. */
+static __thread sigjmp_buf *t_apu_recover;
+
+/* From the fault handler (xbox_PosixMmioFault), with a fault no register
+ * page explains. The handler must not have the signal blocked (SA_NODEFER):
+ * a register write runs inside it, and the mask is left as it is here. */
+void xbox_ApuFaultRecover(uintptr_t pc, uintptr_t address)
+{
+    sigjmp_buf *recover = t_apu_recover;
+    if (!recover) return;
+    fprintf(stderr, "[APU] fault at %p, address %p\n", (void *)pc, (void *)address);
+    t_apu_recover = NULL;
+    siglongjmp(*recover, 1);
+}
+#else
 static int apu_fault_filter(unsigned long code)
 {
     switch (code) {
@@ -777,6 +864,7 @@ static int apu_fault_filter(unsigned long code)
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#endif
 
 static bool apu_fault_limit(void)
 {
@@ -798,6 +886,16 @@ static void se_stage(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER
     unsigned long code = 0;
     if (apu_fault_limit()) return;
     __try {
+#elif defined(__linux__)
+    sigjmp_buf here, *outer = t_apu_recover;
+    if (apu_fault_limit()) return;
+    if (sigsetjmp(here, 0)) {
+        t_apu_recover = outer;
+        memset(mixbins, 0, sizeof(float) * NUM_MIXBINS * NUM_SAMPLES_PER_FRAME);
+        apu_fault_report(dsp ? "the DSP frame" : "the voice processor", SIGSEGV);
+        return;
+    }
+    t_apu_recover = &here;
 #endif
     if (dsp) mcpx_apu_dsp_frame(d, mixbins);
     else mcpx_apu_vp_frame(d, mixbins);
@@ -806,6 +904,8 @@ static void se_stage(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER
         memset(mixbins, 0, sizeof(float) * NUM_MIXBINS * NUM_SAMPLES_PER_FRAME);
         apu_fault_report(dsp ? "the DSP frame" : "the voice processor", code);
     }
+#elif defined(__linux__)
+    t_apu_recover = outer;
 #endif
 }
 
@@ -819,6 +919,16 @@ static void apu_write_guarded(void (*write)(void *, hwaddr, uint64_t, unsigned i
     } __except (apu_fault_filter(code = GetExceptionCode())) {
         apu_fault_report("a register write", code);
     }
+#elif defined(__linux__)
+    sigjmp_buf here, *outer = t_apu_recover;
+    if (sigsetjmp(here, 0)) {
+        t_apu_recover = outer;
+        apu_fault_report("a register write", SIGSEGV);
+        return;
+    }
+    t_apu_recover = &here;
+    write(d, addr, val, size);
+    t_apu_recover = outer;
 #else
     write(d, addr, val, size);
 #endif
@@ -975,7 +1085,7 @@ static void *mcpx_apu_frame_thread(void *arg)
 static void mcpx_apu_wait_for_idle(MCPXAPUState *d)
 {
     d->pause_requested = true;
-    qemu_cond_signal(&d->cond);
+    mcpx_apu_wake(d);
     while (!d->is_idle) {
         qemu_cond_wait(&d->idle_cond, &d->lock);
     }

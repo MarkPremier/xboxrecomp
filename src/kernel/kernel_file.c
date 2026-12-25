@@ -762,9 +762,16 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
             clean_path += 4;
         if (FileName && FileName->Buffer) {
             WCHAR pattern_wide[MAX_PATH];
-            MultiByteToWideChar(CP_ACP, 0, FileName->Buffer, FileName->Length,
-                                pattern_wide, MAX_PATH);
-            pattern_wide[FileName->Length] = L'\0';
+            int pattern_len = FileName->Length
+                ? MultiByteToWideChar(CP_ACP, 0, FileName->Buffer, FileName->Length,
+                                      pattern_wide, MAX_PATH - 1) : 0;
+            /* A pattern that does not fit names no file. */
+            if ((FileName->Length && pattern_len <= 0) ||
+                    wcslen(clean_path) + (size_t)pattern_len + 2 > MAX_PATH) {
+                IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
+                return STATUS_UNSUCCESSFUL;
+            }
+            pattern_wide[pattern_len] = L'\0';
             swprintf_s(search_path, MAX_PATH, L"%s\\%s", clean_path, pattern_wide);
         } else {
             swprintf_s(search_path, MAX_PATH, L"%s\\*", clean_path);

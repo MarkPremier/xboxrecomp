@@ -198,30 +198,30 @@ D3D11_TEXTURE_ADDRESS_MODE address_of(Address address)
     return (D3D11_TEXTURE_ADDRESS_MODE)((int)address + 1);   /* WRAP = 1 .. MIRROR_ONCE = 5 */
 }
 
-/* A description's bytes as a map key (each is built field by field, so the
- * padding is never part of it). */
-template <class... T> std::string key_of(const T &...fields)
-{
-    std::string key;
-    (key.append((const char *)&fields, sizeof fields), ...);
-    return key;
-}
+struct StateKeyHash {
+    size_t operator()(const StateKey &key) const
+    {
+        uint64_t hash = 14695981039346656037ull;   /* FNV-1a */
+        for (size_t i = 0; i < key.size(); i++) hash = (hash ^ (uint8_t)key.data()[i]) * 1099511628211ull;
+        return (size_t)hash;
+    }
+};
 
-std::string blend_key(const BlendDesc &d)
+StateKey blend_key(const BlendDesc &d)
 {
-    return key_of(d.alpha_to_coverage, d.enable, d.source, d.destination, d.operation, d.source_alpha,
+    return StateKey::of(d.alpha_to_coverage, d.enable, d.source, d.destination, d.operation, d.source_alpha,
                   d.destination_alpha, d.operation_alpha, d.write_mask);
 }
 
-std::string raster_key(const RasterDesc &d)
+StateKey raster_key(const RasterDesc &d)
 {
-    return key_of(d.cull, d.front_counter_clockwise, d.wireframe, d.depth_clip, d.scissor, d.multisample,
+    return StateKey::of(d.cull, d.front_counter_clockwise, d.wireframe, d.depth_clip, d.scissor, d.multisample,
                   d.line_antialias, d.depth_bias, d.slope_scaled_depth_bias, d.depth_bias_clamp);
 }
 
-std::string depth_key(const DepthDesc &d)
+StateKey depth_key(const DepthDesc &d)
 {
-    return key_of(d.depth_enable, d.depth_write, d.depth_compare, d.stencil_enable, d.stencil_read_mask,
+    return StateKey::of(d.depth_enable, d.depth_write, d.depth_compare, d.stencil_enable, d.stencil_read_mask,
                   d.stencil_write_mask, d.front.fail, d.front.depth_fail, d.front.pass, d.front.compare,
                   d.back.fail, d.back.depth_fail, d.back.pass, d.back.compare);
 }
@@ -762,9 +762,9 @@ private:
     std::unordered_map<uint32_t, Timer> timers_;
     std::vector<Timer> spare_timers_;   /* finished timers' queries, used again */
     uint32_t timer_serial_ = 0;
-    std::unordered_map<std::string, ComPtr<ID3D11BlendState>> blend_states_;
-    std::unordered_map<std::string, ComPtr<ID3D11RasterizerState>> raster_states_;
-    std::unordered_map<std::string, ComPtr<ID3D11DepthStencilState>> depth_states_;
+    std::unordered_map<StateKey, ComPtr<ID3D11BlendState>, StateKeyHash> blend_states_;
+    std::unordered_map<StateKey, ComPtr<ID3D11RasterizerState>, StateKeyHash> raster_states_;
+    std::unordered_map<StateKey, ComPtr<ID3D11DepthStencilState>, StateKeyHash> depth_states_;
 };
 
 /* ---- the swap chain ------------------------------------------------------ */
