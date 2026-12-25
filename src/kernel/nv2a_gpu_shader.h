@@ -76,8 +76,13 @@ Texture3D volume2 : register(t10);
    Mist and falls (1 and 2) are kept apart from water (6 and 7, otherwise the
    same); 11 and 12 are 3 and 4 for the mist itself, drawn after the water:
    dimmed only by the water in front of it, by as much as that hides, as if
-   the water had come after it.
-   Those borrow stage 3's cube slot, so a draw with a cube there never fades
+   the water had come after it. 8 and 9 are 3 and 4 for a particle that only
+   adds light.
+   Behind mist or falls a draw is blended as if it had come before them: they
+   put the colour F over what is behind and let the part T of it through
+   (seeThroughTint, F and T), so a colour C behind them shows as F + T * C.
+   Dimming each draw instead let many puffs of a cloud add up to a solid one.
+   Those borrow stage 2's and 3's cube slots, so a draw with a cube there never fades
    (its volume slot is the soft particles' fog). */
 #ifndef NV_SEE_THROUGH
 #define NV_SEE_THROUGH 0
@@ -85,10 +90,12 @@ Texture3D volume2 : register(t10);
 #ifndef NV_SEE_FADE
 #define NV_SEE_FADE 0.15
 #endif
-#define NV_SEE_FADES ((NV_SEE_THROUGH>=3 && NV_SEE_THROUGH<=5) || NV_SEE_THROUGH>=11)
+#define NV_SEE_FADES ((NV_SEE_THROUGH>=3 && NV_SEE_THROUGH<=5) || NV_SEE_THROUGH>=8)
 #if NV_SEE_FADES
 Texture2D<float4> seeThroughW : register(t7);
-#define cube3 cube2
+Texture2D<float4> seeThroughTint : register(t6);
+#define cube3 cube1
+#define cube2 cube1
 #else
 TextureCube cube3 : register(t7);
 #endif
@@ -651,9 +658,19 @@ PixelOutput finish_pixel(float4 color,Pixel input,bool frontFacing) {
   keep=lerp(1,front.b,behind);
 #else
   behind*=smoothstep(0,0.6,1-front.b);
-  if(input.depthW>0 && front.r>0 && front.r<65000)
-   behind=max(behind,saturate((input.depthW-front.r*1.01)/(front.r*0.03+1e-3))*smoothstep(0,0.6,front.a));
   keep=lerp(1,NV_SEE_FADE,behind);
+  if(input.depthW>0 && front.r>0 && front.r<65000) {
+   float under=saturate((input.depthW-front.r*1.01)/(front.r*0.03+1e-3));
+   float4 tint=seeThroughTint.Load(int3(input.position.xy,0));
+   tint=lerp(float4(0,0,0,1),float4(tint.rgb,saturate(tint.a)),under);
+#if NV_SEE_THROUGH==4
+   tint.rgb*=output.color.a;   /* its colour is already times its alpha */
+#elif NV_SEE_THROUGH>=8
+   tint.rgb=0;
+#endif
+   output.color.rgb=output.color.rgb*tint.a+tint.rgb;
+   behind=max(behind,under*smoothstep(0,0.6,front.a));   /* for NV_SEE_DEBUG */
+  }
 #endif
 #ifdef NV_SEE_DEBUG
   /* RECOMP_SEE_THROUGH_DEBUG=1: what fades shown magenta, unfaded */
@@ -665,7 +682,7 @@ PixelOutput finish_pixel(float4 color,Pixel input,bool frontFacing) {
 #else
   output.color.a*=keep;
 #endif
-#if NV_SEE_THROUGH==4 || NV_SEE_THROUGH==12
+#if NV_SEE_THROUGH==4 || NV_SEE_THROUGH==9 || NV_SEE_THROUGH==12
   output.color.rgb*=keep;
 #endif
  }

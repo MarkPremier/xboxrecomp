@@ -1531,6 +1531,103 @@ static void test_gpu_shadow_level(float height, float near_plane)
     nv2a_gpu_invalidate();
 }
 
+/* Particles behind a waterfall (see_through, nv2a_gpu.cpp). The title draws
+ * the falls, then a cloud of puffs; the marks around each let the renderer
+ * blend a puff behind the falls as if it had come before them. So the marked
+ * picture, falls first, must be the unmarked one with the puffs first -- also
+ * for many puffs over one another, which once added up to a solid cloud. */
+static uint32_t see_color[64], see_depth[64];
+
+static int see_volume(void *context, uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t *color)
+{
+    (void)context; (void)level; (void)x; (void)y; (void)z;
+    *color = 0xFFFFFFFF;
+    return 1;
+}
+
+static void see_draw(float w, float red, float green, float blue, float alpha, uint32_t source, uint32_t destination)
+{
+    static uint32_t white = 0xFFFFFFFF;
+    Nv2aGpuDraw state = {0};
+    Nv2aGpuVertex vertices[3] = {0};
+    uint32_t index;
+    state.color = (uint8_t *)see_color; state.depth = (uint8_t *)see_depth;
+    state.width = state.height = state.clip_width = state.clip_height = 8;
+    state.pitch = state.depth_pitch = 32; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
+    state.depth_format = 2; state.depth_enable = 1; state.depth_function = 0x207;
+    state.blend_enable = source != 0; state.blend_source = source; state.blend_destination = destination;
+    state.blend_equation = 0x8006;
+    state.stage_program = 1u | (2u << 15); state.combiners.control = 1;
+    state.combiners.rgb_input[0] = 0x08040000; state.combiners.rgb_output[0] = 0xC00;
+    state.combiners.alpha_input[0] = 0x00002014; state.combiners.alpha_output[0] = 0xC00;
+    state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
+    for (index = 0; index < 4; index += 3) {
+        Nv2aGpuTexture *texture = &state.textures[index];
+        texture->source = (const uint8_t *)&white; texture->source_bytes = 4; texture->pitch = 4;
+        texture->width = texture->height = 1; texture->linear = index == 0;
+        texture->decode = gpu_decode; texture->decode_context = &white;
+        if (index == 3) { texture->depth = 1; texture->format = 0x06; texture->decode_volume = see_volume; }
+    }
+    for (index = 0; index < 3; index++) {
+        vertices[index].position[2] = 100; vertices[index].position[3] = w;
+        vertices[index].diffuse[0] = red; vertices[index].diffuse[1] = green;
+        vertices[index].diffuse[2] = blue; vertices[index].diffuse[3] = alpha;
+        vertices[index].texture[0][3] = vertices[index].texture[3][3] = 1;
+    }
+    vertices[1].position[0] = 16; vertices[2].position[1] = 16;
+    check("see-through draw accepted", nv2a_gpu_draw(&state, vertices, 3));
+}
+
+static void see_falls(void)
+{
+    see_draw(20, 0.80f, 0.85f, 0.90f, 0.45f, 0x302, 0x303);
+    see_draw(18, 0.60f, 0.65f, 0.70f, 0.40f, 0x302, 0x303);
+}
+
+static void see_puffs(float w, uint32_t kind)
+{
+    uint32_t count = kind == 3 ? 1 : kind == 1 ? 6 : 30;
+    while (count--) {
+        if (kind == 0) see_draw(w, 0.45f, 0.30f, 0.15f, 0.30f, 0x302, 0x303);
+        else if (kind == 1) see_draw(w, 0.45f, 0.30f, 0.15f, 0.25f, 0x302, 1);
+        else if (kind == 2) see_draw(w, 0.135f, 0.090f, 0.045f, 0.30f, 1, 0x303);
+        else see_draw(w, 0.45f, 0.30f, 0.15f, 1, 0, 0);
+    }
+}
+
+static uint32_t see_picture(int marked, int puffs_first, float w, uint32_t kind)
+{
+    uint32_t index;
+    nv2a_gpu_invalidate();
+    for (index = 0; index < 64; index++) { see_color[index] = 0xFF305070; see_depth[index] = 0xFFFFFF00; }
+    if (puffs_first) see_puffs(w, kind);
+    if (marked) nv2a_gpu_host_marker(0x5EE00001u);
+    see_falls();
+    if (marked) { nv2a_gpu_host_marker(0x5EE00002u); nv2a_gpu_host_marker(0x5EE00003u); }
+    if (!puffs_first) see_puffs(w, kind);
+    if (marked) nv2a_gpu_host_marker(0x5EE00004u);
+    nv2a_gpu_sync();
+    return see_color[9];
+}
+
+static void test_gpu_see_through(void)
+{
+    static const char *const kinds[] = {"smoke", "sparks", "smoke times its alpha", "a solid piece"};
+    uint32_t kind;
+    for (kind = 0; kind < 4; kind++) {
+        uint32_t behind = see_picture(1, 0, 60, kind), first = see_picture(0, 1, 60, kind);
+        uint32_t before = see_picture(1, 0, 6, kind), last = see_picture(0, 0, 6, kind);
+        int shift, near_enough = 1;
+        /* Each blend rounds to a whole step. */
+        for (shift = 0; shift < 24; shift += 8)
+            if (abs((int)((behind >> shift) & 255u) - (int)((first >> shift) & 255u)) > 4) near_enough = 0;
+        printf("see-through, %s: behind the falls %08X, drawn before them %08X; in front %08X, unmarked %08X\n",
+               kinds[kind], behind, first, before, last);
+        check("particles behind the falls as if drawn before them", near_enough);
+        check_color_near("particles in front of the falls as they were", before, last);
+    }
+}
+
 int main(void)
 {
     TestVertex *vertices;
@@ -1582,6 +1679,7 @@ int main(void)
     test_gpu_shadow_level(100, 0.1f);
     test_gpu_shadow_level(1005, 0.1f);    /* the title's farthest light seen */
     test_gpu_shadow_level(1005, 251);
+    test_gpu_see_through();
     _putenv_s("RECOMP_FB_DUMP", "");
     _putenv_s("RECOMP_TEX_DUMP", "");
     _putenv_s("RECOMP_RASTER_TEST", "");
