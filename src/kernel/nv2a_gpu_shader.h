@@ -806,21 +806,24 @@ float light_grazing(float3 place) {
  float size=dot(normal,normal)*dot(at,at);
  return size>0?smoothstep(0.08,0.25,abs(dot(normal,at))/sqrt(size)):1;
 }
+/* Whether the pixel's face is turned from the light: the camera and the light
+   (at the origin of its own measure) on different sides of its plane. */
+bool turned_from_light(float3 place) {
+ float3 normal=cross(ddx(place),ddy(place)),camera=float3(levelShadow[0].w,levelShadow[1].w,levelShadow[2].w);
+ return dot(normal,camera-place)*dot(normal,-place)<=0;
+}
 #ifdef NV_LEVEL_SHADOW
 /* The shadow on a level surface whose four textures leave no stage for the
    shadow map (level_shadow_rows, nv2a_gpu.cpp): the compare the title's other
    surfaces make in stage 3 (below), at the place found from the screen's.
    1 lit, 0 shadowed. A surface turned from the light takes none, as in the
-   title's terrain programs: the camera and the light on different sides of
-   its plane, both at known places in the light's own measure (the light at
-   its origin). */
+   title's terrain programs. */
 float level_shadow(Pixel input) {
  float4 at=float4(input.motionNow.xy,input.motionNow.w,1);
  float3 place=float3(dot(levelShadow[0],at),dot(levelShadow[1],at),dot(levelShadow[2],at));
- float3 across=ddx(place),down=ddy(place),normal=cross(across,down);
  float grazing=light_grazing(place);
- float3 camera=float3(levelShadow[0].w,levelShadow[1].w,levelShadow[2].w);
- if(!(place.z>0) || dot(normal,camera-place)*dot(normal,-place)<=0)return 1;
+ bool turned=turned_from_light(place);
+ if(!(place.z>0) || turned)return 1;
  float2 uv=place.xy/place.z;
  if(any(uv<=0) || any(uv>=1))return 1;
  float left=shadowLight.y/place.z,depth=shadowLight.x-left;
@@ -955,17 +958,26 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    if(textureInfo[stage].z!=0)uv/=textureInfo[stage].xy;
    /* 262144: a level surface (level_shadow_placed, nv2a_gpu.cpp). Its own
     * coordinate is no place in the map on a face partly turned from the
-    * light, but its q is the true one's share turned to it. */
+    * light, but its q is the true one's share turned to it. A placed thing
+    * (a door, a pillar: stage 2) has its true place wherever it is turned.
+    * Its own dark side keeps its own shadow; what comes through it from the
+    * other side is ended below (turned). */
    float facing=1;
-   if((textureFlags&262144) && stage==3) {
+   bool turned=false;
+   if((textureFlags&262144) && stage>=2) {
     float4 at=float4(input.motionNow.xy,input.motionNow.w,1);
     float3 place=float3(dot(levelShadow[0],at),dot(levelShadow[1],at),dot(levelShadow[2],at));
-    facing=light_grazing(place);
-    facing*=place.z>0?saturate(coordinate.w/place.z):0;
-    if(facing>0) {
-     uv=place.xy/place.z;
-     uvw.z=shadowLight.x-shadowLight.y/place.z;
+    float grazing=light_grazing(place),share=place.z>0?coordinate.w/place.z:0;
+    turned=turned_from_light(place);
+    if(stage==3) {
+     facing=grazing*saturate(share);
+     if(facing>0) {
+      uv=place.xy/place.z;
+      uvw.z=shadowLight.x-shadowLight.y/place.z;
+     }
     }
+    else if(abs(share-1)>0.01)turned=false;   /* not where it was taken to be */
+    else if(!turned)facing=grazing;
    }
    float maxDepth=(textureFlags&128)?16777215.0:65535.0;
    float reference=clamp(uvw.z,0,maxDepth);   /* stored OP reference, as xemu does */
@@ -1018,14 +1030,21 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
     if(gap.y>gap.x)lit[tap]=max(lit[tap],smoothstep(gap.x,gap.y,uvw.z-depth));
    }
    if(textureFlags&131072) {
-    /* Each of the four texels against the limit of its own block. */
+    /* Each of the four texels against the limit of its own block. That is
+     * the first surface beyond the caster and kShadowReach (1, nv2a_gpu.cpp)
+     * more, for the surface itself to take the shadow. A face turned from
+     * the light is never that surface: down a pillar's far side the shadow
+     * on its top went on for the reach. */
+    float beyond=uvw.z;
+    if(turned && shadowLight.y>0 && beyond<shadowLight.x)
+     beyond=min(shadowLight.x-shadowLight.y/(shadowLight.y/(shadowLight.x-beyond)+1.1),maxDepth);
     float2 limitSize;
     shadowLimit.GetDimensions(limitSize.x,limitSize.y);
     float2 first=floor(uv*size-0.5);
     bool ended=false;
     [unroll]for(uint corner=0;corner<4;corner++) {
      float2 texel=clamp(first+float2(corner==1||corner==2,corner<2),0,size-1);
-     if(lit[corner]<1 && uvw.z>shadowLimit.Load(int3(texel*limitSize/size,0))*maxDepth) {lit[corner]=1;ended=true;}
+     if(lit[corner]<1 && beyond>shadowLimit.Load(int3(texel*limitSize/size,0))*maxDepth) {lit[corner]=1;ended=true;}
     }
 #ifdef NV_SHADOW_LIMIT_SHOW
     if(ended)discard;

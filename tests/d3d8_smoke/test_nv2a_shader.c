@@ -1392,28 +1392,40 @@ static uint32_t shadow_shiny(float x, float y, float z, int from_below)
  * place `share` of the way from its far side to that corner. The far side's
  * two corners are turned from the light where asked: the title's programs
  * give those a place in the map of 0, 0, 0, 0. */
-static uint32_t shadow_face(uint8_t *map, const float from[3], const float at[3], float share, int turned)
+static uint32_t shadow_face(uint8_t *map, const float from[3], const float at[3], float share, int turned, int placed)
 {
     static uint32_t color[64], depth[64];
     const float view[3][3] = {{4, 0.5f, 0.3f}, {0.2f, 1.0f, 4}, {0.1f, -1.0f, 0.05f}}, middle[3] = {-2.5f, 2.5f, 20};
+    /* A placed thing's place in the world: turned a quarter, half as large
+     * again and moved. The renderer has the projection from its own. */
+    static const float thing[3][4] = {{0,0,1.5f,7}, {0,1.5f,0,-3}, {-1.5f,0,0,11}};
     const float beyond = share / (1 - share);
+    const uint32_t stage = placed ? 2 : 3;
+    float seen_by[3][4];
     uint32_t valid[136] = {15,15,15,15};
     uint32_t program[136][4] = {
         {0, (1u << 21) | (96u << 13) | 0x1Bu, 3u << 26, 0xF800u | (4u << 3)},
         {0, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, 0xF800u | (3u << 3)},
-        {0, (1u << 21) | (12u << 9) | 0x1Bu, 2u << 26, 0xF800u | (12u << 3)},
+        {0, (1u << 21) | ((9u + stage) << 9) | 0x1Bu, 2u << 26, 0xF800u | ((9u + stage) << 3)},
         {0, (3u << 21) | 0x1Bu, (2u << 26) | (0x1Bu << 2), (3u << 28) | 0xF800u | 1u}
     };
     float constants[192][4] = {{0}};
     Nv2aGpuDraw state = {0};
     Nv2aGpuVertex vertices[3] = {0};
-    Nv2aGpuTexture *texture = &state.textures[3];
+    Nv2aGpuTexture *texture = &state.textures[stage];
     uint32_t vertex, row, axis;
     for (row = 0; row < 3; row++) {
-        float *to = constants[row == 2 ? 99 : 96 + row];
-        to[3] = middle[row];
-        for (axis = 0; axis < 3; axis++) { to[axis] = view[row][axis]; to[3] -= view[row][axis] * at[axis]; }
-        constants[100 + row][row] = 1;
+        float *to = constants[row == 2 ? 99 : 96 + row], *by = seen_by[row];
+        by[3] = middle[row];
+        for (axis = 0; axis < 3; axis++) { by[axis] = view[row][axis]; by[3] -= view[row][axis] * at[axis]; }
+        if (placed) {
+            for (axis = 0; axis < 4; axis++)
+                to[axis] = by[0] * thing[0][axis] + by[1] * thing[1][axis] + by[2] * thing[2][axis] + (axis == 3 ? by[3] : 0);
+            memcpy(constants[100 + row], thing[row], sizeof thing[row]);
+        } else {
+            memcpy(to, by, sizeof seen_by[row]);
+            constants[100 + row][row] = 1;
+        }
     }
     constants[58][0] = 4; constants[58][1] = -4; constants[59][0] = constants[59][1] = 4;
     memcpy(constants[144], shadow_light, sizeof shadow_light);
@@ -1423,10 +1435,10 @@ static uint32_t shadow_face(uint8_t *map, const float from[3], const float at[3]
     state.width = state.height = state.clip_width = state.clip_height = 8;
     state.pitch = 32; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
     state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
-    state.attribute_mask = (1u << 0) | (1u << 3) | (1u << 12);
-    state.stage_program = 2u << 15;
+    state.attribute_mask = (1u << 0) | (1u << 3) | (1u << (9 + stage));
+    state.stage_program = 2u << (stage * 5);
     state.combiners.control = 1;
-    state.combiners.rgb_input[0] = (11u << 24) | 0x00040000u; state.combiners.alpha_input[0] = 0x00002014;
+    state.combiners.rgb_input[0] = ((8u + stage) << 24) | 0x00040000u; state.combiners.alpha_input[0] = 0x00002014;
     state.combiners.rgb_output[0] = state.combiners.alpha_output[0] = 0xC00;
     state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
     texture->source = map; texture->source_bytes = 4096 * 2048; texture->width = texture->height = 2048;
@@ -1440,14 +1452,14 @@ static uint32_t shadow_face(uint8_t *map, const float from[3], const float at[3]
             corner[2] += vertex == 1 ? -30 : 30;
         }
         for (row = 0; row < 3; row++) {
-            const float *by = constants[row == 2 ? 99 : 96 + row];
+            const float *by = seen_by[row];
             seen[row] = by[0] * corner[0] + by[1] * corner[1] + by[2] * corner[2] + by[3];
         }
         vertices[vertex].attributes[0][0] = 4 * seen[0] / seen[2] + 4;
         vertices[vertex].attributes[0][1] = 4 - 4 * seen[1] / seen[2];
         vertices[vertex].attributes[0][3] = seen[2];
         for (axis = 0; axis < 4; axis++) vertices[vertex].attributes[3][axis] = 1;
-        if (!vertex || !turned) shadow_place(corner[0], corner[1], corner[2], vertices[vertex].attributes[12]);
+        if (!vertex || !turned) shadow_place(corner[0], corner[1], corner[2], vertices[vertex].attributes[9 + stage]);
     }
     check("face accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
     return color[3 * 8 + 3];
@@ -1514,16 +1526,23 @@ static void test_gpu_shadow_level(float height, float near_plane)
          * its map coordinates is always the lit corner's: a shadow there was
          * drawn out along the face, one elsewhere on it was lost. */
         static const float in_shadow[3] = {4, 0, 4}, beside[3] = {14, 0, 4}, away[3] = {-6, 0, 4};
-        check("a face turned to the light has no shadow beside the caster's", near_grey(shadow_face(map, in_shadow, beside, 0.8f, 0), 255));
-        check("and its shadow in place", near_grey(shadow_face(map, away, in_shadow, 0.8f, 0), 0));
-        check("a face partly turned away does not draw its shadow out", near_grey(shadow_face(map, in_shadow, beside, 0.8f, 1), 255));
-        check("nor where little of it is turned to the light", near_grey(shadow_face(map, in_shadow, beside, 0.2f, 1), 255));
-        check("and has it in place, fading as it turns", near_grey(shadow_face(map, away, in_shadow, 0.8f, 1), 51));
-        check("gone where it is turned away", near_grey(shadow_face(map, away, in_shadow, 0.02f, 1), 250));
+        check("a face turned to the light has no shadow beside the caster's", near_grey(shadow_face(map, in_shadow, beside, 0.8f, 0, 0), 255));
+        check("and its shadow in place", near_grey(shadow_face(map, away, in_shadow, 0.8f, 0, 0), 0));
+        check("a face partly turned away does not draw its shadow out", near_grey(shadow_face(map, in_shadow, beside, 0.8f, 1, 0), 255));
+        check("nor where little of it is turned to the light", near_grey(shadow_face(map, in_shadow, beside, 0.2f, 1, 0), 255));
+        check("and has it in place, fading as it turns", near_grey(shadow_face(map, away, in_shadow, 0.8f, 1, 0), 51));
+        check("gone where it is turned away", near_grey(shadow_face(map, away, in_shadow, 0.02f, 1, 0), 250));
         /* The light runs down a wall: no bands of the map's texels on it. */
         static const float under[3] = {4.4f, 0.3f, 4}, up_wall[3] = {4.5f, 9, 4}, up_ramp[3] = {14, 10, 4};
-        check("a slope has its whole shadow", near_grey(shadow_face(map, up_ramp, under, 0.8f, 0), 0));
-        check("a wall the light runs along has none", near_grey(shadow_face(map, up_wall, under, 0.8f, 0), 255));
+        check("a slope has its whole shadow", near_grey(shadow_face(map, up_ramp, under, 0.8f, 0, 0), 0));
+        check("a wall the light runs along has none", near_grey(shadow_face(map, up_wall, under, 0.8f, 0, 0), 255));
+        /* Things placed in the level: a pillar's side turned from the light,
+         * right under the top its caster stands on. */
+        static const float below[3] = {4, -0.9f, 4}, up_side[3] = {3.64f, 8.1f, 4}, above[3] = {4, 0.5f, 4}, up_back[3] = {3.64f, 9.5f, 4};
+        check("a placed thing's far side has no shadow from its top", near_grey(shadow_face(map, up_side, below, 0.8f, 0, 1), 255));
+        check("its dark side keeps its own", near_grey(shadow_face(map, up_back, above, 0.8f, 0, 1), 0));
+        check("a placed slope has its whole shadow", near_grey(shadow_face(map, up_ramp, under, 0.8f, 0, 1), 0));
+        check("a placed wall the light runs along has none", near_grey(shadow_face(map, up_wall, under, 0.8f, 0, 1), 255));
     }
     nv2a_gpu_set_shadow_level(NULL, 0);
     check_color("a level taken away", shadow_receive(map, 3, 4, -8, 4), dark);

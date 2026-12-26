@@ -5370,7 +5370,7 @@ static struct {
     uint64_t drawn, frame;
 } level_receiver;
 
-static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4]);
+static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4], bool placed = false);
 
 /* Such a draw's levelShadow rows, or false where it is not one. */
 static bool level_shadow_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4])
@@ -5390,12 +5390,13 @@ static bool level_shadow_rows(const Nv2aGpuDraw &state, const Constants &constan
 /* The rows for a level surface: its place in the world comes back from the
  * screen: c96, c97 and c99 are the world's x, y and w there (c96 as uploaded,
  * so with the widescreen factor), c58 and c59 the console screen's scale and
- * centre. */
-static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4])
+ * centre. A placed thing's have its own place in the world in c100..c102, and
+ * c96.. start from the thing's. */
+static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constants, float rows[3][4], bool placed)
 {
     if (projection_register(state) != 96) return false;
     const float (*c)[4] = constants.vertex_constants;
-    for (int row = 0; row < 3; row++)   /* a piece at the world's own place */
+    for (int row = 0; row < 3 && !placed; row++)   /* a piece at the world's own place */
         for (int column = 0; column < 4; column++)
             if (c[100 + row][column] != (row == column ? 1.0f : 0.0f)) return false;
     double width = constants.viewport[0], height = constants.viewport[1], a[3][4], inverse[3][3];
@@ -5413,7 +5414,11 @@ static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constan
     double y_scale = -height / (2 * (double)c[58][1]), y_offset = (height / 2 - c[59][1]) / c[58][1];
     static const int from[3] = {0, 1, 3};   /* s, t, q */
     for (int row = 0; row < 3; row++) {
-        const float *light = level_receiver.rows[from[row]];
+        const float *world = level_receiver.rows[from[row]];
+        double light[4] = {world[0], world[1], world[2], world[3]};
+        for (int column = 0; placed && column < 4; column++)
+            light[column] = (double)world[0] * c[100][column] + (double)world[1] * c[101][column] + (double)world[2] * c[102][column] +
+                            (column == 3 ? world[3] : 0.0f);
         double scale = row < 2 ? 1.0 / level_receiver.size[row] : 1.0, g[3] = {};
         for (int column = 0; column < 3; column++)
             for (int axis = 0; axis < 3; axis++) g[column] += scale * light[axis] * inverse[axis][column] / determinant;
@@ -5432,13 +5437,15 @@ static bool level_screen_rows(const Nv2aGpuDraw &state, const Constants &constan
  * together), so the bit of shadow at the lit one was drawn out into a spike
  * across the whole wall. With enhanced shadows each pixel's place is worked
  * out from the screen's, like a shiny floor's, and what is left of q says how
- * much of the face there is turned to the light (262144 in textureInfo). */
-static bool level_shadow_placed(const Nv2aGpuDraw &state, const Constants &constants, const gfx::Texture *map, float rows[3][4])
+ * much of the face there is turned to the light (262144 in textureInfo).
+ * The things placed in it (the map in stage 2) have their true place in the
+ * map everywhere, and need this for which way a face is turned. */
+static bool level_shadow_placed(const Nv2aGpuDraw &state, const Constants &constants, const gfx::Texture *map, bool placed, float rows[3][4])
 {
     return map && level_receiver.map.get() == map && level_receiver.frame == surface_frame_serial &&
            state.vertex_program && state.vertex_constants &&
            !std::memcmp(level_receiver.rows, state.vertex_constants + 144, sizeof level_receiver.rows) &&
-           level_screen_rows(state, constants, rows);
+           level_screen_rows(state, constants, rows, placed);
 }
 
 static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &destination)
@@ -7906,8 +7913,11 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         default: break;
         }
     }
-    if ((shadow_limited & 8u) && level_shadow_placed(*state, constants, views[3].get(), constants.level_shadow))
-        constants.texture_info[3][3] += 262144.0f;
+    if (shadow_limited & 12u) {
+        const int stage = shadow_limited & 8u ? 3 : 2;
+        if (level_shadow_placed(*state, constants, views[stage].get(), stage == 2, constants.level_shadow))
+            constants.texture_info[stage][3] += 262144.0f;
+    }
     gfx::Ref<gfx::Texture> level_shadow_map;
     if (level_shadow_rows(*state, constants, constants.level_shadow)) {
         level_shadow_map = level_receiver.map;
