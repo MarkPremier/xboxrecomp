@@ -23,9 +23,10 @@ _SUB_DEF_RE = re.compile(r"^void (sub_([0-9A-Fa-f]{8}))\(void\)\s*(?:\{|$)", re.
 _WRAP_RE = re.compile(r"^extern void (sub_([0-9A-Fa-f]{8}))_gen\(void\);", re.M)
 # A macro wrapper, LIFTED_LEAF(XXXXXXXX): it expands to an `extern void
 # sub_X_gen(void);` and a `void sub_X(void)` definition that the regexes above
-# cannot see through the token pasting, so it counts as both. LIFTED_D3D and
+# cannot see through the token pasting, so it counts as both. LIFTED_SHARED is
+# the same for those tools/find_lifts.py found. LIFTED_D3D and
 # NATIVE_D3D list the functions a second hand-written file wraps.
-_LIFTED_RE = re.compile(r"^(?:LIFTED_LEAF|LIFTED_D3D|NATIVE_D3D)\(([0-9A-Fa-f]{8})\)", re.M)
+_LIFTED_RE = re.compile(r"^(?:LIFTED_LEAF|LIFTED_SHARED|LIFTED_D3D|NATIVE_D3D)\(([0-9A-Fa-f]{8})\)", re.M)
 
 
 def strip_disabled(src):

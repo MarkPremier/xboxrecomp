@@ -37,7 +37,13 @@ static struct { uint64_t at; uint8_t pad[56]; } r;
 static volatile uint64_t s_written;     static uint8_t pad0[56];
 static volatile uint64_t s_read;        static uint8_t pad1[56];
 static volatile uint32_t s_done;
-static volatile uint32_t s_reader_sleeps, s_writer_sleeps;
+static volatile uint32_t s_reader_sleeps;
+/* What the writer sleeps for, and the position or serial that ends it: the
+ * reader wakes it once, there. Waking it for every record on the way cost the
+ * render thread more than the drawing, the more the faster the title ran. */
+enum { AWAKE, FOR_ROOM, FOR_FENCE };
+static volatile uint32_t s_writer_sleeps, s_wanted_serial;
+static volatile uint64_t s_wanted_position;
 static HANDLE s_more, s_less;
 
 int xbox_GpuQueueUse(void) { return s_use; }
@@ -95,10 +101,11 @@ static void wait_read(uint64_t position)
     show();
     while (LOAD64(&s_read) < position) {
         if (spins++ < 200) { YieldProcessor(); continue; }
-        STORE32(&s_writer_sleeps, 1);
+        STORE64(&s_wanted_position, position);
+        STORE32(&s_writer_sleeps, FOR_ROOM);
         FENCE();
         if (LOAD64(&s_read) < position) WaitForSingleObject(s_less, 2);
-        STORE32(&s_writer_sleeps, 0);
+        STORE32(&s_writer_sleeps, AWAKE);
     }
 }
 
@@ -230,10 +237,11 @@ void xbox_GpuWait(uint32_t serial)
     show();
     while ((int32_t)(LOAD32(&s_done) - serial) < 0) {
         if (spins++ < 200) { YieldProcessor(); continue; }
-        STORE32(&s_writer_sleeps, 1);
+        STORE32(&s_wanted_serial, serial);
+        STORE32(&s_writer_sleeps, FOR_FENCE);
         FENCE();
         if ((int32_t)(LOAD32(&s_done) - serial) < 0) WaitForSingleObject(s_less, 2);
-        STORE32(&s_writer_sleeps, 0);
+        STORE32(&s_writer_sleeps, AWAKE);
     }
 }
 
@@ -264,14 +272,16 @@ const GpuRecord *gpu_queue_next(int wait)
 void gpu_queue_took(const GpuRecord *record)
 {
     static uint64_t shown;
+    int wanted;
     r.at += record->bytes;
-    /* Often enough that a waiting writer never waits long, not for every
+    wanted = LOAD32(&s_writer_sleeps) == FOR_ROOM && r.at >= LOAD64(&s_wanted_position);
+    /* Often enough that a writer short of room finds it, not for every
      * four-byte record. */
-    if (r.at - shown >= 64u * 1024u || LOAD32(&s_writer_sleeps)) {
+    if (r.at - shown >= 64u * 1024u || (wanted && shown < LOAD64(&s_wanted_position))) {
         shown = r.at;
         STORE64(&s_read, r.at);
         FENCE();
-        if (LOAD32(&s_writer_sleeps)) SetEvent(s_less);
+        if (LOAD32(&s_writer_sleeps) == FOR_ROOM && r.at >= LOAD64(&s_wanted_position)) SetEvent(s_less);
     }
 }
 
@@ -279,5 +289,5 @@ void gpu_queue_reached(uint32_t serial)
 {
     STORE32(&s_done, serial);
     FENCE();
-    if (LOAD32(&s_writer_sleeps)) SetEvent(s_less);
+    if (LOAD32(&s_writer_sleeps) == FOR_FENCE && (int32_t)(serial - LOAD32(&s_wanted_serial)) >= 0) SetEvent(s_less);
 }

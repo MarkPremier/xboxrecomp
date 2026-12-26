@@ -10058,6 +10058,13 @@ void guest_cpu_part(void)
     t_guest_thread = 0;
 }
 
+/* Kernel calls this thread has made: between two equal counts nothing outside
+ * the guest's memory changed and no other guest thread ran, so what it did can
+ * be undone and done again (a project's comparison of two versions of a
+ * function). */
+static RECOMP_TLS unsigned t_kernel_calls;
+unsigned xbox_KernelCallsMade(void) { return t_kernel_calls; }
+
 /* A guest thread lets go of the guest CPU for the length of every kernel
  * call. */
 static void kernel_thunk_dispatch(void)
@@ -10068,6 +10075,7 @@ static void kernel_thunk_dispatch(void)
         LeaveCriticalSection(&g_guest_cpu);
     }
     t_dispatch_depth++;
+    t_kernel_calls++;
     kernel_thunk_dispatch_body();
     t_dispatch_depth--;
     /* Back to guest code: take the CPU again. Only at the outermost call --
