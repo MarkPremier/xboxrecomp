@@ -84,6 +84,12 @@ void nv2a_gpu_set_pixel_lighting(int mode);
  * next frame. */
 void nv2a_gpu_set_taa(int mode);
 void nv2a_gpu_allow_dlaa(int allowed);
+/* While a loading screen is up: the temporal targets and DLAA for a scene
+ * `wide` times 4:3's width, made ahead of its first frame. Any thread. */
+void nv2a_gpu_prepare_scene(float wide);
+/* For so long, give the graphics card enough to do that it does not slow down
+ * (a loading screen's end), or 0: no longer. Any thread. */
+void nv2a_gpu_keep_awake(uint32_t milliseconds);
 void nv2a_gpu_set_shadow_scale(int factor);
 void nv2a_gpu_surface_modified(const void *addr, size_t bytes);
 void nv2a_gpu_surface_publish(const void *addr, size_t bytes);
@@ -198,6 +204,12 @@ typedef struct Nv2aGpuDraw {
 } Nv2aGpuDraw;
 
 int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, uint32_t count);
+/* A texture made ahead of its first draw: 1 if it was not there yet. Executor
+ * thread only. */
+int nv2a_gpu_preload_texture(const Nv2aGpuTexture *binding);
+/* For the hitch log: seconds the executor held frames to the limit, and waited
+ * for the title. */
+void nv2a_gpu_waited(double limit, double title);
 /* Geometry cache for vertex-program batches (nv2a_gpu.cpp). find: 1 and
  * the kept copy's vertex/index counts if `key` is kept. hint: for the next
  * nv2a_gpu_draw only -- mode 1 draws the kept copy (vertices unread), mode 2

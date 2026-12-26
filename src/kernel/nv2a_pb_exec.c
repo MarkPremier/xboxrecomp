@@ -3265,6 +3265,156 @@ int nv2a_pb_exec_batch_spans(float width)
     return reaches_left && reaches_right;
 }
 
+/* What a texture is made from: where its bytes are, its size and format, and
+ * how to decode it (`context`, kept for as long as `binding` is used). `binding`
+ * already says whether it is a volume (depth). NULL, or why it cannot be. */
+static const char *gpu_texture_source(const Texture *texture, Nv2aGpuTexture *binding, GpuCubeTexture *context)
+{
+    uint8_t *memory = (uint8_t *)xbox_GetMemoryOffset();
+    uint32_t block_bytes = d3d8_format_dxt_block_bytes(texture->color);
+    uint32_t bytes_per_pixel = 0;
+    uint64_t bytes;
+    binding->source = memory + texture->offset; binding->width = texture->width; binding->height = texture->height;
+    binding->pitch = texture->pitch; binding->format = texture->color; binding->linear = !tex_size_from_format(texture->color);
+    binding->address_u = texture->addr_u; binding->address_v = texture->addr_v;
+    binding->address_w = texture->addr_w;
+    binding->border_color = texture->border_color;
+    binding->color_key = texture->color_key;
+    memcpy(binding->bump_matrix, texture->bump_matrix, sizeof binding->bump_matrix);
+    binding->bump_scale = texture->bump_scale; binding->bump_offset = texture->bump_offset;
+    binding->mip_levels = (texture->raw_format >> 16) & 15u;
+    if (!binding->mip_levels) binding->mip_levels = 1;
+    uint32_t maximum_levels = 1, maximum_dimension = texture->width > texture->height ? texture->width : texture->height;
+    if (binding->depth > maximum_dimension) maximum_dimension = binding->depth;
+    while (maximum_dimension > 1) { maximum_dimension >>= 1; maximum_levels++; }
+    if (binding->mip_levels > maximum_levels || (binding->linear && binding->mip_levels != 1))
+        return "texture mip count or linear mip layout";
+    binding->decode = gpu_decode_texture; binding->decode_context = (void *)texture;
+    if (block_bytes) bytes = (uint64_t)((texture->width + 3) / 4) * ((texture->height + 3) / 4) * block_bytes;
+    else {
+        bytes_per_pixel = texture_bytes_per_pixel(texture->color);
+        if (!bytes_per_pixel) return "texture pixel format";
+        if (binding->linear && (uint64_t)texture->pitch < (uint64_t)texture->width * bytes_per_pixel)
+            return "linear texture pitch";
+        if ((texture->color == 0x24 || texture->color == 0x25) && (texture->width & 1u))
+            return "packed YUV texture width";
+        bytes = binding->linear ? (uint64_t)texture->pitch * texture->height :
+            (uint64_t)texture->width * texture->height * bytes_per_pixel;
+    }
+    uint64_t face_bytes = bytes * (binding->depth ? binding->depth : 1u);
+    for (uint32_t level = 1; level < binding->mip_levels; level++) {
+        uint32_t width = texture->width >> level, height = texture->height >> level;
+        if (!width) width = 1;
+        if (!height) height = 1;
+        uint32_t depth = binding->depth >> level;
+        if (!depth) depth = 1;
+        if (block_bytes) face_bytes += (uint64_t)((width + 3) / 4) * ((height + 3) / 4) * block_bytes * depth;
+        else face_bytes += (uint64_t)width * height * bytes_per_pixel * depth;
+    }
+    context->texture = *texture;
+    context->bytes_per_pixel = bytes_per_pixel;
+    context->mip_levels = binding->mip_levels;
+    context->face_stride = 0;
+    context->depth = binding->depth;
+    bytes = face_bytes;
+    if (texture->raw_format & 4u) {
+        if (texture->width != texture->height || binding->linear) {
+            fprintf(stderr, "[GPU] cube layout: raw %08X color %X %ux%u pitch %u source %X\n",
+                    texture->raw_format, texture->color, texture->width, texture->height, texture->pitch, texture->offset);
+            return "cube texture format or dimensions";
+        }
+        face_bytes = (face_bytes + 127u) & ~127ull;
+        if (face_bytes > UINT32_MAX / 6u) return "cube texture memory extent";
+        binding->cube = 1; binding->face_stride = (uint32_t)face_bytes;
+        context->texture = *texture; context->face_stride = binding->face_stride;
+        binding->decode_context = context; binding->decode_face = gpu_decode_cube_texture;
+        bytes = face_bytes * 6;
+    }
+    if (binding->mip_levels > 1) {
+        binding->decode_context = context; binding->decode_level = gpu_decode_mip_texture;
+    }
+    if (binding->depth) {
+        binding->decode_context = context;
+        binding->decode_volume = gpu_decode_volume_texture;
+    }
+    if (!bytes || (uint64_t)physical_alias(texture->offset) + bytes > XBOX_CONTIG_SIZE) return "texture memory extent";
+    binding->source_bytes = (uint32_t)bytes;
+    return NULL;
+}
+
+/* ---- textures made ahead of their first draw ----
+ *
+ * A level's first frames draw with a hundred textures and more for the first
+ * time, and each is decoded and sent to the graphics card there and then: 55 ms
+ * of one frame. A title that has its textures at hand (Turok Evolution keeps a
+ * table of them) gives them here once a level is loaded, and between the frames
+ * of its loading screen a few are made at a time. */
+static struct {
+    CRITICAL_SECTION lock;
+    uint32_t (*list)[3];                /* data, format, size: a texture's own words */
+    uint32_t count, at;
+    volatile LONG waiting;
+    int ready;
+} s_preload;
+
+/* `textures`: each one's Data, Format and Size words. Those not made yet from an
+ * earlier list are forgotten; none: that alone. From one thread. */
+void xbox_GpuPreloadTextures(const uint32_t (*textures)[3], uint32_t count)
+{
+    uint32_t (*copy)[3] = count ? malloc((size_t)count * sizeof *copy) : NULL, (*old)[3];
+    if (copy) memcpy(copy, textures, (size_t)count * sizeof *copy);
+    if (!s_preload.ready) { InitializeCriticalSection(&s_preload.lock); s_preload.ready = 1; }
+    EnterCriticalSection(&s_preload.lock);
+    old = s_preload.list;
+    s_preload.list = copy;
+    s_preload.count = copy ? count : 0;
+    s_preload.at = 0;
+    InterlockedExchange(&s_preload.waiting, s_preload.count != 0);
+    LeaveCriticalSection(&s_preload.lock);
+    free(old);
+}
+
+int xbox_GpuPreloading(void) { return s_preload.waiting != 0; }
+
+static void preload_texture(const uint32_t words[3])
+{
+    Texture texture = {0};
+    Nv2aGpuTexture binding = {0};
+    GpuCubeTexture context;
+    uint32_t format = words[1], size = words[2];
+    texture.offset = xbox_GpuAddress(words[0]);
+    texture.color = (format >> 8) & 255u;
+    texture.raw_format = format;
+    if (size) {
+        texture.pitch = nv2a_linear_pitch(((size >> 24) + 1u) * 64u);
+        texture.width = (size & 0xFFFu) + 1u;
+        texture.height = ((size >> 12) & 0xFFFu) + 1u;
+    } else {
+        texture.width = 1u << ((format >> 20) & 15u);
+        texture.height = 1u << ((format >> 24) & 15u);
+    }
+    texture.valid = 1;
+    if (!texture.offset) return;
+    if (((format >> 4) & 15u) == 3u) binding.depth = 1u << (format >> 28);
+    if (!gpu_texture_source(&texture, &binding, &context)) nv2a_gpu_preload_texture(&binding);
+}
+
+/* Between frames: up to 4 ms of it. */
+static void preload_step(void)
+{
+    LARGE_INTEGER start, now, frequency;
+    if (!s_preload.waiting) return;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    EnterCriticalSection(&s_preload.lock);
+    do {
+        if (s_preload.at >= s_preload.count) { InterlockedExchange(&s_preload.waiting, 0); break; }
+        preload_texture(s_preload.list[s_preload.at++]);
+        QueryPerformanceCounter(&now);
+    } while (now.QuadPart - start.QuadPart < frequency.QuadPart / 250);
+    LeaveCriticalSection(&s_preload.lock);
+}
+
 static int gpu_raster_batch(void)
 {
     uint8_t *memory = (uint8_t *)xbox_GetMemoryOffset();
@@ -3459,71 +3609,10 @@ static int gpu_raster_batch(void)
         }
         if ((mode == 2) != (binding->depth != 0) || (binding->depth && (texture->raw_format & 4u)))
             return gpu_batch_rejected("projective volume texture dimensionality");
-        binding->source = memory + texture->offset; binding->width = texture->width; binding->height = texture->height;
-        binding->pitch = texture->pitch; binding->format = texture->color; binding->linear = !tex_size_from_format(texture->color);
-        binding->address_u = texture->addr_u; binding->address_v = texture->addr_v;
-        binding->address_w = texture->addr_w;
-        binding->border_color = texture->border_color;
-        binding->color_key = texture->color_key;
-        memcpy(binding->bump_matrix, texture->bump_matrix, sizeof binding->bump_matrix);
-        binding->bump_scale = texture->bump_scale; binding->bump_offset = texture->bump_offset;
-        binding->mip_levels = (texture->raw_format >> 16) & 15u;
-        if (!binding->mip_levels) binding->mip_levels = 1;
-        uint32_t maximum_levels = 1, maximum_dimension = texture->width > texture->height ? texture->width : texture->height;
-        if (binding->depth > maximum_dimension) maximum_dimension = binding->depth;
-        while (maximum_dimension > 1) { maximum_dimension >>= 1; maximum_levels++; }
-        if (binding->mip_levels > maximum_levels || (binding->linear && binding->mip_levels != 1))
-            return gpu_batch_rejected("texture mip count or linear mip layout");
-        binding->decode = gpu_decode_texture; binding->decode_context = (void *)texture;
-        if (block_bytes) bytes = (uint64_t)((texture->width + 3) / 4) * ((texture->height + 3) / 4) * block_bytes;
-        else {
-            bytes_per_pixel = texture_bytes_per_pixel(texture->color);
-            if (!bytes_per_pixel) return gpu_batch_rejected("texture pixel format");
-            if (binding->linear && (uint64_t)texture->pitch < (uint64_t)texture->width * bytes_per_pixel)
-                return gpu_batch_rejected("linear texture pitch");
-            if ((texture->color == 0x24 || texture->color == 0x25) && (texture->width & 1u))
-                return gpu_batch_rejected("packed YUV texture width");
-            bytes = binding->linear ? (uint64_t)texture->pitch * texture->height :
-                (uint64_t)texture->width * texture->height * bytes_per_pixel;
+        {
+            const char *why = gpu_texture_source(texture, binding, &cube_textures[stage]);
+            if (why) return gpu_batch_rejected(why);
         }
-        uint64_t face_bytes = bytes * (binding->depth ? binding->depth : 1u);
-        for (uint32_t level = 1; level < binding->mip_levels; level++) {
-            uint32_t width = texture->width >> level, height = texture->height >> level;
-            if (!width) width = 1;
-            if (!height) height = 1;
-            uint32_t depth = binding->depth >> level;
-            if (!depth) depth = 1;
-            if (block_bytes) face_bytes += (uint64_t)((width + 3) / 4) * ((height + 3) / 4) * block_bytes * depth;
-            else face_bytes += (uint64_t)width * height * bytes_per_pixel * depth;
-        }
-        cube_textures[stage].texture = *texture;
-        cube_textures[stage].bytes_per_pixel = bytes_per_pixel;
-        cube_textures[stage].mip_levels = binding->mip_levels;
-        cube_textures[stage].face_stride = 0;
-        cube_textures[stage].depth = binding->depth;
-        bytes = face_bytes;
-        if (texture->raw_format & 4u) {
-            if (texture->width != texture->height || binding->linear) {
-                fprintf(stderr, "[GPU] cube layout: stage %u raw %08X color %X %ux%u pitch %u source %X\n",
-                        stage, texture->raw_format, texture->color, texture->width, texture->height, texture->pitch, texture->offset);
-                return gpu_batch_rejected("cube texture format or dimensions");
-            }
-            face_bytes = (face_bytes + 127u) & ~127ull;
-            if (face_bytes > UINT32_MAX / 6u) return gpu_batch_rejected("cube texture memory extent");
-            binding->cube = 1; binding->face_stride = (uint32_t)face_bytes;
-            cube_textures[stage].texture = *texture; cube_textures[stage].face_stride = binding->face_stride;
-            binding->decode_context = &cube_textures[stage]; binding->decode_face = gpu_decode_cube_texture;
-            bytes = face_bytes * 6;
-        }
-        if (binding->mip_levels > 1) {
-            binding->decode_context = &cube_textures[stage]; binding->decode_level = gpu_decode_mip_texture;
-        }
-        if (binding->depth) {
-            binding->decode_context = &cube_textures[stage];
-            binding->decode_volume = gpu_decode_volume_texture;
-        }
-        if (!bytes || (uint64_t)physical_alias(texture->offset) + bytes > XBOX_CONTIG_SIZE) return gpu_batch_rejected("texture memory extent");
-        binding->source_bytes = (uint32_t)bytes;
     }
     uint64_t geometry_key = 0;
     int geometry_keep = 0;
@@ -3624,6 +3713,13 @@ static int gpu_submit_chunk(Nv2aGpuDraw *state, uint32_t *count)
     *count = 0;
     return 1;
 }
+#endif
+
+#if !defined(_WIN32) && !defined(RECOMP_GPU_NATIVE)
+/* No textures of its own to make ahead (the GPU backends' part above). */
+void xbox_GpuPreloadTextures(const uint32_t (*textures)[3], uint32_t count) { (void)textures; (void)count; }
+int xbox_GpuPreloading(void) { return 0; }
+static void preload_step(void) {}
 #endif
 
 /* Set by the window (F11) to write the next whole frame's batch state to
@@ -4653,11 +4749,21 @@ static void present_frame(void)
 {
     s_gpu.flips++;
     g_present_flips = s_gpu.flips;
-    flip_fps_cap();
+    {
+        LARGE_INTEGER start, end, frequency;
+        QueryPerformanceCounter(&start);
+        flip_fps_cap();
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&frequency);
+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+        nv2a_gpu_waited((double)(end.QuadPart - start.QuadPart) / (double)frequency.QuadPart, 0);
+#endif
+    }
     cloak_marker_idle();
     xbox_Nv2aFrameCounterFlip();
     nv2a_gpu_check_lost();
     show_drawn_surface();
+    preload_step();
 }
 
 /* A copy between two surfaces of the title, in guest memory. */

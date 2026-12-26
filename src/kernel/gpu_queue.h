@@ -59,6 +59,11 @@ void xbox_GpuDrawInline(uint32_t primitive, const void *vertices, uint32_t dword
 void xbox_GpuDrawList(uint32_t address, uint32_t bytes);
 
 void xbox_GpuClear(uint32_t flags);
+/* Textures the title will soon draw with, by their Data, Format and Size words:
+ * made a few at a time between frames (a loading screen's). A new list takes
+ * the last one's place. */
+void xbox_GpuPreloadTextures(const uint32_t (*textures)[3], uint32_t count);
+int  xbox_GpuPreloading(void);               /* some are still to be made */
 void xbox_GpuMarker(uint32_t value);
 /* A copy between surfaces: guest addresses, bytes a row, rows. */
 void xbox_GpuCopy(uint32_t to, uint32_t to_pitch, uint32_t from, uint32_t from_pitch,

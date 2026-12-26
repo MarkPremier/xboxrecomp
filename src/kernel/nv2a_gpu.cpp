@@ -163,7 +163,15 @@ static struct {
     uint64_t memcmp_bytes, scan_fallbacks, scan_steps;
     uint64_t texture_calls, surface_scan_iters, surface_count, depth_surface_count;
     uint64_t async_resolved_flip, async_resolved_publish, async_resolved_sync, async_flip_syncs;
+    double resize, present, dlss, preload, limit, title;
+    uint64_t textures_preloaded;
 } gpu_timing;
+
+extern "C" void nv2a_gpu_waited(double limit, double title)
+{
+    gpu_timing.limit += limit;
+    gpu_timing.title += title;
+}
 
 /* The phase timings feed the hitch log (RECOMP_HITCH_MS) and the periodic
  * report (RECOMP_PB_REPORT_MS), or RECOMP_GPU_TIMING asks for them alone.
@@ -207,10 +215,13 @@ extern "C" void nv2a_gpu_frame_summary(char *text, size_t size, int write)
     const auto &now = gpu_timing;
     if (write && text && size)
         std::snprintf(text, size,
-                      "gpu: draw %.1f ms (shaders %.1f, textures %.1f, submit %.1f), compile vs %llu/%.1f ms ps %llu/%.1f ms, "
-                      "textures %llu new %llu updated %.2f MiB, hash %.1f ms, sync %.1f ms (%llu), targets %llu+%llu new, generic draws %llu, skipped draws %llu",
-                      (now.draw - previous.draw) * 1e3, (now.draw_shaders - previous.draw_shaders) * 1e3,
-                      (now.draw_textures - previous.draw_textures) * 1e3, (now.draw_submit - previous.draw_submit) * 1e3,
+                      "gpu: draw %.1f ms (setup %.1f, textures %.1f, streams %.1f, shaders %.1f, submit %.1f, after %.1f), compile vs %llu/%.1f ms ps %llu/%.1f ms, "
+                      "textures %llu new %llu updated %.2f MiB, hash %.1f ms, sync %.1f ms (%llu), targets %llu+%llu new, generic draws %llu, skipped draws %llu, "
+                      "resize %.1f ms, present %.1f ms, DLSS %.1f ms, preload %llu/%.1f ms, limit %.1f ms, waiting for the game %.1f ms",
+                      (now.draw - previous.draw) * 1e3, (now.draw_setup - previous.draw_setup) * 1e3,
+                      (now.draw_textures - previous.draw_textures) * 1e3, (now.draw_streams - previous.draw_streams) * 1e3,
+                      (now.draw_shaders - previous.draw_shaders) * 1e3, (now.draw_submit - previous.draw_submit) * 1e3,
+                      (now.draw_bookkeeping - previous.draw_bookkeeping) * 1e3,
                       (unsigned long long)(now.vertex_shader_misses - previous.vertex_shader_misses),
                       (now.vertex_compile - previous.vertex_compile) * 1e3,
                       (unsigned long long)(now.pixel_shader_misses - previous.pixel_shader_misses),
@@ -223,7 +234,12 @@ extern "C" void nv2a_gpu_frame_summary(char *text, size_t size, int write)
                       (unsigned long long)(now.color_created - previous.color_created),
                       (unsigned long long)(now.depth_surface_created - previous.depth_surface_created),
                       (unsigned long long)(now.pixel_generic_draws - previous.pixel_generic_draws),
-                      (unsigned long long)(now.vertex_skipped_draws - previous.vertex_skipped_draws));
+                      (unsigned long long)(now.vertex_skipped_draws - previous.vertex_skipped_draws),
+                      (now.resize - previous.resize) * 1e3, (now.present - previous.present) * 1e3,
+                      (now.dlss - previous.dlss) * 1e3,
+                      (unsigned long long)(now.textures_preloaded - previous.textures_preloaded),
+                      (now.preload - previous.preload) * 1e3, (now.limit - previous.limit) * 1e3,
+                      (now.title - previous.title) * 1e3);
     previous = now;
 }
 
@@ -784,18 +800,27 @@ static UINT extent_at(uint32_t size, float factor)
  * 1, or 0.5 while it applies (apply_target_sizes). */
 static float double_width_density = 1.0f;
 
-/* A target's texture size: `scaled` false for a depth-only target. */
-static void texture_size(uint32_t width, uint32_t height, bool scaled, UINT &texture_width, UINT &texture_height)
+/* The size of a screen target drawn `wide` times 4:3's width. */
+static void screen_target_size(uint32_t width, uint32_t height, float wide, UINT &texture_width, UINT &texture_height)
 {
-    float scale = scaled ? render_scale() : 1.0f;
-    bool screen = screen_shaped(width, height);
-    float wide = scaled && wide_frames && screen ? wide_factor : 1.0f;
     uint32_t screen_width = 640, screen_height = 480;
-    if (scaled && screen && double_width_density != 1.0f) {
+    if (double_width_density != 1.0f) {
         xbox_FramebufferSize(&screen_width, &screen_height);
         if (width == 2 * screen_width) wide *= double_width_density;
     }
-    texture_width = extent_at(width, scale * wide);
+    texture_width = extent_at(width, render_scale() * wide);
+    texture_height = extent_at(height, render_scale());
+}
+
+/* A target's texture size: `scaled` false for a depth-only target. */
+static void texture_size(uint32_t width, uint32_t height, bool scaled, UINT &texture_width, UINT &texture_height)
+{
+    if (scaled && screen_shaped(width, height)) {
+        screen_target_size(width, height, wide_frames ? wide_factor : 1.0f, texture_width, texture_height);
+        return;
+    }
+    float scale = scaled ? render_scale() : 1.0f;
+    texture_width = extent_at(width, scale);
     texture_height = extent_at(height, scale);
 }
 
@@ -3246,10 +3271,17 @@ static void resize_targets(const char *why)
 }
 
 static bool scene_half_width();
+/* Whether the title lets DLAA run (nv2a_gpu_allow_dlaa); on from the next flip. */
+static std::atomic<bool> dlaa_allowed{true}, dlaa_wanted{true};
 
 /* Between frames: a scale or widescreen asked for, and the 2D-frame test. */
 static void apply_target_sizes()
 {
+    GpuTimer resize_timer(gpu_timing.resize);
+    /* DLAA back on with the frame's new shape, not before it: a cutscene's end
+     * asked for both, and the frame between, still 4:3, had DLSS made for a
+     * size no other frame has (40 ms). */
+    dlaa_allowed.store(dlaa_wanted.load(std::memory_order_relaxed), std::memory_order_relaxed);
     char why[96] = "";
     float density = scene_half_width() ? 0.5f : 1.0f;
     if (density != double_width_density) {
@@ -4204,12 +4236,15 @@ static void draw_log(const Nv2aGpuDraw &state, uint32_t count)
                  state.polygon_offset_enable, g_nv2a_pb_ring_va);
 }
 
+static void prepare_scene();
+
 static void flip_bookkeeping()
 {
     draw_log_flip();
     stall_watch();
     dlss_warm_up();
     apply_target_sizes();
+    prepare_scene();
     apply_texture_replacements();
     s_texture_validate_serial++;
     surface_frame_serial++;
@@ -4456,6 +4491,67 @@ static bool presenter_ready(HWND window)
     return true;
 }
 
+/* ---- the graphics card kept awake ---------------------------------------
+ *
+ * A loading screen asks so little of the graphics card that it slows itself
+ * down (255 MHz of 2565 after two seconds), and it takes a third of a second of
+ * full work to speed up again: a level's first ten frames came at 30 a second.
+ * For the time the title asks, each present has it work for some 6 ms more, on
+ * nothing: a small target drawn over and over. How often follows from how long
+ * the last present had to wait for it. */
+static std::atomic<ULONGLONG> awake_until{0};
+
+extern "C" void nv2a_gpu_keep_awake(uint32_t milliseconds)
+{
+    awake_until.store(milliseconds ? GetTickCount64() + milliseconds : 0);
+}
+
+static void keep_awake(double waited)
+{
+    static gfx::Ref<gfx::Texture> target;
+    static gfx::Ref<gfx::Shader> pixel;
+    static gfx::Ref<gfx::VertexInput> vertex;
+    static bool failed;
+    static float passes = 1.0f;
+    if (failed || GetTickCount64() >= awake_until.load(std::memory_order_relaxed)) {
+        if (target) target.reset();
+        passes = 1.0f;
+        return;
+    }
+    if (!pixel) {
+        static const char source[] =
+            "float4 vs(uint id:SV_VertexID):SV_Position{float2 t=float2((id<<1)&2,id&2);return float4(t*float2(2,-2)+float2(-1,1),0,1);}"
+            "float4 ps(float4 p:SV_Position):SV_Target{float4 v=p*0.001;"
+            "[loop]for(int i=0;i<64;i++)v=frac(sin(v.yzwx*12.9898+v)*43758.5453);return v;}";
+        pixel = make_shader(gfx::Stage::Pixel, source, sizeof source - 1, "NV2A awake", "ps");
+        vertex = make_vertex_input(source, sizeof source - 1, "NV2A awake", "vs");
+        if (!pixel || !vertex) { failed = true; return; }
+    }
+    if (!target) {
+        gfx::TextureDesc description;
+        description.width = description.height = 512;
+        description.format = gfx::Format::BGRA8;
+        description.usage = gfx::RenderTarget | gfx::Sampled;
+        target = gpu->create_texture(description);
+        if (!target) { failed = true; return; }
+    }
+    passes = std::clamp(waited < 0.004 ? passes * 1.5f : waited > 0.008 ? passes * 0.6f : passes, 1.0f, 200.0f);
+    gctx->set_targets(target.get(), nullptr);
+    gctx->set_blend(gfx::BlendDesc{});
+    gctx->set_depth(gfx::DepthDesc{}, 0);
+    gctx->set_input(vertex.get());
+    gctx->set_topology(gfx::Topology::Triangles);
+    gctx->set_shader(gfx::Stage::Geometry, nullptr);
+    gctx->set_shader(gfx::Stage::Pixel, pixel.get());
+    gfx::RasterDesc raster;
+    raster.depth_clip = false;
+    gctx->set_raster(raster);
+    gctx->set_viewport({0, 0, 512, 512, 0, 1});
+    gctx->set_scissor({0, 0, 512, 512});
+    for (int pass = 0; pass < (int)passes; pass++) gctx->draw(3, 0);
+    gctx->set_targets(nullptr, nullptr);
+}
+
 /* The shape of the last frame shown, width over height (0 before one). */
 static volatile float presented_aspect;
 
@@ -4629,7 +4725,12 @@ static bool present_view(gfx::Texture *image, float u, float v, float aspect, in
     gfx::Texture *none = nullptr;
     gctx->set_textures(0, 1, &none);
     gctx->set_targets(nullptr, nullptr);
+    static double waited;
+    keep_awake(waited);
+    GpuTimer present_timer(gpu_timing.present);
+    auto started = std::chrono::steady_clock::now();
     if (!presenter.chain->present(interval > 0 ? interval : 0)) return presenter_failed("present");
+    waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     return true;
 }
 
@@ -5699,7 +5800,9 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
             return texture.source == binding.source && texture.width == binding.width &&
                    texture.height == binding.height && texture.format == binding.format &&
                    texture.cube == binding.cube && texture.depth == binding.depth &&
-                   texture.pitch == binding.pitch && texture.linear == binding.linear &&
+                   texture.linear == binding.linear &&
+                   /* a swizzled texture has none: the binding's is the last linear one's */
+                   (texture.pitch == binding.pitch || !binding.linear) &&
                    texture.face_stride == binding.face_stride && texture.mip_levels == levels &&
                    texture.source_snapshot.size() == binding.source_bytes;
         };
@@ -5908,6 +6011,26 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
     gpu_timing.texture_cache_entries = textures.size();
     gpu_timing.texture_cache_bytes = cache_bytes;
     return textures.back().image.get();
+}
+
+/* A texture the title will draw with, made now (nv2a_pb_exec.c, between
+ * frames). Not one that lies in a target: that is read from the target. */
+extern "C" int nv2a_gpu_preload_texture(const Nv2aGpuTexture *binding)
+{
+    GpuTimer timer(gpu_timing.preload);
+    uintptr_t begin = (uintptr_t)binding->source, end = begin + binding->source_bytes;
+    if (!gpu || binding->shadow) return 0;
+    for (auto &surface : surfaces)
+        if (begin < (uintptr_t)surface.memory + (size_t)surface.pitch * surface.height && end > (uintptr_t)surface.memory) return 0;
+    for (auto &surface : depth_surfaces)
+        if (begin < (uintptr_t)surface.memory + (size_t)surface.pitch * surface.height && end > (uintptr_t)surface.memory) return 0;
+    /* Room for what the frames themselves need: the cache drops its oldest. */
+    if (textures.size() >= 960 || gpu_timing.texture_cache_bytes > 224ull * 1024 * 1024) return 0;
+    uint64_t before = gpu_timing.texture_created;
+    get_texture(*binding, Surface{});
+    if (gpu_timing.texture_created == before) return 0;
+    gpu_timing.textures_preloaded++;
+    return 1;
 }
 
 /* An NV2A blend factor; false when it has none. */
@@ -6367,11 +6490,11 @@ extern "C" void nv2a_gpu_geometry_stats(uint64_t *hits, uint64_t *stores, uint64
  * after that point in the frame is drawn as the title draws it. RECOMP_TAA=1 turns it on at start
  * (the setting from then on); RECOMP_TAA_TRACE=1 reports every 5 s. */
 static std::atomic<int> taa_setting{-1};
-static std::atomic<bool> dlaa_allowed{true};
 
 extern "C" void nv2a_gpu_allow_dlaa(int allowed)
 {
-    dlaa_allowed.store(allowed != 0, std::memory_order_relaxed);
+    dlaa_wanted.store(allowed != 0, std::memory_order_relaxed);
+    if (!allowed) dlaa_allowed.store(false, std::memory_order_relaxed);
 }
 
 /* 0 off, 1 the TAA here, 2 NVIDIA DLSS (DLAA) through dlss_bridge.dll,
@@ -6977,6 +7100,9 @@ static bool taa_history(UINT width, UINT height, bool &fresh)
     return true;
 }
 
+/* The title's own size of its scene, once it has drawn one. */
+static uint32_t scene_width, scene_height;
+
 /* A 3D draw into the scene: its jitter and previous constants. Returns
  * whether it is one (constants.taa set, *previous the constants or null). */
 static bool taa_scene_draw(Surface &surface, const Nv2aGpuDraw &state, const Nv2aGpuVertex *vertices, uint32_t count,
@@ -6990,6 +7116,7 @@ static bool taa_scene_draw(Surface &surface, const Nv2aGpuDraw &state, const Nv2
         if (!taa_pipeline()) return false;
         taa_frame.scene = surface.memory;
         taa_frame.pending = true;
+        scene_width = surface.width; scene_height = surface.height;
         UINT samples = surface.ms_texture ? (UINT)msaa_samples : 1u;
         taa_frame.motion_ready = taa_motion_target(surface.texture_width, surface.texture_height, samples);
         if (taa_frame.motion_ready) {
@@ -7084,6 +7211,35 @@ static bool dlss_gpu_check(const char *phase)
     return false;
 }
 
+/* One run of DLSS, in a command buffer of its own (issue #43). Run in whatever
+ * buffer the frame had filled, NVIDIA's D3D11 DLSS kernels faulted the GPU (an
+ * MMU fault, Windows resetting the driver) at random, most often in heavy
+ * frames: underwater, explosions, multiplayer. With these two flushes the level
+ * that faulted within 30-80 s ran 9.5 minutes clean. RECOMP_DLSS_FLUSH=0 leaves
+ * them out. */
+static int dlss_run(gfx::Texture *color, gfx::Texture *depth, gfx::Texture *motion, gfx::Texture *output,
+                    UINT width, UINT height, float jitter_x, float jitter_y, bool reset, float frame_ms)
+{
+    static const bool flush_around = [] {
+        const char *value = std::getenv("RECOMP_DLSS_FLUSH");
+        return !value || *value != '0';
+    }();
+    GpuTimer timer(gpu_timing.dlss);
+    if (flush_around) gctx->flush();
+    dlss_in_evaluate = 1;
+    /* Direct3D 11's own objects, or the native backend's as handles. */
+    const bool own = gfx::d3d12::is(gpu) || gfx::vulkan::is(gpu);
+    auto handle = [&](gfx::Texture *texture) {
+        return own ? gfx::d3d12::handle(texture) : gfx::d3d11::resource(texture);   /* the same handle on Vulkan */
+    };
+    ID3D11DeviceContext *dlss_context = own ? reinterpret_cast<ID3D11DeviceContext *>(gctx) : gfx::d3d11::immediate(gpu);
+    int evaluated = dlss.evaluate(dlss_context, handle(color), handle(depth), handle(motion), handle(output),
+                                  width, height, jitter_x, jitter_y, -(float)width, -(float)height, reset ? 1 : 0, frame_ms);
+    dlss_in_evaluate = 0;
+    if (flush_around) gctx->flush();
+    return evaluated;
+}
+
 enum { TAA_AT_2D, TAA_AT_SAMPLE, TAA_AT_FLIP };
 
 static void taa_resolve(Surface &surface, int at)
@@ -7144,32 +7300,10 @@ static void taa_resolve(Surface &surface, int at)
             float frame_ms = dlss_reset || !dlss.last_ms ? 16.7f :
                              std::clamp((float)(now - dlss.last_ms), 1.0f, 250.0f);
             dlss.last_ms = now;
-            /* DLSS starts and ends a command buffer of its own (issue #43).
-             * Run in whatever buffer the frame had filled, NVIDIA's D3D11
-             * DLSS kernels faulted the GPU (an MMU fault, Windows resetting
-             * the driver) at random, most often in heavy frames: underwater,
-             * explosions, multiplayer. With these two flushes the level that
-             * faulted within 30-80 s ran 9.5 minutes clean. RECOMP_DLSS_FLUSH=0
-             * leaves them out. */
-            static const bool flush_around = [] {
-                const char *value = std::getenv("RECOMP_DLSS_FLUSH");
-                return !value || *value != '0';
-            }();
             dlss_watchdog_start();
-            if (flush_around) gctx->flush();
-            dlss_in_evaluate = 1;
-            /* Direct3D 11's own objects, or the native backend's as handles. */
-            const bool own = gfx::d3d12::is(gpu) || gfx::vulkan::is(gpu);
-            auto handle = [&](gfx::Texture *texture) {
-                return own ? gfx::d3d12::handle(texture) : gfx::d3d11::resource(texture);   /* the same handle on Vulkan */
-            };
-            ID3D11DeviceContext *dlss_context = own ? reinterpret_cast<ID3D11DeviceContext *>(gctx) : gfx::d3d11::immediate(gpu);
-            int evaluated = dlss.evaluate(dlss_context, handle(color), handle(depth), handle(dlss_motion_texture),
-                                          handle(taa.history[write].get()),
-                                          width, height, jitter_sign * taa_frame.jitter[0], jitter_sign * taa_frame.jitter[1],
-                                          -(float)width, -(float)height, dlss_reset ? 1 : 0, frame_ms);
-            dlss_in_evaluate = 0;
-            if (flush_around) gctx->flush();
+            int evaluated = dlss_run(color, depth, dlss_motion_texture, taa.history[write].get(), width, height,
+                                     jitter_sign * taa_frame.jitter[0], jitter_sign * taa_frame.jitter[1],
+                                     dlss_reset, frame_ms);
             dlss_recent.calls[dlss_recent.next] = {surface_frame_serial, at, dlss_reset ? 1 : 0, evaluated,
                                                    taa_frame.draws, now};
             dlss_recent.next = (dlss_recent.next + 1) % 48;
@@ -7231,6 +7365,51 @@ static void taa_resolve(Surface &surface, int at)
     mark_written_region(surface, all);
     taa.history_index = write;
     taa.history_frame = surface_frame_serial;
+}
+
+/* The next scene's temporal targets and DLSS's feature, made while a loading
+ * screen is up: its first frame made them all, 80 ms at 2160p. */
+static std::atomic<float> prepare_wide{0.0f};
+extern "C" void nv2a_gpu_prepare_scene(float wide)
+{
+    prepare_wide.store(wide >= 1.0f && wide <= 4.0f ? wide : 0.0f);
+}
+
+static void prepare_scene()
+{
+    float wide = prepare_wide.load(std::memory_order_relaxed);
+    if (wide == 0.0f || taa_frame.scene || !scene_width) return;
+    bool by_dlss = taa_setting.load(std::memory_order_relaxed) == 2;
+    if (!taa_active() || msaa_samples > 1) { prepare_wide.store(0.0f); return; }
+    if (by_dlss && dlss.state.load(std::memory_order_acquire) == 2) return;   /* still starting */
+    prepare_wide.store(0.0f);
+    ULONGLONG started = GetTickCount64();
+    UINT width, height;
+    bool fresh;
+    screen_target_size(scene_width, scene_height, wide, width, height);
+    if (!taa_pipeline() || !taa_history(width, height, fresh) || !taa_motion_target(width, height, 1)) return;
+    bool evaluated = false;
+    if (by_dlss && dlss_ready()) {
+        /* One run on blank pictures: that makes the feature, and all it keeps. */
+        const float zero[4] = {};
+        gfx::TextureDesc description;
+        description.width = width; description.height = height;
+        description.format = gfx::Format::BGRA8;
+        description.usage = gfx::RenderTarget | gfx::Sampled;
+        gfx::Ref<gfx::Texture> color = gpu->create_texture(description);
+        description.format = gfx::Format::R32F;
+        gfx::Ref<gfx::Texture> blank_depth = gpu->create_texture(description);
+        if (!color || !blank_depth) return;
+        gctx->clear_color(color.get(), zero);
+        gctx->clear_color(blank_depth.get(), zero);
+        gctx->clear_color(taa.motion.get(), zero);
+        gfx::Texture *depth = dlss_depth(blank_depth.get(), width, height), *motion = dlss_motion(width, height);
+        gfx::Texture *output = taa.history[0].get();
+        if (dlss_inputs_match(color.get(), depth, motion, output, width, height))
+            evaluated = dlss_run(color.get(), depth, motion, output, width, height, 0.0f, 0.0f, true, 16.7f);
+    }
+    std::fprintf(stderr, "[GPU] the next scene's targets ready at %ux%u%s, in %llu ms\n", width, height,
+                 evaluated ? " with DLAA" : "", (unsigned long long)(GetTickCount64() - started));
 }
 
 /* At a flip: a scene not resolved yet is now, and the next frame starts. */

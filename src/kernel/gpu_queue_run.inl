@@ -164,7 +164,17 @@ void gpu_queue_run(void)
 {
     gpu_front_init();
     for (;;) {
-        const GpuRecord *record = gpu_queue_next(1);
+        const GpuRecord *record = gpu_queue_next(0);
+        if (!record) {
+            LARGE_INTEGER start, end, frequency;
+            QueryPerformanceCounter(&start);
+            record = gpu_queue_next(1);
+            QueryPerformanceCounter(&end);
+            QueryPerformanceFrequency(&frequency);
+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+            nv2a_gpu_waited(0, (double)(end.QuadPart - start.QuadPart) / (double)frequency.QuadPart);
+#endif
+        }
         if (!record) return;
         if (!queue_state(&s_gpu, record)) {
             const uint32_t *data = record->data;

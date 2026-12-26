@@ -91,7 +91,7 @@ static void fb_frame_shown(void)
             if (!first) first = (double)now.QuadPart;
             if (last.QuadPart) {
                 double ms = (double)(now.QuadPart - last.QuadPart) * 1000.0 / frequency;
-                char gpu[384] = "", io[96] = "";
+                char gpu[640] = "", io[96] = "";
                 if (g_xbox_hitch_gpu) g_xbox_hitch_gpu(gpu, sizeof(gpu), ms > threshold);
                 if (g_xbox_hitch_io) g_xbox_hitch_io(io, sizeof(io), ms > threshold);
                 if (ms > threshold)
