@@ -275,9 +275,10 @@ struct Mapped {
 };
 
 /* Pixel-shader texture slots: the title's four stages as 2D, cube and volume
- * textures, and two of the renderer's own (the shadow limit and, for a level
- * surface with no stage left for it, the shadow map). */
-constexpr uint32_t kTextureSlots = 14;
+ * textures, and four of the renderer's own (the shadow limit, the shadow map
+ * itself, the finer one near the player and the casters' blocks). 16 is the
+ * least a Vulkan device must allow a stage. */
+constexpr uint32_t kTextureSlots = 16;
 
 class Context {
 public:
@@ -305,7 +306,7 @@ public:
     virtual void set_raster(const RasterDesc &raster) = 0;
     virtual void set_depth(const DepthDesc &depth, uint32_t stencil_reference) = 0;
 
-    /* Pixel-shader textures and samplers, t0..t13 and s0..s3; null unbinds.
+    /* Pixel-shader textures and samplers, t0..t15 and s0..s3; null unbinds.
      * A depth texture is read as its colour twin, a multisampled one as a
      * Texture2DMS. */
     virtual void set_textures(uint32_t first, uint32_t count, Texture *const *textures) = 0;

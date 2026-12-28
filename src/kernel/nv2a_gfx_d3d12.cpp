@@ -12,7 +12,7 @@
  * used are made ahead (nv2a_gfx_pipelines.h). Resource states are
  * tracked per resource and changed by barriers before the work that needs
  * them. One root signature serves every draw: vertex b0-b2, pixel b0-b2 and
- * geometry b0 as root constant buffers, the pixel shader's t0-t13 and s0-s3
+ * geometry b0 as root constant buffers, the pixel shader's t0-t15 and s0-s3
  * as tables; compute has b0-b1 and u0 at the root. */
 #include "nv2a_gfx_d3d12.h"
 #include "nv2a_gfx_pipelines.h"
@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -1872,7 +1873,8 @@ private:
     bool make_root_signatures()
     {
         /* Graphics: vertex b0-b2, pixel b0-b2, geometry b0 as root constant
-         * buffers; the pixel shader's t0-t13 and s0-s3 as tables. */
+         * buffers; the pixel shader's t0-t15 and s0-s3 as tables. */
+        static_assert(std::extent_v<decltype(engine_.null_views)> == kTextureSlots, "an empty view for each");
         D3D12_DESCRIPTOR_RANGE views = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kTextureSlots, 0, 0, 0};
         D3D12_DESCRIPTOR_RANGE samplers = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 4, 0, 0, 0};
         D3D12_ROOT_PARAMETER parameters[9] = {};

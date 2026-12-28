@@ -32,13 +32,18 @@ cbuffer State : register(b0) {
  uint4 windowClipControl; uint4 windowClipRects[8];
  float4 heatTransform[4];
  /* Temporal AA (nv2a_gpu_set_taa): xy the frame's jitter in clip units, z 1
-    when previousConstants hold this draw's constants of the frame before. */
+    when previousConstants hold this draw's constants of the frame before.
+    w: not 0, a caster drawn into the near shadow map (near_shadow), this
+    many times larger and moved by xy. */
  float4 taa;
  /* The shadow map's light: r/q = x-y/q, q the distance from it (y 0: not known). */
  float4 shadowLight;
  /* level_shadow: the place in the shadow map (s/q, t/q) and the distance from
     the light (q), for a clip position's x, y and w. */
  float4 levelShadow[3];
+ /* The near shadow map: its middle in the shadow map (0 to 1), and how many
+    times finer it is spread (0: there is none). w: shadows by soft_shadow. */
+ float4 shadowNearPart;
 };
 cbuffer Previous : register(b2) { float4 previousConstants[192]; };
 #ifndef NV_WINDOW_CLIP_MODE
@@ -112,7 +117,9 @@ Texture3D volume3 : register(t11);
    light, the shadow of what is at a place in the shadow map goes -- to the
    first of the level's surfaces beyond it, and its thickness more. */
 Texture2D<float> shadowLimit : register(t12);
-Texture2D<float> shadowMap : register(t13);   /* the shadow map itself, for level_shadow */
+Texture2D<float> shadowMap : register(t13);   /* the shadow map itself, for soft_shadow */
+Texture2D<float> shadowNear : register(t14);  /* the part of it round the player, drawn finer */
+Texture2D<float> shadowCasters : register(t15);   /* the farthest caster in each of shadowLimit's blocks, 1 none */
 #else
 /* The title's water, better than its own (water_surface): it has two
    dimensional textures in stages 0 to 2 alone, so the rest are free. */
@@ -130,6 +137,8 @@ Texture2D<float> waterNearest : register(t13);  /* the nearest water */
 Texture2D<float4> waterSky : register(t10);     /* the far world all round, as last seen */
 #define shadowLimit waterNearest
 #define shadowMap waterNearest
+#define shadowNear waterNearest
+#define shadowCasters waterNearest
 #endif
 SamplerState sampler0 : register(s0); SamplerState sampler1 : register(s1);
 SamplerState sampler2 : register(s2); SamplerState sampler3 : register(s3);
@@ -422,6 +431,7 @@ Pixel vs_core(Vertex input,float4 previous) {
  output.depthSlope=0;
  output.motionNow=float4(output.position.xy,0,output.position.w);
  output.motionBefore=screen_clip(previous);
+ if(taa.w!=0)output.position.xy*=taa.w;
  output.position.xy+=taa.xy*output.position.w;
  return output;
 }
@@ -838,6 +848,53 @@ bool turned_from_light(float3 place) {
  float3 normal=cross(ddx(place),ddy(place)),camera=float3(levelShadow[0].w,levelShadow[1].w,levelShadow[2].w);
  return dot(normal,camera-place)*dot(normal,-place)<=0;
 }
+/* An enhanced shadow's soft edge: the sixteen texels round a place each
+   compared, then weighed by a cubic spline. For a map at least four texels
+   to a block of shadowLimit's. The four-tap blend the title's
+   sampler asks for (level_shadow and the compare in ps_main had it) turns a
+   slanting edge into steps, a texel each. 1 lit, 0 shadowed.
+   part: the map's share of the shadow map (its middle, and how many times
+   finer). A texel is lit past the limit of its own block of the shadow map;
+   sixteen texels lie in at most four blocks. */
+float soft_compare(Texture2D<float> map,float2 uv,float3 part,float reference,float beyond,float4 limits,float2 firstBlock,float2 blocks) {
+ float2 size;
+ map.GetDimensions(size.x,size.y);
+ float2 at=((uv-part.xy)*part.z+0.5)*size-0.5,first=floor(at),f=at-first,g=1-f;
+ float2 weights[4]={g*g*g/6,(4-6*f*f+3*f*f*f)/6,(4-6*g*g+3*g*g*g)/6,f*f*f/6};
+ float lit=0;
+ [unroll]for(uint row=0;row<4;row++)
+  [unroll]for(uint column=0;column<4;column++) {
+   float2 texel=clamp(first+float2(column,row)-1,0,size-1);
+   float2 block=floor((((texel+0.5)/size-0.5)/part.z+part.xy)*blocks)-firstBlock;
+   float limit=block.y>0.5?(block.x>0.5?limits.w:limits.z):(block.x>0.5?limits.y:limits.x);
+   if(map.Load(int3(texel,0))>reference || beyond>limit)lit+=weights[column].x*weights[row].y;
+  }
+ return lit;
+}
+/* reference, beyond: of the map's whole depth. */
+float soft_shadow(float2 uv,float reference,float beyond) {
+ if(!all(isfinite(uv)))return 1;
+ float2 size,blocks;
+ shadowMap.GetDimensions(size.x,size.y); shadowLimit.GetDimensions(blocks.x,blocks.y);
+ float2 firstBlock=floor((floor(uv*size-0.5)-0.5)*blocks/size);
+ float4 limits;
+ bool any_caster=false;
+ [unroll]for(uint corner=0;corner<4;corner++) {
+  int3 block=int3(clamp(firstBlock+float2(corner&1,corner>>1),0,blocks-1),0);
+  limits[corner]=shadowLimit.Load(block);
+  if(shadowCasters.Load(block)<1)any_caster=true;
+ }
+ [branch]if(!any_caster)return 1;
+ /* The near map, and across the last tenth of it over to the other. */
+ float near=0,lit=0;
+ if(shadowNearPart.z>0) {
+  float2 off=abs((uv-shadowNearPart.xy)*shadowNearPart.z);
+  near=1-smoothstep(0.4,0.49,max(off.x,off.y));
+ }
+ [branch]if(near>0)lit=near*soft_compare(shadowNear,uv,shadowNearPart.xyz,reference,beyond,limits,firstBlock,blocks);
+ [branch]if(near<1)lit+=(1-near)*soft_compare(shadowMap,uv,float3(0.5,0.5,1),reference,beyond,limits,firstBlock,blocks);
+ return lit;
+}
 #ifdef NV_LEVEL_SHADOW
 /* The shadow on a level surface whose four textures leave no stage for the
    shadow map (level_shadow_rows, nv2a_gpu.cpp): the compare the title's other
@@ -856,6 +913,7 @@ float level_shadow(Pixel input) {
  float reference=min(depth+max(NV_SHADOW_TOLERANCE*left*left/shadowLight.y,0.012),65534.5);
  float2 size,limitSize;
  shadowMap.GetDimensions(size.x,size.y); shadowLimit.GetDimensions(limitSize.x,limitSize.y);
+ [branch]if(shadowNearPart.w!=0)return lerp(1,soft_shadow(uv,reference/65535,depth/65535),grazing);
  float2 first=floor(uv*size-0.5),blend=frac(uv*size-0.5);
  float4 lit;
  [unroll]for(uint corner=0;corner<4;corner++) {
@@ -1196,6 +1254,13 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    /* A linear filter compares the four texels of the bilinear footprint and
     * blends the results (percentage-closer filtering), as the NV2A does;
     * point sampling compares one texel. */
+   /* 524288: an enhanced shadow with the level's limits (soft_shadow). */
+   [branch]if(textureFlags&524288) {
+    float beyond=uvw.z;
+    if(turned && shadowLight.y>0 && beyond<shadowLight.x)
+     beyond=min(shadowLight.x-shadowLight.y/(shadowLight.y/(shadowLight.x-beyond)+1.1),maxDepth);
+    value=lerp(1,soft_shadow(uv,reference/maxDepth,beyond/maxDepth),facing);
+   } else {
    float4 stored; float2 size;
    switch(stage) {
    case 0:image0.GetDimensions(size.x,size.y);stored=(textureFlags&2048)?image0.GatherRed(sampler0,uv):image0.SampleLevel(sampler0,uv,0).rrrr;break;
@@ -1244,6 +1309,7 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
    if(!all(isfinite(blend)))blend=0;   /* q == 0 with a nonzero s or t */
    value=lerp(lerp(lit.w,lit.z,blend.x),lerp(lit.x,lit.y,blend.x),blend.y);
    value=lerp(1,value,facing);
+   }
   }
   else if(mode==2) {
    float3 uvw=guest_project(coordinate);

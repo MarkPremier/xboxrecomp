@@ -672,6 +672,7 @@ struct DepthSurface {
     bool ms_newer, ms_stale;
     bool exact;   /* a shadow map kept as float depth (see exact_shadow_depth) */
     uint64_t drawn;   /* when it was last a target (depth_drawn_serial) */
+    uint64_t drawn_before;   /* and when before that */
 };
 static uint64_t depth_drawn_serial;
 
@@ -989,6 +990,7 @@ struct Constants {
     float taa[4];   /* temporal AA: jitter in clip units, previous constants valid */
     float shadow_light[4];   /* shadow_light_of, for the shadow map a stage reads */
     float level_shadow[3][4];   /* level_shadow_rows */
+    float shadow_near[4];       /* near_shadow.part */
 };
 
 static_assert(sizeof(Constants) % 16 == 0 && sizeof(Constants) <= 65536, "D3D11 constant-buffer extent");
@@ -1677,7 +1679,7 @@ static HRESULT compile_shader_cached(const char *source, size_t size, const char
             shader_key_mix(key, written_out, sizeof written_out);
         }
         if (vulkan_shaders) {   /* where a slot's binding is (nv2a_vulkan_shader.h) */
-            static const char bindings[] = "t7-s21";
+            static const char bindings[] = "t7-s23";
             shader_key_mix(key, bindings, sizeof bindings);
         }
         shader_key_mix(key, entry, std::strlen(entry));
@@ -3188,6 +3190,7 @@ static DepthSurface *get_depth(const Nv2aGpuDraw &state, bool preserve = true, T
             surface.texture_width == texture_width && surface.texture_height == texture_height) {
             surface.last_used = ++surface_use_serial;
             surface.used_frame = surface_frame_serial;
+            surface.drawn_before = surface.drawn;
             surface.drawn = ++depth_drawn_serial;
             if (surface.exact != exact) {
                 /* Now known as a shadow map (or no longer): its texture
@@ -4924,6 +4927,88 @@ static void prepare_target_cache(const Nv2aGpuDraw &state, TargetExtent extent =
 static bool clear_target_rectangle(const Nv2aGpuDraw &state, Surface *surface, DepthSurface *depth,
                                    bool clear_depth, bool clear_stencil, uint32_t color, uint32_t depth_value);
 
+/* The shadow map near the player (enhanced shadows). The title's one map
+ * covers all its shadows reach, so even four times its size a texel is about a
+ * centimetre: ten pixels across where the player looks down at the ground at
+ * 4K. What is drawn into it is drawn again here, only the part kNearAcross
+ * units wide round the player and so some four times finer, and the compare
+ * reads this where it reaches (soft_shadow, nv2a_gpu_shader.h).
+ * Where the player is in the map comes from the level's draws, which have
+ * both the camera and the light: from the frame before, as the map is drawn
+ * first. That is a little behind while the view turns (the light turns with
+ * it), which the width allows for; both maps put a shadow in the same place.
+ * In split screen each view has its own turn (pass).
+ * RECOMP_SHADOW_FINE=0: neither this nor the soft edges, 1: only those. */
+static constexpr uint32_t kNearShadowSize = 4096;
+static constexpr float kNearAcross = 12.0f, kNearAhead = 3.0f;   /* world units; ahead: of the camera */
+
+static struct {
+    gfx::Ref<gfx::Texture> texture;
+    gfx::Ref<gfx::Texture> of;   /* the shadow map it goes with, */
+    uint64_t drawn;              /* and that one's DepthSurface::drawn it has everything of */
+    float part[4];               /* its middle in the map, how many times finer it is spread */
+    bool valid, failed;
+    uint32_t pass;               /* the map's how-manieth this frame */
+    uint64_t frame;
+    struct { float part[4]; uint64_t frame; } places[4];
+} near_shadow;
+
+static int fine_shadows()
+{
+    static const int level = [] {
+        const char *value = std::getenv("RECOMP_SHADOW_FINE");
+        return value && *value ? std::atoi(value) : 2;
+    }();
+    return level;
+}
+
+/* A shadow map was cleared: the near one starts with it. */
+static void near_shadow_begin(const DepthSurface &depth, float cleared)
+{
+    if (!depth.exact || depth.texture_width != depth.texture_height || fine_shadows() < 2) return;
+    near_shadow.pass = near_shadow.frame == surface_frame_serial ? near_shadow.pass + 1 : 0;
+    near_shadow.frame = surface_frame_serial;
+    near_shadow.valid = false;
+    const auto &place = near_shadow.places[near_shadow.pass & 3];
+    if (near_shadow.failed || !place.frame || place.frame + 8 < surface_frame_serial ||
+            place.part[2] * kNearShadowSize < 1.3f * depth.texture_width) return;
+    if (!near_shadow.texture) {
+        gfx::TextureDesc description;
+        description.width = description.height = kNearShadowSize;
+        description.format = gfx::Format::D32F;   /* as an exact map's, so the same pipelines draw it */
+        description.usage = gfx::DepthStencil | gfx::Sampled;
+        near_shadow.texture = gpu->create_texture(description);
+        if (!near_shadow.texture) {
+            std::fprintf(stderr, "[GPU] near shadow map unavailable\n");
+            near_shadow.failed = true;
+            return;
+        }
+        std::fprintf(stderr, "[GPU] near shadow map: %ux%u, %.1f times finer than the %ux%u one\n", kNearShadowSize, kNearShadowSize,
+                     place.part[2] * kNearShadowSize / depth.texture_width, depth.texture_width, depth.texture_height);
+    }
+    std::memcpy(near_shadow.part, place.part, sizeof near_shadow.part);
+    near_shadow.of = depth.texture;
+    near_shadow.drawn = depth.drawn;
+    near_shadow.valid = true;
+    gctx->clear_depth(near_shadow.texture.get(), gfx::ClearDepth, cleared, 0);
+}
+
+/* A level draw's rows (level_screen_rows) and its light: where the player is
+ * in this pass's map, for the next frame's. */
+static void near_shadow_place(const float (*rows)[4], const float light[4])
+{
+    auto &place = near_shadow.places[near_shadow.pass & 3];
+    if (place.frame == surface_frame_serial) return;
+    float at[3];
+    for (int row = 0; row < 3; row++) at[row] = rows[row][2] * kNearAhead + rows[row][3];
+    float spread = std::max(light[2], light[3]);
+    if (!(at[2] > 1) || !(spread > 0)) return;
+    float x = at[0] / at[2], y = at[1] / at[2], finer = std::min(at[2] / (kNearAcross * spread), 16.0f);
+    if (!(x > -0.5f && x < 1.5f && y > -0.5f && y < 1.5f && finer > 0)) return;
+    place.part[0] = x; place.part[1] = y; place.part[2] = finer;
+    place.frame = surface_frame_serial;
+}
+
 extern "C" int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t color, uint32_t depth_value)
 {
     if (!state) {
@@ -4990,6 +5075,7 @@ extern "C" int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t
         float normalized = state->depth_format == 1 ? (float)(depth_value & 65535u) / 65535.0f :
             (float)(depth_value >> 8) / 16777215.0f;
         gctx->clear_depth(depth->texture.get(), clear_flags, normalized, (uint8_t)depth_value);
+        if (clear_depth && !surface) near_shadow_begin(*depth, normalized);
         if (depth->ms_texture) {
             /* Both, if both parts were cleared; else the twin is behind. */
             bool whole = (clear_depth && clear_stencil) || depth->format == 1;
@@ -8562,6 +8648,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     uint32_t haze_stages = heat_haze_stages(*state);
     gfx::Texture *shadow_stage_limit = nullptr;   /* shadow_limit_map, for the stage in shadow_limited */
     uint32_t shadow_limited = 0;
+    gfx::Ref<gfx::Texture> soft_map;           /* the shadow map, for soft_shadow */
+    uint64_t soft_drawn = 0;
     static const bool heat_trace = std::getenv("RECOMP_HEAT_TRACE") != nullptr;
     if (heat_trace && haze_stages) {
         static unsigned shown;
@@ -9049,6 +9137,12 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
                 : shadow_limit_wanted() && shadow_limit.valid && shadow_limit.drawn == shadow_view_drawn ? shadow_limit.texture.get()
                                                                                                          : nullptr;
             if (shadow_stage_limit) shadow_limited = 1u << stage;
+            static const char *const level_setting = std::getenv("RECOMP_SHADOW_LEVEL");
+            if (shadow_stage_limit && fine_shadows() && (shadow_func == 4 || shadow_func == 6) &&
+                    views[stage]->desc().width >= 4 * kShadowLimitSize && !(level_setting && !std::strcmp(level_setting, "show"))) {
+                soft_map = views[stage];
+                soft_drawn = shadow_view_drawn;
+            }
             if (shadow_stage_limit && stage == 3 && !std::memcmp(shadow_limit.rows, state->vertex_constants + 144, sizeof shadow_limit.rows)) {
                 level_receiver.map = views[stage];
                 std::memcpy(level_receiver.rows, shadow_limit.rows, sizeof level_receiver.rows);
@@ -9097,7 +9191,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             (mapped_haze ? 8192u : 0u) |
             (sharp_haze && heat_haze_mode() == 4 ? 65536u : 0u) |
             (binding.shadow && shadow_far_lit() ? 16384u : 0u) |
-            (shadow_limited & (1u << stage) ? 131072u :
+            (shadow_limited & (1u << stage) ? 131072u | (soft_map ? 524288u : 0u) :
              binding.shadow && balcony_shadow_fade(shadow_view_exact, stage, binding.format) ? 32768u : 0u));
         if (sign_mask) signed_texture_stages++;
         switch (binding.format) {
@@ -9108,15 +9202,26 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     }
     if (shadow_limited & 12u) {
         const int stage = shadow_limited & 8u ? 3 : 2;
-        if (level_shadow_placed(*state, constants, views[stage].get(), stage == 2, constants.level_shadow))
+        if (level_shadow_placed(*state, constants, views[stage].get(), stage == 2, constants.level_shadow)) {
             constants.texture_info[stage][3] += 262144.0f;
+            if (stage == 3) near_shadow_place(constants.level_shadow, shadow_light);
+        }
     }
     gfx::Ref<gfx::Texture> level_shadow_map;
     if (level_shadow_rows(*state, constants, constants.level_shadow)) {
         level_shadow_map = level_receiver.map;
         shadow_stage_limit = shadow_limit.texture.get();
         std::memcpy(constants.shadow_light, shadow_light, sizeof shadow_light);
+        soft_map = level_shadow_map;
+        soft_drawn = level_receiver.drawn;
+        if (fine_shadows() && soft_map->desc().width >= 4 * kShadowLimitSize) constants.shadow_near[3] = 1;
     }
+    const bool near_read = soft_map && near_shadow.valid && near_shadow.of == soft_map && near_shadow.drawn == soft_drawn;
+    if (near_read) std::memcpy(constants.shadow_near, near_shadow.part, 3 * sizeof(float));
+    /* A caster: into the near map too, if that has all this map had so far. */
+    const bool near_drawn = depth_only && depth && near_shadow.valid && near_shadow.of == depth->texture &&
+                            near_shadow.drawn == depth->drawn_before && !depth->ms_texture && !state->stencil_enable &&
+                            !constants.window_clip_control[0];
     phase_timer.next_phase(gpu_timing.draw_streams);
     /* A vertex program reads only the sixteen attributes, so only that block
      * of each vertex is uploaded (256 of its ~400 bytes); the fixed-function
@@ -9134,7 +9239,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     /* Room for all of this draw's uploads at once, so none of them waits
      * (and, on Direct3D 12 and Vulkan, starts another command list) between
      * the others. */
-    gctx->reserve((cached_geometry ? 0u : vertex_bytes + index_bytes) + kConstantSlot +
+    gctx->reserve((cached_geometry ? 0u : vertex_bytes + index_bytes) + kConstantSlot + (near_drawn ? kConstantSlot : 0u) +
                   (taa_draw && taa_before ? 3072u : 0u));
     if (cached_geometry) {
         if (cached_geometry->stride != vertex_stride ||
@@ -9387,9 +9492,9 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     gctx->set_constants(gfx::VertexStage | gfx::PixelStage | gfx::GeometryStage, 0, uploaded_memory);
     gctx->set_textures(0, 12, resources);
     if (shadow_stage_limit) gctx->set_textures(12, 1, &shadow_stage_limit);
-    if (level_shadow_map) {
-        gfx::Texture *map = level_shadow_map.get();
-        gctx->set_textures(13, 1, &map);
+    if (soft_map) {
+        gfx::Texture *maps[3] = {soft_map.get(), near_read ? near_shadow.texture.get() : nullptr, shadow_limit.casters.get()};
+        gctx->set_textures(13, 3, maps);
     }
     gctx->set_samplers(0, 4, sampler_states);
     gfx::Viewport viewport = {0, 0, (float)scale_edge((LONG)state->width, guest_width, target_width),
@@ -9443,6 +9548,29 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
     else gctx->draw(count, 0);
     track_late_draw(*state, gctx->left_out());
+    if (near_drawn) {
+        gfx::Upload memory = gctx->upload(gfx::UploadKind::Constants, sizeof constants, 256);
+        if (memory) {
+            const float *part = near_shadow.part;
+            Constants nearer = constants;
+            nearer.taa[0] = part[2] * (1 - 2 * part[0]);
+            nearer.taa[1] = part[2] * (2 * part[1] - 1);
+            nearer.taa[3] = part[2];
+            std::memcpy(memory.cpu, &nearer, sizeof nearer);
+            auto edge = [](LONG value, uint32_t size, float middle, float finer) {
+                float at = (((float)value / (float)size - middle) * finer + 0.5f) * kNearShadowSize;
+                return (int32_t)std::lround(std::clamp(at, 0.0f, (float)kNearShadowSize));
+            };
+            gctx->set_targets(nullptr, near_shadow.texture.get());
+            gctx->set_constants(gfx::VertexStage | gfx::PixelStage | gfx::GeometryStage, 0, memory);
+            gctx->set_viewport({0, 0, (float)kNearShadowSize, (float)kNearShadowSize, 0, 1});
+            gctx->set_scissor({edge(clip.left, target_width, part[0], part[2]), edge(clip.top, target_height, part[1], part[2]),
+                               edge(clip.right, target_width, part[0], part[2]), edge(clip.bottom, target_height, part[1], part[2])});
+            if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
+            else gctx->draw(count, 0);
+            near_shadow.drawn = depth->drawn;
+        }
+    }
     if (see_record) {
         /* The same draw again, its pixels' distance into the see-through
          * target, the nearest kept. */

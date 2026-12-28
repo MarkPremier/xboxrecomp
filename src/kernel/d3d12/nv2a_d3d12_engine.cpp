@@ -104,7 +104,7 @@ bool Engine::Init(IDXGIAdapter1 *adapter)
             !cpu_depths.Init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1024) ||
             !cpu_samplers.Init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048))
         return false;
-    for (int slot = 0; slot < 14; slot++) {
+    for (int slot = 0; slot < 16; slot++) {
         D3D12_SHADER_RESOURCE_VIEW_DESC null_desc = {};
         null_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         null_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;

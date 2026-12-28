@@ -11,8 +11,8 @@
  * last use and issued before the next command that needs it. Draws go in
  * dynamic rendering instances, begun when the targets change and ended before
  * any copy, clear of something else, dispatch or barrier. Descriptors are
- * pushed (one set: vertex b0-b2, pixel b0-b2, geometry b0 at 0-6, t0-t13 at
- * 7-20, s0-s3 at 21-24; compute b0-b1 at 0-1, u0 at 2). Pipelines are cached
+ * pushed (one set: vertex b0-b2, pixel b0-b2, geometry b0 at 0-6, t0-t15 at
+ * 7-22, s0-s3 at 23-26; compute b0-b1 at 0-1, u0 at 2). Pipelines are cached
  * by key and made on worker threads while the renderer asks for that. */
 #include "nv2a_gfx_vulkan.h"
 #include "nv2a_gfx_pipelines.h"
@@ -29,6 +29,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -2282,8 +2283,12 @@ public:
 private:
     bool make_layouts()
     {
-        VkDescriptorSetLayoutBinding bindings[25] = {};
-        for (uint32_t i = 0; i < 25; i++) {
+        constexpr uint32_t kBindings = 7 + gfx::kTextureSlots + 4;   /* pushed: a device may stop at 32 */
+        static_assert(kBindings <= 32, "push descriptors");
+        static_assert(gfx::kTextureSlots == 16 && std::extent_v<decltype(engine_.null_views)> == 16,
+                      "the shaders' shifts (nv2a_vulkan_shader.cpp) and the empty views");
+        VkDescriptorSetLayoutBinding bindings[kBindings] = {};
+        for (uint32_t i = 0; i < kBindings; i++) {
             bindings[i].binding = i;
             bindings[i].descriptorCount = 1;
             bindings[i].stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS;
@@ -2292,7 +2297,7 @@ private:
         }
         VkDescriptorSetLayoutCreateInfo set = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         set.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-        set.bindingCount = 25;
+        set.bindingCount = kBindings;
         set.pBindings = bindings;
         if (vkCreateDescriptorSetLayout(engine_.device, &set, nullptr, &graphics_set_) != VK_SUCCESS) return false;
         VkDescriptorSetLayoutBinding compute[3] = {};

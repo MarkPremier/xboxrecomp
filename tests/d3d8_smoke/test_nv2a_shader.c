@@ -1267,6 +1267,8 @@ static void shadow_place(float x, float y, float z, float out[4])
         out[row] = shadow_light[row][0] * x + shadow_light[row][1] * y + shadow_light[row][2] * z + shadow_light[row][3];
 }
 
+static float shadow_cast_aside;   /* how far along x the caster is moved */
+
 static void shadow_cast(uint8_t *map)
 {
     Nv2aGpuDraw state = {0};
@@ -1278,7 +1280,7 @@ static void shadow_cast(uint8_t *map)
     state.depth_format = 1; state.depth_enable = state.depth_mask = 1; state.depth_function = 0x207;
     for (vertex = 0; vertex < 6; vertex++) {
         float place[4];
-        shadow_place(corners[vertex][0], 2, corners[vertex][1], place);
+        shadow_place(corners[vertex][0] + shadow_cast_aside, 2, corners[vertex][1], place);
         vertices[vertex].position[0] = place[0] / place[3];
         vertices[vertex].position[1] = place[1] / place[3];
         vertices[vertex].position[2] = place[2] / place[3];
@@ -1548,6 +1550,65 @@ static void test_gpu_shadow_level(float height, float near_plane)
     check_color("a level taken away", shadow_receive(map, 3, 4, -8, 4), dark);
     nv2a_gpu_set_shadow_mode(1);
     nv2a_gpu_invalidate();
+}
+
+/* The same map four times finer, as the title's Enhanced shadows have it, and
+ * near the player finer again (near_shadow, nv2a_gpu.cpp): a frame clears the
+ * map, casts into it and looks at a floor, from which the next frame knows
+ * where the player is. A shadow's edge is soft and in the same place with
+ * both maps, and all else as it was. */
+static uint32_t shadow_frame(uint8_t *map, float x, float z, int player, int shiny)
+{
+    static uint32_t picture[64];
+    static const float away[3] = {-6, 0, 4}, far_off[3] = {-6, 0, -6};
+    Nv2aGpuDraw state = {0};
+    float at[3] = {x, 0, z};
+    uint32_t color;
+    nv2a_gpu_flip(picture, sizeof picture, 0, 32);
+    state.depth = map; state.width = state.height = state.clip_width = state.clip_height = 2048;
+    state.depth_pitch = state.pitch = 4096; state.bytes_per_pixel = 2;
+    state.depth_format = 1; state.depth_enable = state.depth_mask = 1; state.depth_function = 0x207;
+    check("shadow map cleared", nv2a_gpu_clear(&state, 1, 0, 0xFFFF) == 1);
+    shadow_cast(map);
+    if (player) shadow_face(map, away, at, 0.8f, 0, 0);
+    color = shadow_face(map, far_off, at, 0.8f, 0, 0);
+    return shiny ? shadow_shiny(x, 0, z, 0) : color;
+}
+
+static void test_gpu_shadow_near(void)
+{
+    static const float level[6][3] = {{-10,0,-10},{18,0,-10},{-10,0,18},{-10,0,18},{18,0,-10},{18,0,18}};
+    uint8_t *map = malloc(4096 * 2048);
+    int step, wrong = 0, steps = 0, between = 0, last = 0;
+    if (!map) { check("near shadow map memory", 0); return; }
+    shadow_light_at(1005, 251, 1405);
+    memset(map, 0xFF, 4096 * 2048);
+    nv2a_gpu_set_shadow_mode(1); nv2a_gpu_set_shadow_scale(4);
+    nv2a_gpu_set_shadow_level(level[0], 6);
+    shadow_frame(map, 4, 4, 1, 0); shadow_frame(map, 4, 4, 1, 0); shadow_frame(map, 4, 4, 1, 0);
+    check("near map: dark under the caster", near_grey(shadow_frame(map, 4, 4, 1, 0), 0));
+    check("near map: lit beside it", near_grey(shadow_frame(map, 6, 4, 1, 0), 255));
+    check("near map: half the light on a shiny floor", near_grey(shadow_frame(map, 4, 4, 1, 1), 128));
+    check("near map: a shiny floor lit beside it", near_grey(shadow_frame(map, 6, 4, 1, 1), 255));
+    /* The caster drawn back from over the place, its edge across it a
+     * fiftieth of the 2048 map's texel, 0.1 units, at a time. */
+    for (step = 0; step < 24; step++) {
+        int grey;
+        shadow_cast_aside = 0.024f - 0.002f * step;
+        grey = (int)(shadow_frame(map, 5, 4, 1, 0) & 255);
+        if (step && grey < last - 2) wrong++;
+        between += grey > 8 && grey < 247;
+        last = grey; steps += grey > 127;
+    }
+    printf("near shadow edge: %d of 24 steps past the middle, %d in it, %d back\n", steps, between, wrong);
+    check("a shadow's edge only gets lighter outwards", !wrong && last > 247);
+    check("and softly", between >= 2);
+    shadow_cast_aside = 0;
+    nv2a_gpu_set_shadow_level(NULL, 0);
+    nv2a_gpu_set_shadow_scale(1);
+    shadow_frame(map, 4, 4, 0, 0);
+    nv2a_gpu_invalidate();
+    /* `map` stays: a flip may still write to it. */
 }
 
 /* Particles behind a waterfall (see_through, nv2a_gpu.cpp). The title draws
@@ -1968,6 +2029,7 @@ int main(void)
     test_gpu_shadow_level(100, 0.1f);
     test_gpu_shadow_level(1005, 0.1f);    /* the title's farthest light seen */
     test_gpu_shadow_level(1005, 251);
+    test_gpu_shadow_near();
     test_gpu_see_through();
     test_gpu_ambient_occlusion();
     test_gpu_water();
