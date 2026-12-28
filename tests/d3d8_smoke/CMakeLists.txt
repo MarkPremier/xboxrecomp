@@ -34,7 +34,7 @@ if(WIN32)
         ${XBOXRECOMP_DEPS_DIR}/dxc/inc)
     target_link_libraries(nv2a_shader_smoke PRIVATE platform d3d11 d3d12 dxgi d3dcompiler)
     target_compile_features(nv2a_shader_smoke PRIVATE cxx_std_17)
-    target_compile_definitions(nv2a_shader_smoke PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_compile_definitions(nv2a_shader_smoke PRIVATE _CRT_SECURE_NO_WARNINGS NV2A_GPU_TEST)
     # Needs a GPU; one run for each renderer.
     foreach(renderer d3d11 d3d12 vulkan)
         add_test(NAME nv2a_shader_smoke_${renderer} COMMAND nv2a_shader_smoke)

@@ -331,7 +331,8 @@ struct PipelineBuild {
                       VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
         VkDynamicState all[std::size(dynamics) + std::size(kDynamicDepth)];
         uint32_t count = 0;
-        for (VkDynamicState state : dynamics) if (state != VK_DYNAMIC_STATE_STENCIL_REFERENCE) all[count++] = state;
+        for (uint32_t i = 0; i < dynamic.dynamicStateCount; i++)
+            if (dynamics[i] != VK_DYNAMIC_STATE_STENCIL_REFERENCE) all[count++] = dynamics[i];
         for (VkDynamicState state : kDynamicDepth) all[count++] = state;
         VkPipelineDynamicStateCreateInfo states = dynamic;
         states.dynamicStateCount = count;
@@ -1156,7 +1157,7 @@ private:
         c->targets_dirty_ = c->viewports_dirty_ = c->dynamic_dirty_ = true;
         c->bound_pipeline_ = VK_NULL_HANDLE;
         c->pushed_valid_ = false;
-        c->sent_.valid = false;
+        c->sent_ = {};   /* all of it: a draw without buffers sends none, and is valid after */
     }
 
     void begin_copy(ResourceData *t, ResourceData *f)
@@ -1395,7 +1396,7 @@ private:
         }
         b->blend.attachmentCount = key.targets;
         b->blend.pAttachments = b->blends;
-        b->dynamic.dynamicStateCount = 5;
+        b->dynamic.dynamicStateCount = b->attributes.empty() ? 4 : 5;   /* no vertex buffer: no stride to set */
         b->dynamic.pDynamicStates = b->dynamics;
         b->rendering.colorAttachmentCount = key.targets;
         b->rendering.pColorAttachmentFormats = b->colors;
@@ -2421,7 +2422,7 @@ bool VSwapChain::present(int interval)
     VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-    barrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;   /* before the semaphore that present waits for */
     barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
     barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;

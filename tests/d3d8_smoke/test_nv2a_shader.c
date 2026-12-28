@@ -9,6 +9,8 @@
 #include "kernel/xbox_memory_layout.h"
 #include "d3d/d3d8_swizzle.h"
 
+uint32_t nv2a_gpu_test_rebind(void);
+
 void nv2a_pb_exec_method(uint32_t subchannel, uint32_t method, uint32_t parameter);
 void nv2a_pb_run(uint32_t put_address);
 void nv2a_pb_exec_flush(void);
@@ -2303,6 +2305,7 @@ int main(void)
         draw(5, 3);
         check("affine modulation preserves diffuse-only alpha", memory[0x8000 / 4 + 3 * 128 + 3] == 0xFF401020);
     }
+    check_color("a draw after a pass without buffers has its own again", nv2a_gpu_test_rebind(), 0xFF00FF00);
     printf("nv2a_shader_smoke: %s\n", failures ? "FAILED" : "ALL PASS");
     return failures ? 1 : 0;
 }

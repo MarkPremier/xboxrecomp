@@ -1017,7 +1017,7 @@ private:
         c->views_dirty_ = c->samplers_dirty_ = c->targets_dirty_ = c->viewports_dirty_ = true;
         c->graphics_root_ = false;
         c->bound_pipeline_ = nullptr;
-        c->sent_.valid = false;
+        c->sent_ = {};   /* all of it: a draw without buffers sends none, and is valid after */
         c->view_tables_.clear();
     }
 

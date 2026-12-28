@@ -9897,3 +9897,68 @@ extern "C" int nv2a_gpu_available(void)
     }
     return gpu != nullptr;
 }
+
+#ifdef NV2A_GPU_TEST
+/* For the renderer test: a pass that needs no vertex or index buffer as the
+ * first draw after a flush, then a draw with the buffers of the last one
+ * before it. Returns the middle pixel (the draw's is 0xFF00FF00). */
+extern "C" uint32_t nv2a_gpu_test_rebind(void)
+{
+    static const char source[] =
+        "float4 vs(float4 p:POSITION):SV_Position{return p;}"
+        "float4 all_vs(uint id:SV_VertexID):SV_Position{float2 t=float2((id<<1)&2,id&2);return float4(t*float2(2,-2)+float2(-1,1),0,1);}"
+        "float4 green():SV_Target{return float4(0,1,0,1);}"
+        "float4 blue():SV_Target{return float4(0,0,1,1);}";
+    static const gfx::VertexAttribute attribute = {"POSITION", 0, 0, 4};
+    static const float corners[12] = {-1, 1, 0, 1, 3, 1, 0, 1, -1, -3, 0, 1};
+    static const uint32_t order[3] = {0, 1, 2};
+    auto input = make_vertex_input(source, sizeof source - 1, "test", "vs", D3DCOMPILE_OPTIMIZATION_LEVEL3, &attribute, 1, 16);
+    auto whole = make_vertex_input(source, sizeof source - 1, "test", "all_vs");
+    auto green = make_shader(gfx::Stage::Pixel, source, sizeof source - 1, "test", "green");
+    auto blue = make_shader(gfx::Stage::Pixel, source, sizeof source - 1, "test", "blue");
+    gfx::BufferDesc bytes;
+    bytes.bytes = sizeof corners; bytes.usage = gfx::VertexBuffer;
+    auto vertices = gpu->create_buffer(bytes, corners);
+    bytes.bytes = sizeof order; bytes.usage = gfx::IndexBuffer;
+    auto indices = gpu->create_buffer(bytes, order);
+    gfx::TextureDesc description;
+    description.width = description.height = 8;
+    description.format = gfx::Format::RGBA8;
+    description.usage = gfx::RenderTarget | gfx::Sampled;
+    auto target = gpu->create_texture(description);
+    description.usage = gfx::Staging;
+    auto staging = gpu->create_texture(description);
+    if (!input || !whole || !green || !blue || !vertices || !indices || !target || !staging) return 0;
+    const float black[4] = {0, 0, 0, 1};
+    auto pass = [&](bool buffers) {
+        gctx->set_input(buffers ? input.get() : whole.get());
+        gctx->set_shader(gfx::Stage::Pixel, buffers ? green.get() : blue.get());
+        gctx->set_vertices(buffers ? vertices.get() : nullptr, buffers ? 16 : 0, 0);
+        gctx->set_indices(buffers ? indices.get() : nullptr, 0);
+        if (buffers) gctx->draw_indexed(3, 0, 0);
+        else gctx->draw(3, 0);
+    };
+    gctx->flush();
+    gctx->set_targets(target.get(), nullptr);
+    gctx->set_viewport({0, 0, 8, 8, 0, 1});
+    gctx->set_shader(gfx::Stage::Geometry, nullptr);
+    gctx->set_topology(gfx::Topology::Triangles);
+    gctx->set_blend(gfx::BlendDesc());
+    gctx->set_raster(gfx::RasterDesc());
+    gctx->set_depth(gfx::DepthDesc(), 0);
+    gctx->set_stand_in(nullptr);
+    pass(true);
+    gctx->flush();
+    gctx->clear_color(target.get(), black);
+    pass(false);
+    pass(true);
+    gctx->set_targets(nullptr, nullptr);
+    gctx->copy(staging.get(), target.get());
+    gfx::Mapped mapped;
+    if (!gctx->map(staging.get(), gfx::MapMode::Read, mapped)) return 0;
+    uint32_t color;
+    std::memcpy(&color, (const uint8_t *)mapped.data + 4 * mapped.row_pitch + 16, sizeof color);
+    gctx->unmap(staging.get());
+    return color;
+}
+#endif
