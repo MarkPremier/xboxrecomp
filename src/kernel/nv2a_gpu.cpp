@@ -21,6 +21,7 @@
 #include "nv2a_gfx_pipelines.h"   /* compile_threads */
 #include "vulkan/nv2a_vulkan_shader.h"
 #include "../d3d/d3d8_swizzle.h"
+#include "texture_loader.h"
 #include <vector>
 #include <array>
 #include <cstring>
@@ -647,6 +648,8 @@ struct CachedTexture {
     bool force_validate;         /* a GPU blit overwrote this image; re-check now */
     std::vector<uint8_t> source_snapshot;
     gfx::Ref<gfx::Texture> image;
+    bool replaced;               /* `image` is not made from the snapshot */
+    struct FileTexture *file;    /* the player's file for it (nv2a_gpu_set_texture_files), read or not */
 };
 
 struct DepthSurface {
@@ -1019,7 +1022,7 @@ static bool own_fences;
 static constexpr UINT kConstantSlot = (UINT)((sizeof(Constants) + 255u) & ~255u);
 
 struct SamplerVariant {
-    std::array<uint32_t,9> key;
+    std::array<uint32_t,10> key;
     gfx::Ref<gfx::Sampler> state;
 };
 static std::vector<SamplerVariant> sampler_cache;
@@ -4237,6 +4240,7 @@ static void draw_log(const Nv2aGpuDraw &state, uint32_t count)
 }
 
 static void prepare_scene();
+static void update_file_textures();
 
 static void flip_bookkeeping()
 {
@@ -4246,6 +4250,7 @@ static void flip_bookkeeping()
     apply_target_sizes();
     prepare_scene();
     apply_texture_replacements();
+    update_file_textures();
     s_texture_validate_serial++;
     surface_frame_serial++;
     report_gpu_profile();
@@ -5221,6 +5226,192 @@ static void apply_texture_replacements()
     texture_index_count = (size_t)-1;
 }
 
+/* ---- the player's image files (nv2a_gpu_set_texture_files) ----
+ *
+ * Kept apart from the cache of the title's textures, under a budget of their
+ * own: one is let go when that is full and it has not been drawn for a while,
+ * and read again when it is next drawn. */
+struct FileTexture {
+    std::string path;
+    gfx::Ref<gfx::Texture> image;       /* null: not read (yet) */
+    enum { Unread, Asked, Read, Unusable } state = Unread;
+    float lod = 0;                      /* how many times finer than the title's, as mip levels */
+    uint64_t bytes = 0;
+    ULONGLONG used = 0;                 /* when it was last drawn */
+};
+static std::unordered_map<uint64_t, FileTexture> file_textures;   /* its entries stay where they are */
+static uint32_t file_list;              /* which list these are of: a late load of another is dropped */
+static uint64_t file_bytes;
+static ULONGLONG file_now;              /* the time at the last flip */
+static ULONGLONG file_preload;          /* when a texture was last made ahead */
+static float bound_lod;                 /* get_texture's last result's FileTexture::lod */
+static std::mutex pending_files_lock;
+static std::unique_ptr<std::unordered_map<uint64_t, FileTexture>> pending_files;
+
+extern "C" uint64_t nv2a_gpu_texture_hash(const void *bytes, size_t size) { return texture_hash(bytes, size); }
+extern "C" uint32_t nv2a_gpu_texture_files_loading(void) { return texture_loader_pending(); }
+
+extern "C" void nv2a_gpu_set_texture_files(const uint64_t *hashes, const char *const *paths, uint32_t count)
+{
+    std::unique_ptr<std::unordered_map<uint64_t, FileTexture>> list(new std::unordered_map<uint64_t, FileTexture>);
+    for (uint32_t index = 0; index < count; index++) (*list)[hashes[index]].path = paths[index];
+    std::lock_guard<std::mutex> hold(pending_files_lock);
+    pending_files = std::move(list);
+}
+
+static uint64_t file_budget()
+{
+    static uint64_t bytes;
+    if (!bytes) {
+        const char *setting = std::getenv("RECOMP_TEXTURE_FILES_MB");
+        bytes = setting ? std::strtoull(setting, nullptr, 0) << 20
+                        : std::min<uint64_t>(std::max<uint64_t>(gpu->capabilities().video_memory / 2, 512ull << 20), 4096ull << 20);
+        if (!bytes) bytes = 1;
+    }
+    return bytes;
+}
+
+/* The kinds a file can stand for: the title's pictures, none of its bump maps
+ * or of what it draws itself. */
+static bool file_kind(const Nv2aGpuTexture &binding)
+{
+    return !binding.linear && !binding.cube && !binding.depth &&
+           (binding.format == 0x06 || binding.format == 0x07 || binding.format == 0x0C || binding.format == 0x0E || binding.format == 0x0F);
+}
+
+static FileTexture *file_for(const Nv2aGpuTexture &binding, uint64_t hash)
+{
+    if (file_textures.empty() || !file_kind(binding)) return nullptr;
+    auto found = file_textures.find(hash);
+    return found == file_textures.end() || found->second.state == FileTexture::Unusable ? nullptr : &found->second;
+}
+
+static void ask_for_file(FileTexture &file, uint64_t hash, const Nv2aGpuTexture &binding, uint32_t levels)
+{
+    if (file.state != FileTexture::Unread) return;
+    size_t bytes = (binding.format == 0x0C || binding.format == 0x0E || binding.format == 0x0F)
+        ? (size_t)((binding.width + 3) / 4) * ((binding.height + 3) / 4) * (binding.format == 0x0C ? 8 : 16)
+        : (size_t)binding.width * binding.height * 4;
+    if (bytes > binding.source_bytes) return;
+    file.state = FileTexture::Asked;
+    TextureRequest request;
+    request.hash = hash; request.list = file_list; request.path = file.path;
+    request.width = binding.width; request.height = binding.height; request.levels = levels; request.format = binding.format;
+    request.original.assign(binding.source, binding.source + bytes);
+    texture_loader_ask(std::move(request));
+}
+
+/* What is drawn for a cached texture, noted as drawn. */
+static gfx::Texture *drawn_image(const CachedTexture &texture)
+{
+    if (texture.file && texture.file->image) {
+        texture.file->used = file_now;
+        bound_lod = texture.file->lod;
+    }
+    return texture.image.get();
+}
+
+/* Those not drawn for three seconds let go, oldest first, until `wanted` more
+ * bytes fit; false if they do not. */
+static bool file_room(uint64_t wanted)
+{
+    while (file_bytes + wanted > file_budget()) {
+        FileTexture *oldest = nullptr;
+        for (auto &entry : file_textures)
+            if (entry.second.image && (!oldest || entry.second.used < oldest->used)) oldest = &entry.second;
+        if (!oldest || file_now - oldest->used < 3000) return false;
+        for (size_t index = textures.size(); index-- > 0;)
+            if (textures[index].file == oldest) textures.erase(textures.begin() + (ptrdiff_t)index);
+        texture_index_count = (size_t)-1;
+        file_bytes -= oldest->bytes;
+        oldest->image = nullptr;
+        oldest->state = FileTexture::Unread;
+    }
+    return true;
+}
+
+/* At a flip: a new list taken up, and the images read since the last one made,
+ * a few at a time. */
+static void update_file_textures()
+{
+    std::unique_ptr<std::unordered_map<uint64_t, FileTexture>> list;
+    file_now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> hold(pending_files_lock);
+        list = std::move(pending_files);
+    }
+    if (list && (!list->empty() || !file_textures.empty())) {
+        texture_loader_forget();
+        file_list++;
+        for (size_t index = textures.size(); index-- > 0;) {
+            const CachedTexture &texture = textures[index];
+            if (texture.file || (!texture.cube && !texture.depth && !texture.linear && !list->empty() &&
+                                 list->count(texture_hash(texture.source_snapshot.data(), texture.source_snapshot.size()))))
+                textures.erase(textures.begin() + (ptrdiff_t)index);
+        }
+        texture_index_count = (size_t)-1;
+        file_textures = std::move(*list);
+        file_bytes = 0;
+        std::fprintf(stderr, "[TEXTURES] %u of the player's image files in use, %u MB of graphics memory for them\n",
+                     (unsigned)file_textures.size(), (unsigned)(file_budget() >> 20));
+    }
+    if (file_textures.empty() && !texture_loader_pending()) return;
+    /* Behind a loading screen, as many as come. */
+    uint64_t limit = file_now - file_preload < 500 ? 256ull << 20 : 24ull << 20, made = 0;
+    TextureLoad load;
+    while (made < limit && texture_loader_take(load)) {
+        auto found = load.list == file_list ? file_textures.find(load.hash) : file_textures.end();
+        if (found == file_textures.end()) continue;
+        FileTexture &file = found->second;
+        const TextureImage &image = load.image;
+        if (!image.data) { file.state = FileTexture::Unusable; continue; }   /* the loader said why */
+        if (!file_room(image.size)) {
+            static bool told;
+            if (!told) std::fprintf(stderr, "[TEXTURES] the image files drawn at once need more than %u MB: the rest stay the game's own\n",
+                                    (unsigned)(file_budget() >> 20));
+            told = true;
+            file.state = FileTexture::Unread;
+            continue;
+        }
+        static const gfx::Format formats[] = {gfx::Format::BGRA8, gfx::Format::BC1, gfx::Format::BC2, gfx::Format::BC3, gfx::Format::BC7};
+        gfx::TextureDesc description;
+        description.width = image.width; description.height = image.height;
+        description.mips = image.levels; description.format = formats[image.format];
+        description.usage = gfx::Sampled;
+        std::vector<gfx::SubresourceData> data(image.levels);
+        const uint8_t *at = image.data;
+        for (uint32_t level = 0; level < image.levels; level++) {
+            uint32_t width = std::max(image.width >> level, 1u), height = std::max(image.height >> level, 1u);
+            data[level].data = at;
+            data[level].row_pitch = (uint32_t)texture_image_level_bytes(image.format, width, 1);
+            data[level].slice_pitch = 0;
+            at += texture_image_level_bytes(image.format, width, height);
+        }
+        file.image = gpu->create_texture(description, data.data());
+        made += image.size;
+        if (!file.image) {
+            std::fprintf(stderr, "[TEXTURES] %s: the graphics card did not take it\n", file.path.c_str());
+            file.state = FileTexture::Unusable;
+            continue;
+        }
+        file.state = FileTexture::Read;
+        file.lod = load.lod;
+        file.bytes = image.size;
+        file.used = file_now;
+        file_bytes += file.bytes;
+        for (auto &texture : textures)
+            if (texture.file == &file) { texture.image = file.image; texture.replaced = true; }
+    }
+    static uint64_t read, told;
+    read += made;
+    if (read - told > 64ull << 20 && !texture_loader_pending()) {
+        unsigned held = 0;
+        for (const auto &entry : file_textures) held += entry.second.image ? 1u : 0u;
+        std::fprintf(stderr, "[TEXTURES] %u image files loaded, %u MB\n", held, (unsigned)(file_bytes >> 20));
+        told = read;
+    }
+}
+
 /* DIAG RECOMP_TEXTURE_DUMP=<dir>: each texture up to 256x256, the first time
  * its bytes are seen, as <hash>_<format>_<w>x<h>[_l].bin -- the guest bytes,
  * for finding a replacement's hash. */
@@ -5553,6 +5744,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
 {
     GpuTimer texture_timer(gpu_timing.texture);
     shadow_view_exact = false;
+    bound_lod = 0;
     gpu_timing.texture_calls++;
     gpu_timing.surface_count = surfaces.size();
     gpu_timing.depth_surface_count = depth_surfaces.size();
@@ -5811,7 +6003,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
              * GPU blit overwrote it since, which forces a fresh compare. */
             if (tex_validate_once() && !texture.force_validate &&
                     texture.validated_serial == s_texture_validate_serial)
-                return texture.image.get();
+                return drawn_image(texture);
             gpu_timing.memcmp_bytes += binding.source_bytes;
             if (hash_debug() && binding.source_bytes >= 262144u) {
                 static std::vector<uintptr_t> seen;
@@ -5834,7 +6026,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
             if (std::memcmp(texture.source_snapshot.data(), binding.source, binding.source_bytes) == 0) {
                 texture.validated_serial = s_texture_validate_serial;
                 texture.force_validate = false;
-                return texture.image.get();
+                return drawn_image(texture);
             }
             refresh = &texture;
             return nullptr;
@@ -5853,6 +6045,14 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
             break;
         }
         if (candidates > 1) gpu_timing.scan_fallbacks++;
+    }
+    /* Its bytes changed, and what is drawn for the old ones or the new is
+     * another image: made afresh. */
+    if (refresh && (refresh->replaced || refresh->file ||
+                    (!file_textures.empty() && file_kind(binding) && file_for(binding, texture_hash(binding.source, binding.source_bytes))))) {
+        textures.erase(textures.begin() + (refresh - textures.data()));
+        texture_index_count = (size_t)-1;
+        refresh = nullptr;
     }
     GpuTimer upload_timer(gpu_timing.upload);
     uint32_t faces = binding.cube ? 6 : 1;
@@ -5965,6 +6165,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
     /* A replacement for this image (nv2a_gpu_replace_texture): drawn instead,
      * at its own size. */
     const TextureReplacement *replacement = nullptr;
+    FileTexture *file = nullptr;
     if (!binding.cube && !binding.depth) {
         uint64_t hash = texture_hash(binding.source, binding.source_bytes);
         auto overridden = texture_overrides.find(hash);
@@ -5982,6 +6183,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
                 pixels += (size_t)width * height;
             }
         }
+        else if ((file = file_for(binding, hash)) != nullptr) ask_for_file(*file, hash, binding, levels);
         dump_texture(binding, hash);
     }
     CachedTexture entry = {};
@@ -5991,7 +6193,10 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
     entry.depth = binding.depth;
     entry.mip_levels = levels; entry.bytes = resource_bytes;
     entry.validated_serial = s_texture_validate_serial;
-    entry.image = gpu->create_texture(description, data.data());
+    entry.file = file;
+    entry.replaced = replacement || (file && file->image);
+    if (file && file->image) entry.image = file->image;
+    else entry.image = gpu->create_texture(description, data.data());
     if (!entry.image) {
         gpu_timing.texture_create_failures++;
         return nullptr;
@@ -6010,7 +6215,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
     texture_index_count = (size_t)-1;
     gpu_timing.texture_cache_entries = textures.size();
     gpu_timing.texture_cache_bytes = cache_bytes;
-    return textures.back().image.get();
+    return drawn_image(textures.back());
 }
 
 /* A texture the title will draw with, made now (nv2a_pb_exec.c, between
@@ -6024,6 +6229,7 @@ extern "C" int nv2a_gpu_preload_texture(const Nv2aGpuTexture *binding)
         if (begin < (uintptr_t)surface.memory + (size_t)surface.pitch * surface.height && end > (uintptr_t)surface.memory) return 0;
     for (auto &surface : depth_surfaces)
         if (begin < (uintptr_t)surface.memory + (size_t)surface.pitch * surface.height && end > (uintptr_t)surface.memory) return 0;
+    file_preload = GetTickCount64();
     /* Room for what the frames themselves need: the cache drops its oldest. */
     if (textures.size() >= 960 || gpu_timing.texture_cache_bytes > 224ull * 1024 * 1024) return 0;
     uint64_t before = gpu_timing.texture_created;
@@ -6119,7 +6325,7 @@ extern "C" void nv2a_gpu_set_anisotropy(int level)
     forced_anisotropy.store(level >= 16 ? 16u : level >= 8 ? 8u : level >= 4 ? 4u : level >= 2 ? 2u : 1u);
 }
 
-static bool make_sampler(const Nv2aGpuTexture &binding, gfx::Ref<gfx::Sampler> &result);
+static bool make_sampler(const Nv2aGpuTexture &binding, gfx::Ref<gfx::Sampler> &result, float finer = 0);
 
 /* Screen refraction particles, rather than bump-mapped water or materials:
  * alpha-blended, no depth writes, reading a small rendered colour copy.
@@ -6188,7 +6394,8 @@ static bool bump_source_smoothing(const Nv2aGpuDraw *state, uint32_t stage, cons
     return true;
 }
 
-static bool make_sampler(const Nv2aGpuTexture &binding, gfx::Ref<gfx::Sampler> &result)
+/* `finer`: the image drawn has this many mip levels above the title's own. */
+static bool make_sampler(const Nv2aGpuTexture &binding, gfx::Ref<gfx::Sampler> &result, float finer)
 {
     uint32_t minimum = (binding.filter >> 16) & 255u, maximum = (binding.filter >> 24) & 15u;
     if (!minimum) minimum = 1;
@@ -6228,12 +6435,19 @@ static bool make_sampler(const Nv2aGpuTexture &binding, gfx::Ref<gfx::Sampler> &
         description.max_lod = (float)((binding.control0 >> 6) & 0xFFFu) / 256.0f;
         if (description.min_lod > description.max_lod) return false;
     }
+    if (finer > 0) {
+        /* The title's own levels are that much further down; one it draws
+         * without any gets those above its size. */
+        if (minimum == 2) description.mip = gfx::Filter::Linear;
+        if (minimum != 1) description.max_lod += finer;
+        if (description.min_lod > 0) description.min_lod += finer;
+    }
     nv_cpu_unpack_argb(binding.border_color, description.border);
-    std::array<uint32_t,9> key = {(uint32_t)description.min | (uint32_t)description.mag << 1 | (uint32_t)description.mip << 2,
+    std::array<uint32_t,10> key = {(uint32_t)description.min | (uint32_t)description.mag << 1 | (uint32_t)description.mip << 2,
         (uint32_t)description.u, (uint32_t)description.v, (uint32_t)description.w, binding.filter & 0x1FFFu,
         minimum > 2 && binding.control0_valid ? (binding.control0 >> 18) & 0xFFFu : 0,
         minimum <= 2 ? 0 : binding.control0_valid ? (binding.control0 >> 6) & 0xFFFu : UINT32_MAX,
-        binding.border_color, anisotropy};
+        binding.border_color, anisotropy, (uint32_t)(finer * 256.0f)};
     for (const auto &entry : sampler_cache)
         if (entry.key == key) { result = entry.state; return true; }
     if (!(result = gpu->create_sampler(description))) return false;
@@ -8427,6 +8641,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         bool mapped_haze = sharp_haze && heat_copy != heat_copies.end() &&
             heat_copy->second.scene == surface->memory && heat_copy->second.frame == surface_frame_serial;
         views[stage] = sharp_haze ? get_heat_scene(*surface) : get_texture(binding, surface ? *surface : no_color_target);
+        float finer = sharp_haze ? 0 : bound_lod;
         if (sharp_haze) {
             /* Pixel centres sample the current full-resolution scene exactly
              * when displacement reaches zero, instead of pasting the title's
@@ -8484,8 +8699,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             std::memcpy(constants.shadow_light, shadow_light, sizeof shadow_light);
         }
         Nv2aGpuTexture smoothed;
-        if (bump_source_smoothing(state, stage, binding, smoothed) ? !make_sampler(smoothed, samplers[stage])
-                                                                    : !make_sampler(binding, samplers[stage])) {
+        if (bump_source_smoothing(state, stage, binding, smoothed) ? !make_sampler(smoothed, samplers[stage], finer)
+                                                                    : !make_sampler(binding, samplers[stage], finer)) {
             static unsigned shown;   /* which state was refused, not just that one was */
             if (shown++ < 8)
                 std::fprintf(stderr, "[GPU] sampler: stage %u filter %08X address %u/%u/%u control0 %08X valid %u\n",

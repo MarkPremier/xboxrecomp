@@ -42,7 +42,7 @@ target_include_directories(xbox_kernel PUBLIC
 )
 
 if(WIN32)
-    target_sources(xbox_kernel PRIVATE nv2a_gpu.cpp
+    target_sources(xbox_kernel PRIVATE nv2a_gpu.cpp texture_image.c texture_loader.cpp
         # The renderer's GPU interface (nv2a_gfx.h) on Direct3D 11 and Direct3D 12.
         nv2a_gfx_d3d11.cpp nv2a_gfx_d3d12.cpp d3d12/nv2a_d3d12_engine.cpp)
     # ... and on Vulkan (RECOMP_RENDERER=vulkan): vulkan-1.dll is loaded at run
@@ -77,7 +77,7 @@ else()
         find_package(SDL2 REQUIRED)
         # The shared renderer on its own Vulkan backend, whose shaders DXC's
         # libdxcompiler.so makes (opened at run time). No Direct3D 11 or 12.
-        target_sources(xbox_kernel PRIVATE nv2a_gpu.cpp nv2a_gpu_native.cpp
+        target_sources(xbox_kernel PRIVATE nv2a_gpu.cpp nv2a_gpu_native.cpp texture_image.c texture_loader.cpp
             nv2a_gfx_d3d11_none.cpp d3d12/nv2a_d3d12_none.cpp
             nv2a_gfx_vulkan.cpp vulkan/nv2a_vulkan_shader.cpp
             vulkan/nv2a_vulkan_engine.cpp vulkan/nv2a_vulkan_dxc_linux.cpp)

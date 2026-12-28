@@ -47,6 +47,17 @@ void nv2a_gpu_set_projection_registers(const int *registers, int count);
 void nv2a_gpu_replace_texture(uint64_t hash, const uint32_t *bgra, uint32_t width, uint32_t height);
 /* Replacements drawn (the default) or not, from the next flip; any thread. */
 void nv2a_gpu_set_texture_replacements(int on);
+/* Image files (PNG or DDS, texture_image.h) drawn for the title's textures: the
+ * texture whose bytes hash to hashes[i] as the file paths[i]. The list takes
+ * the place of the one before (count 0: none), from the next flip; any thread.
+ * A file is read in the background when its texture is first drawn or made
+ * ahead, and the title's own is drawn until then. */
+void nv2a_gpu_set_texture_files(const uint64_t *hashes, const char *const *paths, uint32_t count);
+/* How many of them are being read now. */
+uint32_t nv2a_gpu_texture_files_loading(void);
+/* The hash all of these go by. */
+uint64_t nv2a_gpu_texture_hash(const void *bytes, size_t size);
+
 /* As nv2a_gpu_replace_texture, but any time and on its own (not switched by
  * nv2a_gpu_set_texture_replacements): `levels` mip levels, each after the one
  * before and half its size (at least 1x1); a null `bgra` draws the title's

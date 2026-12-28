@@ -198,6 +198,7 @@ FormatInfo Format(DXGI_FORMAT format, bool depth_bound)
     case DXGI_FORMAT_BC3_TYPELESS: f.typeless = true; [[fallthrough]];
     case DXGI_FORMAT_BC3_UNORM: set(VK_FORMAT_BC3_UNORM_BLOCK, 16); f.block = 4; break;
     case DXGI_FORMAT_BC3_UNORM_SRGB: set(VK_FORMAT_BC3_SRGB_BLOCK, 16); f.block = 4; break;
+    case DXGI_FORMAT_BC7_UNORM: set(VK_FORMAT_BC7_UNORM_BLOCK, 16); f.block = 4; break;
     case DXGI_FORMAT_BC4_UNORM: set(VK_FORMAT_BC4_UNORM_BLOCK, 8); f.block = 4; break;
     case DXGI_FORMAT_BC5_UNORM: set(VK_FORMAT_BC5_UNORM_BLOCK, 16); f.block = 4; break;
     case DXGI_FORMAT_B5G6R5_UNORM: set(VK_FORMAT_R5G6B5_UNORM_PACK16, 2); break;

@@ -68,7 +68,7 @@ enum class Format : uint8_t {
     Unknown,
     BGRA8, RGBA8, RGBA8_SRGB,
     R16, R32F, R32U, RG16F, RGBA16F, RGBA32F,
-    BC1, BC2, BC3,
+    BC1, BC2, BC3, BC7,
     D16, D24S8, D32F,   /* depth; sampled as R16, R24X8, R32F */
 };
 

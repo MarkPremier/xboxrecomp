@@ -21,6 +21,8 @@ if(WIN32)
         ../../src/kernel/nv2a_pb_exec.c
         ../../src/kernel/gpu_queue.c
         ../../src/kernel/nv2a_gpu.cpp
+        ../../src/kernel/texture_image.c
+        ../../src/kernel/texture_loader.cpp
         ../../src/kernel/nv2a_gfx_d3d11.cpp
         ../../src/kernel/nv2a_gfx_d3d12.cpp
         ../../src/kernel/d3d12/nv2a_d3d12_engine.cpp

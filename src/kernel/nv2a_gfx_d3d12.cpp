@@ -58,6 +58,7 @@ DXGI_FORMAT resource_format(Format format, bool typeless)
     case Format::BC1: return DXGI_FORMAT_BC1_UNORM;
     case Format::BC2: return DXGI_FORMAT_BC2_UNORM;
     case Format::BC3: return DXGI_FORMAT_BC3_UNORM;
+    case Format::BC7: return DXGI_FORMAT_BC7_UNORM;
     case Format::D16: return typeless ? DXGI_FORMAT_R16_TYPELESS : DXGI_FORMAT_D16_UNORM;
     case Format::D24S8: return typeless ? DXGI_FORMAT_R24G8_TYPELESS : DXGI_FORMAT_D24_UNORM_S8_UINT;
     case Format::D32F: return typeless ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_D32_FLOAT;
@@ -81,7 +82,7 @@ void format_layout(Format format, uint32_t &block, uint32_t &bytes)
     block = 1;
     switch (format) {
     case Format::BC1: block = 4; bytes = 8; return;
-    case Format::BC2: case Format::BC3: block = 4; bytes = 16; return;
+    case Format::BC2: case Format::BC3: case Format::BC7: block = 4; bytes = 16; return;
     case Format::RGBA32F: bytes = 16; return;
     case Format::RGBA16F: bytes = 8; return;
     case Format::R16: case Format::D16: bytes = 2; return;

@@ -59,6 +59,7 @@ DXGI_FORMAT dxgi_of(gfx::Format format)
     case gfx::Format::BC1: return DXGI_FORMAT_BC1_UNORM;
     case gfx::Format::BC2: return DXGI_FORMAT_BC2_UNORM;
     case gfx::Format::BC3: return DXGI_FORMAT_BC3_UNORM;
+    case gfx::Format::BC7: return DXGI_FORMAT_BC7_UNORM;
     case gfx::Format::D16: return DXGI_FORMAT_R16_TYPELESS;
     case gfx::Format::D24S8: return DXGI_FORMAT_R24G8_TYPELESS;
     case gfx::Format::D32F: return DXGI_FORMAT_R32_TYPELESS;

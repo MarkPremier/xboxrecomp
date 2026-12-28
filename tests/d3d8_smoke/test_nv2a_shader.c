@@ -1749,6 +1749,94 @@ static void test_gpu_ambient_occlusion(void)
     nv2a_gpu_invalidate();
 }
 
+/* The player's image files (nv2a_gpu_set_texture_files): drawn once read, at
+ * their own size and levels, for as long as the texture's bytes are those the
+ * file is for. */
+static void put_dds(const char *path)
+{
+    /* 32-bit, 16x16 and four levels: green, blue, white and red. */
+    static const uint32_t colors[4] = {0xFF00FF00, 0xFF0000FF, 0xFFFFFFFF, 0xFFFF0000};
+    uint32_t header[32] = {0}, level, index;
+    FILE *file = fopen(path, "wb");
+    if (!file) { check("test file written", 0); return; }
+    header[0] = 0x20534444; header[1] = 124; header[3] = header[4] = 16; header[7] = 4;
+    header[19] = 32; header[20] = 0x41; header[22] = 32;
+    header[23] = 0xFF0000; header[24] = 0xFF00; header[25] = 0xFF; header[26] = 0xFF000000;
+    fwrite(header, 4, 32, file);
+    for (level = 0; level < 4; level++)
+        for (index = 0; index < 256u >> 2 * level; index++) fwrite(&colors[level], 4, 1, file);
+    fclose(file);
+}
+
+static void test_gpu_texture_files(void)
+{
+    uint32_t color[64] = {0}, decoded = 0xFFFF00FF, vertex, wait;
+    uint8_t block[8] = {0, 0xF8};
+    uint64_t hashes[2];
+    const char *paths[2] = {"texture_file_test.dds", "texture_file_missing.png"};
+    Nv2aGpuDraw state = {0};
+    Nv2aGpuVertex vertices[3] = {0};
+    state.color = (uint8_t *)color; state.width = state.height = state.clip_width = state.clip_height = 8;
+    state.pitch = 32; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
+    state.stage_program = 1; state.combiners.control = 1;
+    state.combiners.rgb_input[0] = 0x08200000; state.combiners.alpha_input[0] = 0x00002018;
+    state.combiners.rgb_output[0] = state.combiners.alpha_output[0] = 0xC00;
+    state.combiners.final_input[0] = 0xC; state.combiners.final_input[1] = 0x1C80;
+    state.textures[0].source = block; state.textures[0].source_bytes = 8; state.textures[0].format = 0xC;
+    state.textures[0].width = state.textures[0].height = 4; state.textures[0].address_u = state.textures[0].address_v = 1;
+    state.textures[0].filter = 0x02020000;     /* linear, and no levels: the title's has one */
+    state.textures[0].decode = gpu_decode; state.textures[0].decode_context = &decoded;
+    for (vertex = 0; vertex < 3; vertex++) {
+        vertices[vertex].position[3] = vertices[vertex].texture[0][3] = 1;
+        vertices[vertex].texture[0][0] = vertices[vertex].texture[0][1] = 0.5f;
+    }
+    vertices[1].position[0] = 8; vertices[2].position[1] = 8;
+    put_dds(paths[0]);
+    hashes[0] = nv2a_gpu_texture_hash(block, 8);
+    block[0] = 0x1F; block[1] = 0;
+    hashes[1] = nv2a_gpu_texture_hash(block, 8);
+    block[0] = 0; block[1] = 0xF8;
+    check("texture without a file accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
+    check_color("the title's own texture", color[9], 0xFFFF0000);
+    nv2a_gpu_set_texture_files(hashes, paths, 2);
+    nv2a_gpu_flip(color, sizeof color, 0, 32);
+    check("texture with a file accepted", nv2a_gpu_draw(&state, vertices, 3)); nv2a_gpu_sync();
+    check_color("the title's own until the file is read", color[9], 0xFFFF0000);
+    for (wait = 0; wait < 500 && nv2a_gpu_texture_files_loading(); wait++) { Sleep(10); nv2a_gpu_flip(color, sizeof color, 0, 32); }
+    check("the file is read", wait < 500);
+    nv2a_gpu_draw(&state, vertices, 3); nv2a_gpu_sync();
+    check_color("the file's picture", color[9], 0xFF00FF00);
+    /* Its texels at one, two and four to a pixel: the title's own are at a
+     * quarter of that, one level, which is the last the file's may go to. */
+    for (wait = 1; wait <= 8; wait *= 2) {
+        static const uint32_t expected[9] = {0, 0xFF00FF00, 0xFF0000FF, 0, 0xFFFFFFFF, 0, 0, 0, 0xFFFFFFFF};
+        vertices[0].texture[0][0] = vertices[0].texture[0][1] = vertices[1].texture[0][1] = vertices[2].texture[0][0] = 0;
+        vertices[1].texture[0][0] = vertices[2].texture[0][1] = wait * 0.5f;
+        nv2a_gpu_draw(&state, vertices, 3); nv2a_gpu_sync();
+        check_color("the file's level for the distance", color[9], expected[wait]);
+    }
+    vertices[0].texture[0][0] = vertices[0].texture[0][1] = vertices[1].texture[0][0] = vertices[1].texture[0][1] =
+        vertices[2].texture[0][0] = vertices[2].texture[0][1] = 0.5f;
+    /* Other bytes at the same address: that texture, whose file is not there. */
+    block[0] = 0x1F; block[1] = 0;
+    nv2a_gpu_flip(color, sizeof color, 0, 32);
+    nv2a_gpu_draw(&state, vertices, 3); nv2a_gpu_sync();
+    check_color("another texture in its place", color[9], 0xFF0000FF);
+    for (wait = 0; wait < 500 && nv2a_gpu_texture_files_loading(); wait++) { Sleep(10); nv2a_gpu_flip(color, sizeof color, 0, 32); }
+    nv2a_gpu_draw(&state, vertices, 3); nv2a_gpu_sync();
+    check_color("a file that cannot be read changes nothing", color[9], 0xFF0000FF);
+    block[0] = 0; block[1] = 0xF8;
+    nv2a_gpu_flip(color, sizeof color, 0, 32);
+    nv2a_gpu_draw(&state, vertices, 3); nv2a_gpu_sync();
+    check_color("and the first back again", color[9], 0xFF00FF00);
+    nv2a_gpu_set_texture_files(NULL, NULL, 0);
+    nv2a_gpu_flip(color, sizeof color, 0, 32);
+    nv2a_gpu_draw(&state, vertices, 3); nv2a_gpu_sync();
+    check_color("the title's own with the files off", color[9], 0xFFFF0000);
+    remove(paths[0]);
+    nv2a_gpu_invalidate();
+}
+
 int main(void)
 {
     TestVertex *vertices;
@@ -1802,6 +1890,7 @@ int main(void)
     test_gpu_shadow_level(1005, 251);
     test_gpu_see_through();
     test_gpu_ambient_occlusion();
+    test_gpu_texture_files();
     _putenv_s("RECOMP_FB_DUMP", "");
     _putenv_s("RECOMP_TEX_DUMP", "");
     _putenv_s("RECOMP_RASTER_TEST", "");
