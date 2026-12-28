@@ -7453,6 +7453,431 @@ static void taa_end_frame(const void *presented)
     if (!taa_active() && (taa.motion || taa.history[0])) taa_release();
 }
 
+/* Ambient occlusion (nv2a_gpu_set_ambient_occlusion; issue #60): corners,
+ * the feet of rocks and walls and what grows from the ground a little darker,
+ * where less of the sky and the room around reaches them. Not the console's:
+ * off unless asked for.
+ *
+ * GTAO (Jimenez and others, "Practical Realtime Strategies for Accurate
+ * Indirect Occlusion", 2016): around each pixel, in a few directions across
+ * the screen, how high the depth buffer rises towards the viewer on either
+ * side, and from that how much of the hemisphere over the surface is open.
+ * The surface's normal comes from the depth too. The noise of the few
+ * directions is taken out by a blur along the surface, and with temporal AA
+ * or DLAA on it changes each frame, for them to average as well.
+ *
+ * The title marks where its solid world is drawn and its water, mist,
+ * particles and HUD are still to come (0x5EE00008): there the picture is
+ * multiplied by the result, so none of those is darkened. The view is the
+ * world's own: each solid draw's projection (rows of the bare projection with
+ * the view in them, so their lengths and products give its scale, centre and
+ * depth range) and the viewport its program ends with (c58, c59), the last
+ * one before the mark used. A view in part of the screen (split screen) is
+ * done in its part only.
+ *
+ * Worked out at the screen's density: a target twice as dense across (the
+ * console's antialiased back buffer) takes one result for two pixels. */
+static std::atomic<int> occlusion_setting{-1};
+
+extern "C" void nv2a_gpu_set_ambient_occlusion(int level)
+{
+    occlusion_setting.store(std::clamp(level, 0, 3), std::memory_order_relaxed);
+}
+
+/* RECOMP_AO=0..3 wins over the setting. */
+extern "C" int nv2a_gpu_ambient_occlusion(void)
+{
+    static const int forced = [] {
+        const char *value = std::getenv("RECOMP_AO");
+        return value && *value ? std::clamp(std::atoi(value), 0, 3) : -1;
+    }();
+    return forced >= 0 ? forced : std::max(occlusion_setting.load(std::memory_order_relaxed), 0);
+}
+
+static struct {
+    /* the last solid draw's */
+    const uint8_t *color = nullptr, *depth = nullptr;
+    float rows[4][4], scale[4], offset[4];
+    float logical[2], covered[2];   /* the view in the title's pixels, and in the target's */
+    uint64_t frame = 0;
+    bool seen = false;
+    /* the passes' */
+    gfx::Ref<gfx::Shader> linear, coarse, occlusion, blur_x, blur_y, apply;
+    gfx::Ref<gfx::Texture> distance, distance4, result[2];
+    uint32_t width = 0, height = 0;
+    uint32_t reported = 0;
+    float reported_focal = 0;
+    bool failed = false;
+    /* The world's fog: how much of a thing is seen 4, 8, 16 ... 512 away. */
+    float fog[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    uint64_t fog_frame = 0;
+    uint32_t fog_tries = 0;
+} ao;
+
+/* The title's fog comes out of its vertex programs (oFog), so the program is
+ * run here for points straight ahead, ever farther. Fog a surface has of its
+ * own (its height, its vertices') is not the distance's: what is seen is taken
+ * against what is seen up close. False: this draw does not tell. */
+static bool occlusion_fog(const Nv2aGpuDraw &state, const float (*constants)[4], int projection, float seen[8])
+{
+    if (!state.fog_enable || state.fog_mode != 0x2601) return false;
+    static float work[192][4];
+    std::memcpy(work, constants, sizeof work);
+    const float *w = constants[projection + 3], length = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+    if (!(length > 1e-12f)) return false;
+    float close = 0, result[8];
+    for (int step = -1; step < 8; step++) {
+        const float away = step < 0 ? 1.0f : (float)(4 << step);
+        float attributes[16][4] = {};
+        for (auto &attribute : attributes) attribute[3] = 1;
+        for (int component = 0; component < 3; component++)
+            attributes[0][component] = w[component] * (away - w[3]) / length;
+        Nv2aCpuVertex vertex;
+        if (!nv_cpu_vertex_execute(state.vertex_program, state.vertex_valid, state.vertex_start, attributes, work, &vertex) ||
+                !(std::fabs(vertex.output[0][3] - away) < 0.01f * away)) return false;
+        float visible = state.fog_parameters[0] + vertex.output[5][0] * state.fog_parameters[1] - 1;
+        if (!nv_cpu_finite(visible)) return false;
+        visible = std::clamp(visible, 0.0f, 1.0f);
+        if (step < 0) { if ((close = visible) < 0.25f) return false; }
+        else result[step] = std::min(visible / close, 1.0f);
+    }
+    std::memcpy(seen, result, sizeof result);
+    return true;
+}
+
+/* A solid draw of the 3D scene: its view, for the mark after the last. */
+static void occlusion_view(const Nv2aGpuDraw &state, const Surface &surface, const DepthSurface &depth,
+                           const float (*constants)[4], int projection, const float *logical,
+                           float covered_width, float covered_height)
+{
+    if (projection < 0 || projection + 4 > 192 || !state.vertex_program || !state.vertex_constants ||
+            state.blend_enable || !state.depth_enable || !state.depth_mask || (state.control0 & 0x10000u) ||
+            state.topology != NV2A_GPU_TOPOLOGY_TRIANGLES || !screen_shaped(surface.width, surface.height)) return;
+    std::memcpy(ao.rows, constants[projection], sizeof ao.rows);
+    std::memcpy(ao.scale, constants[58], sizeof ao.scale);
+    std::memcpy(ao.offset, constants[59], sizeof ao.offset);
+    ao.logical[0] = logical[0]; ao.logical[1] = logical[1];
+    ao.covered[0] = covered_width; ao.covered[1] = covered_height;
+    if (ao.fog_frame != surface_frame_serial) {   /* once a frame, from its first draw that tells */
+        if (ao.frame != surface_frame_serial) ao.fog_tries = 0;
+        if (ao.fog_tries < 8) {
+            ao.fog_tries++;
+            if (occlusion_fog(state, constants, projection, ao.fog)) ao.fog_frame = surface_frame_serial;
+        }
+    }
+    ao.color = surface.memory; ao.depth = depth.memory;
+    ao.frame = surface_frame_serial;
+    ao.seen = true;
+}
+
+static const char occlusion_source[] = R"(
+cbuffer Occlusion:register(b0){
+ float4 size;     /* the result's, and one over it */
+ float4 view;     /* across and down: position over distance = pixel * .xz + .yw */
+ float4 range;    /* distance = y / (stored - x); z target pixels a result pixel across */
+ float4 params;   /* radius, strength (a power), the frame's noise, farthest reach in pixels */
+ float4 fade;     /* gone from x to y away; z depth tolerance */
+ float4 fog[2];   /* what the fog leaves of a thing 4, 8, 16 ... 512 away */
+ int4 part;       /* the view: first and last pixel */
+};
+Texture2D<float> image:register(t0);      /* the depth, then distances */
+Texture2D<float> image4:register(t1);     /* distances, one in four each way */
+Texture2D<float2> result:register(t2);    /* how open, and the distance */
+#define FAR 60000.0
+float4 vs(uint id:SV_VertexID):SV_Position{float2 t=float2((id<<1)&2,id&2);return float4(t*float2(2,-2)+float2(-1,1),0,1);}
+float linear_ps(float4 p:SV_Position):SV_Target{
+ float stored=image.Load(int3(int(p.x)*int(range.z),int(p.y),0));
+ float w=range.y/(stored-range.x);
+ return stored<1&&w>0&&w<FAR?w:FAR;
+}
+/* One pixel of each four by four, not their mean: a mean is a surface that
+   is not there. Not the same one in each row, or a railing could be lost. */
+float coarse_ps(float4 p:SV_Position):SV_Target{
+ int2 at=int2(p.xy),from=at*4+int2(1+(at.y&1),1+(at.x&1));
+ return image.Load(int3(clamp(from,part.xy,part.zw),0));
+}
+float3 place(float2 pixel,float w){return float3((pixel*view.xz+view.yw)*w,w);}
+float near_at(int2 pixel){return image.Load(int3(clamp(pixel,part.xy,part.zw),0));}
+/* The surface's slope one way: of the two sides, the one that goes on as
+   the pixel after it does, so an edge takes its own surface's. */
+float3 slope(int2 pixel,int2 way,float w){
+ float a=near_at(pixel-way),a2=near_at(pixel-2*way),b=near_at(pixel+way),b2=near_at(pixel+2*way);
+ float2 centre=float2(pixel)+0.5;
+ bool before=abs(2*a-a2-w)<abs(2*b-b2-w);
+ return before?place(centre,w)-place(centre-way,a):place(centre+way,b)-place(centre,w);
+}
+float2 occlusion_ps(float4 p:SV_Position):SV_Target{
+ int2 pixel=int2(p.xy);
+ float w=image.Load(int3(pixel,0));
+ if(w>=fade.y)return float2(1,w);
+ float3 normal=cross(slope(pixel,int2(1,0),w),slope(pixel,int2(0,1),w));
+ float3 here=place(p.xy,w)*0.9995,towards=normalize(-here);
+ float len2=dot(normal,normal);
+ if(!(len2>0))return float2(1,w);
+ normal*=rsqrt(len2);
+ if(dot(normal,towards)<0)normal=-normal;
+ float radius=params.x,pixels=radius/(w*abs(view.x));
+ if(pixels<1.5)return float2(1,w);
+ pixels=min(pixels,params.w);
+ float down=abs(view.x)/abs(view.z);   /* a target's pixels need not be square */
+ float2 moved=float2(pixel)+5.588238*params.z;
+ float turn=frac(52.9829189*frac(dot(moved,float2(0.06711056,0.00583715))));
+ float along=frac(turn*7.0+frac(52.9829189*frac(dot(moved.yx+17.0,float2(0.06711056,0.00583715)))));
+ float open=0,all=0;
+ const int SLICES=3,STEPS=3;
+ for(int slice=0;slice<SLICES;slice++){
+  float angle=(slice+turn)*(3.14159265/SLICES),s,c;
+  sincos(angle,s,c);
+  float2 way=float2(c,s*down);
+  float3 direction=float3(c*sign(view.x),s*sign(view.z),0);
+  float3 across=direction-dot(direction,towards)*towards,axis=normalize(cross(across,towards));
+  float3 flat_normal=normal-axis*dot(normal,axis);
+  float flat_length=max(length(flat_normal),1e-4);
+  float cos_n=saturate(dot(flat_normal,towards)/flat_length);
+  float n=(dot(across,flat_normal)<0?-1:1)*acos(cos_n);
+  float low0=cos(n+1.57079633),low1=cos(n-1.57079633),high0=low0,high1=low1;
+  for(int k=0;k<STEPS;k++){
+   float t=(k+along)/STEPS; t*=t;
+   float2 reach=way*max(t*pixels,1.25+k);
+   bool wide=t*pixels>12;
+   [unroll]for(int side=0;side<2;side++){
+    int2 at=int2(floor(p.xy+(side?-reach:reach)));
+    if(any(at<part.xy)||any(at>part.zw))continue;
+    float2 from; float there;
+    if(wide){int2 q=at>>2;there=image4.Load(int3(q,0));from=clamp(q*4+int2(1+(q.y&1),1+(q.x&1)),part.xy,part.zw)+0.5;}
+    else{there=image.Load(int3(at,0));from=float2(at)+0.5;}
+    float3 delta=place(from,there)-here;
+    float apart=length(delta),toward=dot(delta,towards);
+    /* Full within a third of the radius, nothing from the radius on; what
+       stands out towards the viewer counts as farther off. The depth buffer
+       has no backs, and a leaf in front is not a wall to its bottom: without
+       this a bush was all one dark corner. */
+    float weight=saturate((radius-sqrt(apart*apart+3*toward*toward))/(radius*0.65));
+    float rise=toward/max(apart,1e-5);
+    if(side){rise=lerp(low1,rise,weight);high1=rise>high1?rise:lerp(high1,rise,0.25);}
+    else{rise=lerp(low0,rise,weight);high0=rise>high0?rise:lerp(high0,rise,0.25);}
+   }
+  }
+  float h0=-acos(clamp(high1,-1,1)),h1=acos(clamp(high0,-1,1)),sin_n=sin(n);
+  open+=flat_length*0.25*((cos_n+2*h0*sin_n-cos(2*h0-n))+(cos_n+2*h1*sin_n-cos(2*h1-n)));
+  all+=flat_length*(cos_n+n*sin_n);
+ }
+ /* Of what these few directions have with nothing around: they do not come to
+    the whole on a surface seen from low, and an open floor was darkened. */
+ return float2(saturate(open/max(all,1e-4)),w);
+}
+/* The noise out, along the surface only: a pixel counts by how near it is to
+   where the surface here, going on at its slope, would be. */
+float2 blur(int2 pixel,int2 way){
+ float2 here=result.Load(int3(pixel,0));
+ if(here.y>=fade.y)return here;
+ float a=result.Load(int3(clamp(pixel-way,part.xy,part.zw),0)).y,b=result.Load(int3(clamp(pixel+way,part.xy,part.zw),0)).y;
+ float rate=abs(here.y-a)<abs(b-here.y)?here.y-a:b-here.y,sum=here.x,total=1;
+ rate=clamp(rate,-0.05*here.y,0.05*here.y);
+ for(int i=-4;i<=4;i++){
+  if(i==0)continue;
+  int2 at=pixel+way*i;
+  if(any(at<part.xy)||any(at>part.zw))continue;
+  float2 other=result.Load(int3(at,0));
+  float off=abs(other.y-(here.y+rate*i))/(here.y*fade.z);
+  float weight=saturate(1.5-off)*exp(-0.09*i*i);
+  sum+=other.x*weight; total+=weight;
+ }
+ return float2(sum/total,here.y);
+}
+float2 blur_x_ps(float4 p:SV_Position):SV_Target{return blur(int2(p.xy),int2(1,0));}
+float2 blur_y_ps(float4 p:SV_Position):SV_Target{return blur(int2(p.xy),int2(0,1));}
+float through_fog(float w){
+ float octave=clamp(log2(max(w,0.01))-2,0,6.999); int i=int(octave);
+ return lerp(fog[i>>2][i&3],fog[(i+1)>>2][(i+1)&3],exp2(octave-i)-1);
+}
+/* What the picture is multiplied by. A corner is lit by its walls too (the
+   paper's fit for light that has bounced, for a middling grey). */
+float shade(float4 p){
+ float2 here=result.Load(int3(int(p.x)/int(range.z),int(p.y),0));
+ float open=here.x,grey=0.4;
+ float3 fit=float3(2.0404*grey-0.3324,-4.7951*grey+0.6417,2.7552*grey+0.6903);
+ float lit=max(open,((open*fit.x+fit.y)*open+fit.z)*open);
+ return lerp(1,pow(saturate(lit),params.y),saturate((fade.y-here.y)/(fade.y-fade.x))*through_fog(here.y));
+}
+float4 apply_ps(float4 p:SV_Position):SV_Target{return float4(shade(p).xxx,1);}
+)";
+
+static bool occlusion_pipeline()
+{
+    if (ao.failed || !taa_pipeline()) return false;   /* its triangle over the screen */
+    if (ao.apply) return true;
+    const struct { gfx::Ref<gfx::Shader> &shader; const char *entry; } passes[] = {
+        {ao.linear, "linear_ps"}, {ao.coarse, "coarse_ps"}, {ao.occlusion, "occlusion_ps"},
+        {ao.blur_x, "blur_x_ps"}, {ao.blur_y, "blur_y_ps"}, {ao.apply, "apply_ps"}};
+    for (const auto &pass : passes)
+        if (!(pass.shader = make_shader(gfx::Stage::Pixel, occlusion_source, sizeof occlusion_source - 1,
+                                        "ambient occlusion", pass.entry, D3DCOMPILE_OPTIMIZATION_LEVEL3))) {
+            std::fprintf(stderr, "[GPU] ambient occlusion unavailable\n");
+            ao.failed = true;
+            ao.apply.reset();
+            return false;
+        }
+    return true;
+}
+
+static void occlusion_release()
+{
+    ao.distance.reset(); ao.distance4.reset();
+    ao.result[0].reset(); ao.result[1].reset();
+    ao.width = ao.height = 0;
+}
+
+static bool occlusion_targets(uint32_t width, uint32_t height)
+{
+    if (ao.distance && ao.width == width && ao.height == height) return true;
+    occlusion_release();
+    gfx::TextureDesc description;
+    description.usage = gfx::RenderTarget | gfx::Sampled;
+    description.width = width; description.height = height;
+    description.format = gfx::Format::R32F;
+    ao.distance = gpu->create_texture(description);
+    description.format = gfx::Format::RG16F;
+    for (auto &result : ao.result) result = gpu->create_texture(description);
+    description.width = (width + 3) / 4; description.height = (height + 3) / 4;
+    description.format = gfx::Format::R32F;
+    ao.distance4 = gpu->create_texture(description);
+    if (!ao.distance || !ao.distance4 || !ao.result[0] || !ao.result[1]) {
+        occlusion_release();
+        return false;
+    }
+    ao.width = width; ao.height = height;
+    return true;
+}
+
+/* At the title's mark: the solid world is drawn. */
+static void occlusion_draw()
+{
+    const int level = nv2a_gpu_ambient_occlusion();
+    if (!level) { if (ao.distance) occlusion_release(); return; }
+    if (!ao.seen || ao.frame != surface_frame_serial || !gpu || !gctx) return;
+    ao.seen = false;
+    Surface *surface = surface_for_memory(ao.color);
+    if (!surface || !surface->texture) return;
+    DepthSurface *depth = nullptr;
+    for (auto &candidate : depth_surfaces)
+        if (candidate.memory == ao.depth && candidate.texture && candidate.used_frame == surface_frame_serial &&
+                candidate.texture_width == surface->texture_width && candidate.texture_height == surface->texture_height &&
+                (!depth || candidate.last_used > depth->last_used)) depth = &candidate;
+    if (!depth) return;
+
+    /* The view from its projection's rows: right and up are square to forward. */
+    const auto dot = [](const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    const float *w = ao.rows[3];
+    const float forward = dot(w, w);
+    if (!(forward > 1e-12f)) return;
+    float centre[2], focal[2];
+    for (int row = 0; row < 2; row++) {
+        centre[row] = dot(ao.rows[row], w) / forward;
+        float beside[3];
+        for (int component = 0; component < 3; component++)
+            beside[component] = ao.rows[row][component] - centre[row] * w[component];
+        focal[row] = std::sqrt(dot(beside, beside) / forward);   /* over forward: a model's own scale */
+    }
+    const float along = dot(ao.rows[2], w) / forward, ahead = ao.rows[2][3] - along * w[3];
+    const float most = depth->format == 1 ? 65535.0f : 16777215.0f;
+    const float base = (along * ao.scale[2] + ao.offset[2]) / most, span = ahead * ao.scale[2] / most;
+    const uint32_t width = surface->texture_width, height = surface->texture_height;
+    const float across = ao.logical[0] / ao.covered[0], down = ao.logical[1] / ao.covered[1];
+    if (!nv_cpu_finite(base) || !nv_cpu_finite(span) || !(std::fabs(span) > 1e-12f) || !(focal[0] > 0.01f) ||
+            !(focal[1] > 0.01f) || !(std::fabs(ao.scale[0]) > 1.0f) || !(std::fabs(ao.scale[1]) > 1.0f)) return;
+    /* pixel to position over distance */
+    float view[4] = {across / (ao.scale[0] * focal[0]), (-ao.offset[0] / ao.scale[0] - centre[0]) / focal[0],
+                     down / (ao.scale[1] * focal[1]), (-ao.offset[1] / ao.scale[1] - centre[1]) / focal[1]};
+    const uint32_t dense = std::fabs(view[0]) * 1.5f < std::fabs(view[2]) ? 2 : 1;
+    view[0] *= (float)dense;
+    const uint32_t result_width = (width + dense - 1) / dense;
+    /* The part of the target this view is drawn in. */
+    float left = (ao.offset[0] - std::fabs(ao.scale[0])) / across, right = (ao.offset[0] + std::fabs(ao.scale[0])) / across;
+    float top = (ao.offset[1] - std::fabs(ao.scale[1])) / down, bottom = (ao.offset[1] + std::fabs(ao.scale[1])) / down;
+    gfx::Rect part = {std::clamp((int)std::lround(left), 0, (int)width), std::clamp((int)std::lround(top), 0, (int)height),
+                      std::clamp((int)std::lround(right), 0, (int)width), std::clamp((int)std::lround(bottom), 0, (int)height)};
+    if (part.right - part.left < 16 || part.bottom - part.top < 16) return;
+    if (ao.fog_frame != surface_frame_serial) std::fill(std::begin(ao.fog), std::end(ao.fog), 1.0f);
+    if (!occlusion_pipeline() || !occlusion_targets(result_width, height)) return;
+
+    /* How strong, how far around (world units: metres, near enough), and from
+     * how far away it is gone. */
+    static const float strengths[4] = {0, 1.2f, 2.0f, 3.0f};
+    static const auto setting = [](const char *name, float otherwise) {
+        const char *value = std::getenv(name);
+        return value && *value ? (float)std::atof(value) : otherwise;
+    };
+    static const float radius = std::clamp(setting("RECOMP_AO_RADIUS", 1.0f), 0.05f, 20.0f);
+    static const float strength = setting("RECOMP_AO_STRENGTH", -1.0f);
+    static const bool show = setting("RECOMP_AO_SHOW", 0) != 0;
+    struct { float size[4], view[4], range[4], params[4], fade[4], fog[8]; int32_t part[4]; } values = {
+        {(float)result_width, (float)height, 1.0f / result_width, 1.0f / height},
+        {view[0], view[1], view[2], view[3]},
+        {base, span, (float)dense, 0},
+        {radius, strength >= 0 ? strength : strengths[level],
+         taa_active() ? (float)(surface_frame_serial % 64) : 0.0f, height * 0.2f},
+        {60, 120, 0.012f, 0},
+        {ao.fog[0], ao.fog[1], ao.fog[2], ao.fog[3], ao.fog[4], ao.fog[5], ao.fog[6], ao.fog[7]},
+        {part.left / (int)dense, part.top, (part.right - 1) / (int)dense, part.bottom - 1}};
+    if (ao.reported < 6 && std::fabs(focal[0] - ao.reported_focal) > 0.02f * focal[0]) {
+        ao.reported++;
+        ao.reported_focal = focal[0];
+        std::fprintf(stderr, "[GPU] ambient occlusion: %ux%u for a %ux%u view at %d,%d of %ux%u, field %.1f x %.1f degrees, "
+                     "nearest %.3f, radius %.2f, strength %.2f, seen through the fog 16 away %.2f, 32 %.2f, 64 %.2f\n", result_width, height, part.right - part.left,
+                     part.bottom - part.top, part.left, part.top, width, height,
+                     2 * std::atan(1 / focal[0]) * 57.29578f, 2 * std::atan(1 / focal[1]) * 57.29578f,
+                     span / (0.0f - base), radius, values.params[1], ao.fog[2], ao.fog[3], ao.fog[4]);
+    }
+    resolve_depth(*depth);
+    const gfx::Rect inside = {values.part[0], values.part[1], values.part[2] + 1, values.part[3] + 1};
+    gfx::Texture *none[3] = {};
+    const auto pass = [&](gfx::Shader *shader, gfx::Texture *target, uint32_t target_width, uint32_t target_height,
+                          gfx::Rect scissor, gfx::Texture *t0, gfx::Texture *t1, gfx::Texture *t2) {
+        gfx::Upload memory = gctx->upload(gfx::UploadKind::Constants, sizeof values, 256);
+        if (!memory) return;
+        std::memcpy(memory.cpu, &values, sizeof values);
+        taa_pass_state(target, shader, target_width, target_height);
+        gfx::Texture *sources[3] = {t0, t1, t2};
+        gctx->set_scissor(scissor);
+        gfx::RasterDesc raster;
+        raster.depth_clip = false;
+        raster.scissor = true;
+        raster.multisample = target->desc().samples > 1;
+        gctx->set_raster(raster);
+        gctx->set_textures(0, 3, sources);
+        gctx->set_constants(gfx::PixelStage, 0, memory);
+        if (shader == ao.apply.get() && !show) {
+            gfx::BlendDesc darken;   /* the picture times the result */
+            darken.enable = true;
+            darken.source = gfx::Blend::Zero;
+            darken.destination = gfx::Blend::SrcColor;
+            darken.write_mask = 7;
+            gctx->set_blend(darken);
+        }
+        gctx->draw(3, 0);
+        gctx->set_textures(0, 3, none);
+    };
+    gctx->set_targets(nullptr, nullptr);
+    taa_unbind_textures(12);
+    pass(ao.linear.get(), ao.distance.get(), result_width, height, inside, depth->texture.get(), nullptr, nullptr);
+    pass(ao.coarse.get(), ao.distance4.get(), (result_width + 3) / 4, (height + 3) / 4,
+         {inside.left / 4, inside.top / 4, (inside.right + 3) / 4, (inside.bottom + 3) / 4},
+         ao.distance.get(), nullptr, nullptr);
+    pass(ao.occlusion.get(), ao.result[0].get(), result_width, height, inside, ao.distance.get(), ao.distance4.get(), nullptr);
+    pass(ao.blur_x.get(), ao.result[1].get(), result_width, height, inside, nullptr, nullptr, ao.result[0].get());
+    pass(ao.blur_y.get(), ao.result[0].get(), result_width, height, inside, nullptr, nullptr, ao.result[1].get());
+    gfx::Texture *color = nullptr, *unused = nullptr;
+    bind_draw_targets(surface, nullptr, color, unused);
+    pass(ao.apply.get(), color, width, height, part, nullptr, nullptr, ao.result[0].get());
+    gctx->set_targets(nullptr, nullptr);
+    /* The part of the picture changed, in the title's pixels. */
+    gfx::Box region = {part.left * surface->width / width, part.top * surface->height / height, 0,
+                       (part.right * surface->width + width - 1) / width,
+                       (part.bottom * surface->height + height - 1) / height, 1};
+    mark_written_region(*surface, region);
+}
+
 /* See-through fade. The title draws its see-through world (water, mist, the
  * waterfall) and then its particles, none of it writing depth, so a puff of
  * smoke behind the waterfall came out over it, crisp. The title marks where
@@ -7479,6 +7904,7 @@ static struct {
 extern "C" void nv2a_gpu_host_marker(uint32_t value)
 {
     switch (value) {
+    case 0x5EE00008u: occlusion_draw(); break;   /* the solid world is drawn */
     case 0x5EE00001u: see_through.window = 1; see_through.only = 0; see_through.written = false; break;
     case 0x5EE00006u: see_through.only = 1; break;
     case 0x5EE00007u: see_through.only = 2; break;
@@ -7831,6 +8257,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             squeeze_2d = true;
         }
     }
+    if (surface && depth && nv2a_gpu_ambient_occlusion())
+        occlusion_view(*state, *surface, *depth, constants.vertex_constants, projection, constants.viewport,
+                       (float)scale_edge((LONG)state->width, guest_width, target_width),
+                       (float)scale_edge((LONG)state->height, guest_height, target_height));
     /* Temporal AA (see taa_scene_draw, taa_resolve): a 3D draw into the scene
      * is jittered and finds its previous constants; the first 2D draw into it
      * resolves it first. */

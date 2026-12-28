@@ -59,7 +59,8 @@ int nv2a_gpu_draw_log_next(void);
  * place among the draws: 0x5EE00001/2 its see-through world starts/ends
  * (0x5EE00005 more of it starts, added to what was recorded; between them
  * 0x5EE00006 only its water is drawn, 0x5EE00007 only the rest),
- * 0x5EE00003/4 the particles drawn after it (see_through, nv2a_gpu.cpp). */
+ * 0x5EE00003/4 the particles drawn after it (see_through, nv2a_gpu.cpp),
+ * 0x5EE00008 its solid world is drawn (ambient occlusion goes here). */
 void nv2a_gpu_host_marker(uint32_t value);
 /* DIAG (RECOMP_DRAW_LOG): log the draws of the frame after the next flip. */
 void nv2a_gpu_draw_log_ask(void);
@@ -84,6 +85,12 @@ void nv2a_gpu_set_pixel_lighting(int mode);
  * next frame. */
 void nv2a_gpu_set_taa(int mode);
 void nv2a_gpu_allow_dlaa(int allowed);
+/* Ambient occlusion on the solid world (nv2a_gpu.cpp), for a title that marks
+ * where that is drawn (0x5EE00008): 0 off, 1 subtle, 2 medium, 3 strong. Any
+ * thread; the next frame sees it. RECOMP_AO overrides; the second says which
+ * is on. */
+void nv2a_gpu_set_ambient_occlusion(int level);
+int nv2a_gpu_ambient_occlusion(void);
 /* While a loading screen is up: the temporal targets and DLAA for a scene
  * `wide` times 4:3's width, made ahead of its first frame. Any thread. */
 void nv2a_gpu_prepare_scene(float wide);

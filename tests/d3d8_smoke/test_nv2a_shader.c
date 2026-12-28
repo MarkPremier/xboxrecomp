@@ -1647,6 +1647,108 @@ static void test_gpu_see_through(void)
     }
 }
 
+/* Ambient occlusion (occlusion_draw, nv2a_gpu.cpp): a floor a unit below the
+ * camera meets a wall four away and two high, the sky over it. Where the title
+ * marks its solid world done the corner darkens; what is open does not, nor
+ * the sky at the wall's edge, nor anything without the mark or the option. */
+static uint32_t corner_color[640 * 480], corner_depth[640 * 480];
+
+static void corner_draw(float half, float middle)
+{
+    static const float faces[12][3] = {
+        {-9,-1,1}, {9,-1,1}, {-9,-1,4}, {-9,-1,4}, {9,-1,1}, {9,-1,4},
+        {-9,-1,4}, {9,-1,4}, {-9,2,4}, {-9,2,4}, {9,-1,4}, {9,2,4}};
+    uint32_t valid[136] = {15,15,15};
+    uint32_t program[136][4] = {
+        {0, (1u << 21) | (96u << 13) | 0x1Bu, 3u << 26, 0xF800u | (4u << 3)},   /* reads the projection, as the title's do */
+        {0, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, 0xF800u | (3u << 3)},
+        {0, (1u << 21) | 0x1Bu, 2u << 26, 0xF800u | 1u}
+    };
+    float constants[192][4] = {{0}};
+    Nv2aGpuDraw state = {0};
+    Nv2aGpuVertex vertices[12] = {0};
+    uint32_t vertex, component;
+    constants[96][0] = 1; constants[97][1] = 4 / 3.0f;
+    constants[98][2] = 1; constants[98][3] = -0.1f; constants[99][2] = 1;
+    constants[58][0] = 320; constants[58][1] = -half; constants[58][2] = 16777215.0f;
+    constants[59][0] = 320; constants[59][1] = middle;
+    state.color = (uint8_t *)corner_color; state.depth = (uint8_t *)corner_depth;
+    state.width = state.clip_width = 640; state.height = state.clip_height = 480;
+    state.pitch = state.depth_pitch = 640 * 4; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
+    state.depth_format = 2; state.depth_enable = state.depth_mask = 1; state.depth_function = 0x203;
+    state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
+    state.attribute_mask = (1u << 0) | (1u << 3);
+    state.combiners.control = 1;
+    state.combiners.rgb_input[0] = 0x00002004; state.combiners.rgb_output[0] = 0xC00;
+    state.combiners.alpha_input[0] = 0x00002014; state.combiners.alpha_output[0] = 0xC00;
+    state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
+    for (vertex = 0; vertex < 12; vertex++) {
+        const float *at = faces[vertex];
+        float *to = vertices[vertex].attributes[0];
+        to[0] = 320 + 320 * at[0] / at[2];
+        to[1] = middle - half * 4 / 3 * at[1] / at[2];
+        to[2] = 16777215.0f * (1 - 0.1f / at[2]);
+        to[3] = at[2];
+        for (component = 0; component < 4; component++) vertices[vertex].attributes[3][component] = 200 / 255.0f;
+    }
+    check("corner accepted", nv2a_gpu_draw(&state, vertices, 12));
+}
+
+static uint32_t corner_at(uint32_t x, uint32_t y) { return corner_color[y * 640 + x]; }
+
+static void corner_clear(void)
+{
+    uint32_t index;
+    nv2a_gpu_invalidate();
+    for (index = 0; index < 640 * 480; index++) { corner_color[index] = 0xFF305070; corner_depth[index] = 0xFFFFFF00; }
+}
+
+static void test_gpu_ambient_occlusion(void)
+{
+    const uint32_t plain = 0xC8C8C8C8, sky = 0xFF305070;
+    uint32_t level, x, last = 200;
+    for (level = 0; level < 5; level++) {
+        int marked = level < 4;
+        uint32_t wall, ground;
+        nv2a_gpu_set_ambient_occlusion(marked ? (int)level : 3);
+        corner_clear();
+        corner_draw(240, 240);
+        if (marked) nv2a_gpu_host_marker(0x5EE00008u);
+        nv2a_gpu_sync();
+        wall = corner_at(320, 314); ground = corner_at(320, 326);
+        printf("ambient occlusion %s%u: wall %08X, floor %08X by the corner, open wall %08X, open floor %08X, sky %08X\n",
+               marked ? "" : "unmarked, ", marked ? level : 3, wall, ground, corner_at(320, 150), corner_at(320, 440), corner_at(320, 70));
+        if (!marked || !level) {
+            int same = 1;
+            uint32_t y;
+            for (y = 90; y < 470; y++) if (corner_at(200, y) != plain) same = 0;
+            check(marked ? "ambient occlusion off changes nothing" : "nor does it without the title's mark", same);
+            continue;
+        }
+        check("the corner is darker the stronger it is", (wall & 255) + 5 < last && (wall & 255) > 60);
+        check("on the floor as on the wall", abs((int)(ground & 255) - (int)(wall & 255)) < 30);
+        check("in grey, the alpha as it was", (wall >> 24) == 0xC8 && ((wall >> 8) & 255) == (wall & 255));
+        check_color_near("the open wall as it was", corner_at(320, 150), plain);
+        check_color_near("the open floor too", corner_at(320, 440), plain);
+        for (x = 40; x < 600; x += 7)
+            if (corner_at(x, 76) != sky || corner_at(x, 78) != sky) break;
+        check("and the sky at the wall's edge", x >= 600);
+        last = wall & 255;
+    }
+    /* Two views, one over the other (split screen): only the marked one's. */
+    nv2a_gpu_set_ambient_occlusion(3);
+    corner_clear();
+    corner_draw(120, 360);
+    corner_draw(120, 120);
+    nv2a_gpu_host_marker(0x5EE00008u);
+    nv2a_gpu_sync();
+    printf("ambient occlusion, split screen: %08X above, %08X below\n", corner_at(320, 157), corner_at(320, 397));
+    check("the marked view's corner is darker", (corner_at(320, 157) & 255) < 190);
+    check_color("the other view's is not", corner_at(320, 397), plain);
+    nv2a_gpu_set_ambient_occlusion(0);
+    nv2a_gpu_invalidate();
+}
+
 int main(void)
 {
     TestVertex *vertices;
@@ -1699,6 +1801,7 @@ int main(void)
     test_gpu_shadow_level(1005, 0.1f);    /* the title's farthest light seen */
     test_gpu_shadow_level(1005, 251);
     test_gpu_see_through();
+    test_gpu_ambient_occlusion();
     _putenv_s("RECOMP_FB_DUMP", "");
     _putenv_s("RECOMP_TEX_DUMP", "");
     _putenv_s("RECOMP_RASTER_TEST", "");
