@@ -1653,11 +1653,19 @@ static void test_gpu_see_through(void)
  * the sky at the wall's edge, nor anything without the mark or the option. */
 static uint32_t corner_color[640 * 480], corner_depth[640 * 480];
 
-static void corner_draw(float half, float middle)
+/* `water` (0 none) draws a sheet at that height instead, as the title does its
+ * water (test_gpu_water); a red wall for it to mirror. */
+static int corner_red_wall;
+
+static void corner_draw_part(float half, float middle, float water)
 {
-    static const float faces[12][3] = {
+    static const float solid[12][3] = {
         {-9,-1,1}, {9,-1,1}, {-9,-1,4}, {-9,-1,4}, {9,-1,1}, {9,-1,4},
         {-9,-1,4}, {9,-1,4}, {-9,2,4}, {-9,2,4}, {9,-1,4}, {9,2,4}};
+    static const uint32_t texel = 0x80406040;
+    const float sheet[6][3] = {{-9,water,1}, {9,water,1}, {-9,water,4}, {-9,water,4}, {9,water,1}, {9,water,4}};
+    const float (*faces)[3] = water ? sheet : solid;
+    const uint32_t count = water ? 6 : 12;
     uint32_t valid[136] = {15,15,15};
     uint32_t program[136][4] = {
         {0, (1u << 21) | (96u << 13) | 0x1Bu, 3u << 26, 0xF800u | (4u << 3)},   /* reads the projection, as the title's do */
@@ -1682,17 +1690,34 @@ static void corner_draw(float half, float middle)
     state.combiners.rgb_input[0] = 0x00002004; state.combiners.rgb_output[0] = 0xC00;
     state.combiners.alpha_input[0] = 0x00002014; state.combiners.alpha_output[0] = 0xC00;
     state.combiners.final_input[0] = 0x0000000C; state.combiners.final_input[1] = 0x00001C80;
-    for (vertex = 0; vertex < 12; vertex++) {
+    if (water) {
+        state.stage_program = 0x1821;
+        for (vertex = 0; vertex < 3; vertex++) {
+            Nv2aGpuTexture *texture = &state.textures[vertex];
+            texture->source = (const uint8_t *)&texel; texture->source_bytes = 4;
+            texture->width = texture->height = 1; texture->pitch = 4; texture->linear = 1;
+            texture->format = vertex == 1 ? 0x28 : 0x12;
+            texture->decode = gpu_decode; texture->decode_context = (void *)&texel;
+        }
+        for (vertex = 0; vertex < 3; vertex++) constants[100 + vertex][vertex] = 1;
+        state.depth_mask = 0;
+        state.blend_enable = 1; state.blend_source = 0x302; state.blend_destination = 0x303; state.blend_equation = 0x8006;
+    }
+    for (vertex = 0; vertex < count; vertex++) {
         const float *at = faces[vertex];
         float *to = vertices[vertex].attributes[0];
         to[0] = 320 + 320 * at[0] / at[2];
         to[1] = middle - half * 4 / 3 * at[1] / at[2];
         to[2] = 16777215.0f * (1 - 0.1f / at[2]);
         to[3] = at[2];
-        for (component = 0; component < 4; component++) vertices[vertex].attributes[3][component] = 200 / 255.0f;
+        for (component = 0; component < 4; component++)
+            vertices[vertex].attributes[3][component] =
+                (water ? component == 3 ? 128 : 100 : corner_red_wall && vertex >= 6 && component % 3 ? 40 : 200) / 255.0f;
     }
-    check("corner accepted", nv2a_gpu_draw(&state, vertices, 12));
+    check("corner accepted", nv2a_gpu_draw(&state, vertices, count));
 }
+
+static void corner_draw(float half, float middle) { corner_draw_part(half, middle, 0); }
 
 static uint32_t corner_at(uint32_t x, uint32_t y) { return corner_color[y * 640 + x]; }
 
@@ -1746,6 +1771,61 @@ static void test_gpu_ambient_occlusion(void)
     check("the marked view's corner is darker", (corner_at(320, 157) & 255) < 190);
     check_color("the other view's is not", corner_at(320, 397), plain);
     nv2a_gpu_set_ambient_occlusion(0);
+    nv2a_gpu_invalidate();
+}
+
+/* Better water (water_scene, nv2a_gpu.cpp): a sheet over the corner's floor,
+ * drawn as the title draws its own. Off, that is all it is; realistic, the red
+ * wall is mirrored in it; a sheet behind it, though drawn after, changes
+ * nothing; and with its ripples stopped (the game paused) it keeps still. */
+static void test_gpu_water(void)
+{
+    uint32_t style, sheets, x, seen[3][2] = {{0}}, still[2][16];
+    corner_red_wall = 1;
+    for (style = 0; style < 4; style++) {
+        nv2a_gpu_set_water((int)(style % 3));      /* and off again */
+        for (sheets = 1; sheets < 3; sheets++) {
+            int tries;
+            uint32_t wall, floor_under;
+            /* Its shaders may be made on the side: until they are, the title's own. */
+            for (tries = 0; tries < 200; tries++) {
+                nv2a_gpu_flip(corner_color, sizeof corner_color, 0, 640 * 4);
+                corner_clear();
+                corner_draw(240, 240);
+                corner_draw_part(240, 240, -0.6f);
+                if (sheets == 2 && style % 3) corner_draw_part(240, 240, -0.8f);
+                nv2a_gpu_sync();
+                if (style % 3 != 2 ? tries >= 25 : tries >= 25 && ((corner_at(320, 330) >> 16) & 255) > (corner_at(320, 330) & 255) + 15) break;
+                Sleep(20);
+            }
+            wall = corner_at(320, 150); floor_under = corner_at(320, 330);
+            if (style < 3) seen[style][sheets - 1] = floor_under;
+            for (x = 0; x < 16; x++) still[sheets - 1][x] = corner_at(60 + x * 34, 330 + x * 6);
+            printf("water %u, %u sheet(s): %08X on the floor, wall %08X\n", style, sheets, floor_under, wall);
+            check_color("water: the wall above it as it was", wall, 0xC8C82828);
+            if (style % 3 == 0) check_color_near("water off: blended as the title does", floor_under & 0xFFFFFF, 0x969696);
+        }
+        if (style % 3) {
+            int same = 1;
+            for (x = 0; x < 16; x++) if (still[0][x] != still[1][x]) same = 0;
+            check("water: a sheet behind changes nothing, nor does time stopped", same);
+        }
+    }
+    check("enhanced water is not the title's", seen[1][0] != seen[0][0]);
+    check("nor does it mirror the wall", ((seen[1][0] >> 16) & 255) < (seen[1][0] & 255) + 8);
+    check("realistic water does", ((seen[2][0] >> 16) & 255) > (seen[2][0] & 255) + 15);
+    /* Two views, one over the other (split screen): each mirrors its own. */
+    nv2a_gpu_set_water(2);
+    nv2a_gpu_flip(corner_color, sizeof corner_color, 0, 640 * 4);
+    corner_clear();
+    corner_draw(120, 360); corner_draw_part(120, 360, -0.6f);
+    corner_draw(120, 120); corner_draw_part(120, 120, -0.6f);
+    nv2a_gpu_sync();
+    printf("water, split screen: %08X above, %08X below\n", corner_at(320, 165), corner_at(320, 405));
+    check("both views' water mirrors the wall", ((corner_at(320, 165) >> 16) & 255) > (corner_at(320, 165) & 255) + 15 &&
+          ((corner_at(320, 405) >> 16) & 255) > (corner_at(320, 405) & 255) + 15);
+    nv2a_gpu_set_water(0);
+    corner_red_wall = 0;
     nv2a_gpu_invalidate();
 }
 
@@ -1890,6 +1970,7 @@ int main(void)
     test_gpu_shadow_level(1005, 251);
     test_gpu_see_through();
     test_gpu_ambient_occlusion();
+    test_gpu_water();
     test_gpu_texture_files();
     _putenv_s("RECOMP_FB_DUMP", "");
     _putenv_s("RECOMP_TEX_DUMP", "");

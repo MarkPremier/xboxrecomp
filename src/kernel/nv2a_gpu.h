@@ -102,6 +102,11 @@ void nv2a_gpu_allow_dlaa(int allowed);
  * is on. */
 void nv2a_gpu_set_ambient_occlusion(int level);
 int nv2a_gpu_ambient_occlusion(void);
+/* How the title's water is drawn (nv2a_gpu.cpp): 0 as the title does, 1 the
+ * same colours but clear in the shallows and soft at the shore, the sky on it,
+ * 2 bending what is under it and mirroring what is around. Any thread; the
+ * next frame sees it. RECOMP_WATER overrides. */
+void nv2a_gpu_set_water(int style);
 /* While a loading screen is up: the temporal targets and DLAA for a scene
  * `wide` times 4:3's width, made ahead of its first frame. Any thread. */
 void nv2a_gpu_prepare_scene(float wide);

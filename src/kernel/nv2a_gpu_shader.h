@@ -67,7 +67,12 @@ Texture2D image2 : register(t2); Texture2D image3 : register(t3);
 TextureCube cube0 : register(t4); TextureCube cube1 : register(t5);
 TextureCube cube2 : register(t6);
 Texture3D volume0 : register(t8); Texture3D volume1 : register(t9);
+#ifdef NV_WATER
+#define volume2 volume1
+#define volume3 volume1
+#else
 Texture3D volume2 : register(t10);
+#endif
 /* See-through fade (nv2a_gpu_host_marker, nv2a_gpu.cpp). NV_SEE_THROUGH
    1 and 2: the draw (a see-through surface -- water, mist) records its pixels'
    distance where it shows, by its alpha or its colour; 3 and 4: the draw (a
@@ -96,15 +101,36 @@ Texture2D<float4> seeThroughW : register(t7);
 Texture2D<float4> seeThroughTint : register(t6);
 #define cube3 cube1
 #define cube2 cube1
+#elif defined(NV_WATER)
+#define cube3 cube1
 #else
 TextureCube cube3 : register(t7);
 #endif
+#ifndef NV_WATER
 Texture3D volume3 : register(t11);
 /* The shadow limit (shadow_limit_map, nv2a_gpu.cpp): how deep, from the
    light, the shadow of what is at a place in the shadow map goes -- to the
    first of the level's surfaces beyond it, and its thickness more. */
 Texture2D<float> shadowLimit : register(t12);
 Texture2D<float> shadowMap : register(t13);   /* the shadow map itself, for level_shadow */
+#else
+/* The title's water, better than its own (water_surface): it has two
+   dimensional textures in stages 0 to 2 alone, so the rest are free. */
+cbuffer Water : register(b1) {
+ float4 waterScreen[3];   /* the world to the target's pixels: x*w, y*w, w */
+ float4 waterWorld[3];    /* and back, from those less waterScreen's w column */
+ float4 waterEye;         /* w: the water's clock, seconds */
+ float4 waterPart;        /* the view's first and last pixel */
+ float4 waterMore;        /* x the frame's noise; y how rough; z the target's height */
+};
+Texture2D<float4> waterScene : register(t7);    /* the picture under the water */
+Texture2D<float> waterFar : register(t11);      /* how far away that is */
+Texture2D<float4> waterWaves : register(t12);   /* slope, height, the slope's square */
+Texture2D<float> waterNearest : register(t13);  /* the nearest water */
+Texture2D<float4> waterSky : register(t10);     /* the far world all round, as last seen */
+#define shadowLimit waterNearest
+#define shadowMap waterNearest
+#endif
 SamplerState sampler0 : register(s0); SamplerState sampler1 : register(s1);
 SamplerState sampler2 : register(s2); SamplerState sampler3 : register(s3);
 struct Vertex {
@@ -840,6 +866,170 @@ float level_shadow(Pixel input) {
  return lerp(1,lerp(lerp(lit.x,lit.y,blend.x),lerp(lit.z,lit.w,blend.x),blend.y),grazing);
 }
 #endif
+)HLSL" R"HLSL(
+#ifdef NV_WATER
+/* The title's water, better than its own (nv2a_gpu_set_water; water_scene in
+   nv2a_gpu.cpp). 1: its own colours, clear where shallow and soft at the
+   shore, with the sky on it. 2: what is under it bent by the waves and
+   dimmed by its depth, and the world mirrored in it. */
+float3 water_to_screen(float3 at,float one) {
+ float4 p=float4(at,one);
+ return float3(dot(waterScreen[0],p),dot(waterScreen[1],p),dot(waterScreen[2],p));
+}
+float water_far(float2 pixel) {
+ return waterFar.Load(int3(clamp(pixel,waterPart.xy,waterPart.zw),0));
+}
+float3 water_scene_at(float2 pixel) {
+ float2 size; waterScene.GetDimensions(size.x,size.y);
+ float2 from=clamp(pixel,waterPart.xy+0.5,waterPart.zw+0.5)-0.5,part=frac(from);
+ int3 at=int3(from,0); int2 last=int2(waterPart.zw);
+ float3 a=waterScene.Load(at).rgb,b=waterScene.Load(int3(min(at.x+1,last.x),at.y,0)).rgb;
+ float3 c=waterScene.Load(int3(at.x,min(at.y+1,last.y),0)).rgb,d=waterScene.Load(int3(min(at.xy+1,last),0)).rgb;
+ return lerp(lerp(a,b,part.x),lerp(c,d,part.x),part.y);
+}
+/* The far world that way (the upper half of the sphere, folded flat), or
+   `otherwise` where nobody has looked yet. */
+float3 water_sky(float3 way,float3 otherwise) {
+ way.y=max(way.y,0); way/=abs(way.x)+way.y+abs(way.z);
+ float2 at=float2(way.x+way.z,way.x-way.z)*0.5+0.5;
+ float4 seen=0;
+ float2 size; waterSky.GetDimensions(size.x,size.y);
+ float2 from=clamp(at*size,0.5,size-0.5)-0.5,part=frac(from); int2 pixel=int2(from);
+ [unroll]for(int i=0;i<4;i++) {
+  int2 step=int2(i&1,i>>1);
+  seen+=waterSky.Load(int3(min(pixel+step,int2(size)-1),0))*(step.x?part.x:1-part.x)*(step.y?part.y:1-part.y);
+ }
+ float known=saturate(seen.a*1.5);
+ return lerp(otherwise,seen.rgb/max(seen.a,1e-3),known);
+}
+/* The surface's slope from two sizes of the same waves going across each
+   other; how much of it is too fine to see here in z. */
+float3 water_slope(float2 at,float2 flow) {
+ float t=waterEye.w;
+ float2 turned=float2(at.x*0.8-at.y*0.6,at.x*0.6+at.y*0.8);
+ float4 a=waterWaves.SampleBias(sampler3,at/9.0+float2(0.031,0.019)*t-flow*t/9,0);
+ float4 b=waterWaves.SampleBias(sampler3,turned/23.0+float2(-0.011,0.017)*t,0);
+ float4 c=waterWaves.SampleBias(sampler3,turned.yx/4.1+float2(0.043,-0.057)*t,0);
+ float2 sa=a.rg*2-1,sb=b.rg*2-1,sc=c.rg*2-1;
+ sb=float2(sb.x*0.8+sb.y*0.6,-sb.x*0.6+sb.y*0.8);
+ sc=float2(sc.y*0.8+sc.x*0.6,-sc.y*0.6+sc.x*0.8);
+ float lost=saturate(a.a-dot(a.rg*2-1,a.rg*2-1))+saturate(b.a-dot(b.rg*2-1,b.rg*2-1))*0.8+saturate(c.a-dot(c.rg*2-1,c.rg*2-1))*0.2;
+ return float3(sa*0.45+sb*0.42+sc*0.16,lost);
+}
+/* What the ray from `at` meets in the picture; w: how sure. `last`: the
+   last of the picture behind it on its way, for want of anything better. */
+float4 water_mirror(float3 at,float3 way,float noise,inout float3 last) {
+ float3 from=water_to_screen(at,1),along=water_to_screen(way,0);
+ const int STEPS=28; const float REACH=90;
+ float before=0; float2 passed=-1;
+ [loop]for(int i=0;i<STEPS;i++) {
+  float part=(i+noise)/STEPS,t=REACH*part*part*part+part*0.6+0.02;
+  float3 q=from+along*t;
+  if(!(q.z>0.05))break;
+  float2 pixel=q.xy/q.z;
+  if(any(pixel<waterPart.xy)||any(pixel>waterPart.zw+1))break;
+  float there=waterFar.Load(int3(pixel,0));
+  if(q.z<=there)passed=pixel;
+  if(q.z>there) {
+   float low=before,high=t;
+   [unroll]for(int k=0;k<6;k++) {
+    float middle=(low+high)*0.5; q=from+along*middle;
+    if(q.z>water_far(q.xy/q.z))high=middle; else low=middle;
+   }
+   q=from+along*high; pixel=q.xy/q.z; there=water_far(pixel);
+   /* Past it by more than a thing's thickness: behind it, not at it. */
+   if(q.z-there<0.25+0.03*there+abs(along.z)*(high-low)*2) {
+    float2 border=min(pixel-waterPart.xy,waterPart.zw-pixel)/waterMore.z;
+    float sure=saturate(min(border.x*12,border.y*20))*saturate((REACH-high)/(REACH*0.3));
+    return float4(water_scene_at(pixel),sure);
+   }
+  }
+  before=t;
+ }
+ if(passed.x>=0)last=water_scene_at(passed);
+ return 0;
+}
+float4 water_surface(float4 game,float4 fog,Pixel input) {
+ float w=input.depthW;
+ float2 pixel=input.position.xy;
+ if(w>waterNearest.Load(int3(pixel,0))*1.002+0.02)discard;   /* another sheet of it is in front */
+ float3 off=float3(pixel*w,w)-float3(waterScreen[0].w,waterScreen[1].w,waterScreen[2].w);
+ float3 at=float3(dot(waterWorld[0].xyz,off),dot(waterWorld[1].xyz,off),dot(waterWorld[2].xyz,off));
+ float3 face=normalize(cross(ddx(at),ddy(at)));
+ if(face.y<0)face=-face;
+ if(!(face.y>0.2)||face.y>0.985)face=float3(0,1,0);
+ float3 sight=at-waterEye.xyz; float away=length(sight); sight/=max(away,1e-4);
+ bool below=sight.y>0;
+ float2 flow=face.xz/face.y*1.5;
+ float3 slope=water_slope(at.xz,flow);
+ /* Under a leaf's edge the picture's depth is the leaf's: the farthest of
+    those around is the water's own. */
+ float there=water_far(pixel);
+ [branch]if(there<w)there=max(max(water_far(pixel+float2(1,0)),water_far(pixel-float2(1,0))),max(water_far(pixel+float2(0,1)),water_far(pixel-float2(0,1))));
+ float ray=away/max(w,1e-3);                      /* along the sight, for each of w */
+ float thick=max(there-w,0)*ray,deep=thick*abs(sight.y);
+ float shore=saturate(deep/0.22); shore*=shore*(3-2*shore);
+ float rough=waterMore.y*lerp(0.35,1,saturate(deep*1.2));
+ float3 normal=normalize(face-float3(slope.x,0,slope.y)*rough);
+ float3 under=water_scene_at(pixel);
+#if NV_WATER==2
+ /* Bent by the waves: seen where the bed would be from a slope like this. */
+ float3 bed=at+sight*min(thick,6)+float3(normal.x-face.x,0,normal.z-face.z)*min(deep,2.5)*0.4;
+ float3 bent=water_to_screen(bed,1);
+ float2 moved=bent.xy/max(bent.z,1e-3);
+ float farther=water_far(moved);
+ if(bent.z>0.05 && farther>w+0.02 && all(moved>=waterPart.xy) && all(moved<=waterPart.zw+1)) {
+  under=water_scene_at(moved);
+  thick=max(farther-w,0)*ray;
+ }
+#endif
+ float facing=saturate(dot(-sight,normal));
+ /* Fine waves tilt every which way, so far water mirrors less than glass. */
+#if NV_WATER==2
+ float mirrored=0.03+0.97*pow(1-facing,4)/(1+slope.z*rough*rough*2);
+#else
+ float mirrored=0.02+0.98*pow(1-facing,5)/(1+slope.z*rough*rough*6);
+#endif
+ float3 mirror_normal=normalize(face-float3(slope.x,0,slope.y)*rough*0.55);
+ float3 way=reflect(sight,mirror_normal);
+ way.y=max(way.y,0.02); way=normalize(way);
+#if NV_WATER==1
+ float3 seen=water_sky(way,game.rgb);
+#endif
+#if NV_WATER==2
+ float3 seen=fog.rgb;
+ [branch]if(!below) {
+  float noise=waterMore.x<0?0.5:frac(52.9829189*frac(dot(pixel+5.588238*waterMore.x,float2(0.06711056,0.00583715))));
+  float3 last=game.rgb;                          /* nothing passed: the title's own */
+  float4 hit=water_mirror(at+face*0.02,way,noise,last);
+  seen=lerp(water_sky(way,last),hit.rgb,hit.a);
+ }
+ seen=lerp(fog.rgb,seen,lerp(1,fog.a,0.5));
+ /* Water takes red first; the title's own colour here is what is lost to. */
+ /* The title's picture on it, evened out: a colour, not leaves of light. */
+ float4 even=0;
+ [unroll]for(int tile=0;tile<9;tile++)even+=image0.SampleLevel(sampler0,input.tex0.xy/input.tex0.w+(float2(tile%3,tile/3)+0.5)/3,2)/9;
+ float3 body=lerp(fog.rgb,saturate(even.rgb*input.diffuse.rgb*1.05),fog.a);
+ float3 tint=body/max(max(body.r,max(body.g,body.b)),1e-3);
+ float3 left=exp(-thick*0.3*(1.25-tint*0.9))*(1-0.25*game.a);
+ float3 color=under*left+body*(1-left);
+ if(below)mirrored*=0.25;
+ color=lerp(color,seen,mirrored);
+#else
+ float clear=exp(-thick*0.45);
+ float solid=saturate(game.a*lerp(1.15,0.35,clear));
+ float3 color=lerp(under,game.rgb,solid);
+ float lit=dot(slope.xy,float2(0.6,0.8))*rough;
+ color*=1+lit*0.35;
+ if(!below)color=lerp(color,seen,mirrored*0.6);
+#endif
+ /* Where the title's own fades out (its shores), so does this. */
+ return float4(lerp(under,color,shore*smoothstep(0,0.2,game.a)),1);
+}
+#endif
+#ifdef NV_WATER_NEAREST
+float ps_water_nearest(Pixel input):SV_TARGET {return input.depthW>0?input.depthW:60000.0;}
+#endif
 PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
 #ifdef NV_PIXEL_LIGHTING
  pixel_lighting(input);
@@ -1119,6 +1309,9 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
  float4 result=aa*mapped(registers,NV_FINAL0>>16,false)+(1-aa)*mapped(registers,NV_FINAL0>>8,false)+mapped(registers,NV_FINAL0,false);
  result.a=mapped(registers,NV_FINAL1>>8,true).x; result=saturate(result);
  result.a*=hazeCoverage;
+#ifdef NV_WATER
+ result=water_surface(result,registers[3],input);
+#endif
  return finish_pixel(result,input,frontFacing);
 }
 )HLSL";

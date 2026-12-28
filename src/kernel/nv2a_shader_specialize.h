@@ -193,6 +193,8 @@ template<class Macro> void combiners(std::string &body, const Macro *defines)
         store(code, "c" + s, w[2], false);
         store(code, "a" + s, w[3], true);
     }
+    uint32_t option;
+    if (macro_value(defines, "NV_LEVEL_SHADOW", option)) code += " r12.rgb*=0.5+0.5*level_shadow(input);\n";
     code += " r1=factors[16];r2=factors[17];\n";
     code += " float4 specular=r5,temporary=r12;\n";
     if (final1 & 0x40) code += " specular=1-specular;\n";
@@ -210,6 +212,7 @@ template<class Macro> void combiners(std::string &body, const Macro *defines)
         code += " result.a=" + mapped(final1 >> 8, true) + ".x; result=saturate(result);\n";
         code += " result.a*=hazeCoverage;\n";
     }
+    if (macro_value(defines, "NV_WATER", option)) code += " result=water_surface(result,r3,input);\n";
     code += " return finish_pixel(result,input,frontFacing);\n";
 
     std::string zeros = " float4 registers[16];";
