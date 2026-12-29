@@ -1887,6 +1887,24 @@ static void test_gpu_water(void)
     printf("water, split screen: %08X above, %08X below\n", corner_at(320, 165), corner_at(320, 405));
     check("both views' water mirrors the wall", ((corner_at(320, 165) >> 16) & 255) > (corner_at(320, 165) & 255) + 15 &&
           ((corner_at(320, 405) >> 16) & 255) > (corner_at(320, 405) & 255) + 15);
+    /* From under it: enhanced, the sky and the wall show through; realistic, at so
+     * low an angle nothing does, and what is mirrored overhead is the floor,
+     * further off the foot of the wall. */
+    for (style = 1; style < 3; style++) {
+        nv2a_gpu_set_water((int)style);
+        nv2a_gpu_flip(corner_color, sizeof corner_color, 0, 640 * 4);
+        corner_clear();
+        corner_draw(240, 240);
+        corner_draw_part(240, 240, 0.6f);
+        nv2a_gpu_sync();
+        seen[style][0] = corner_at(320, 58); seen[style][1] = corner_at(320, 170);
+        printf("water %u, from below: %08X overhead, %08X further off, wall %08X\n", style, seen[style][0], seen[style][1], corner_at(320, 230));
+        check_color("water from below: the wall under it as it was", corner_at(320, 230), 0xC8C82828);
+    }
+    check("enhanced, from below: the sky shows through", (seen[1][0] & 255) > ((seen[1][0] >> 16) & 255) + 20);
+    check("and the wall further off", ((seen[1][1] >> 16) & 255) > (seen[1][1] & 255) + 30);
+    check("realistic: the floor is mirrored overhead", abs((int)((seen[2][0] >> 16) & 255) - (int)(seen[2][0] & 255)) < 15 && (seen[2][0] & 255) > 130);
+    check("realistic: the wall's foot further off", ((seen[2][1] >> 16) & 255) > (seen[2][1] & 255) + 30);
     nv2a_gpu_set_water(0);
     corner_red_wall = 0;
     nv2a_gpu_invalidate();

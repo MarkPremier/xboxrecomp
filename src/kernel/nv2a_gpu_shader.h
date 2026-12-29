@@ -1007,6 +1007,43 @@ float4 water_mirror(float3 at,float3 way,float noise,inout float3 last) {
  if(passed.x>=0)last=water_scene_at(passed);
  return 0;
 }
+/* The surface from under it. What is above shows through only within a cone
+   overhead (from water, light at a lower angle than some 41 degrees does not get
+   out), bent outwards; round that the surface is a mirror of the water below.
+   `between`: how far it is from the surface to what is behind it. */
+float3 water_from_below(float4 game,float3 body,float3 at,float3 sight,float3 normal,float between,float blur,float noise) {
+ float2 pixel; float3 seen,q;
+ float along=saturate(dot(sight,normal));
+#if NV_WATER==2
+ float mirrored=0;
+ [unroll]for(int i=0;i<3;i++) {     /* evened out where the waves are too fine to see */
+  float c=saturate(along+(i-1)*blur),k=1-1.777*(1-c*c),out_=sqrt(max(k,0));
+  float s=(1.333*c-out_)/(1.333*c+out_),p=(1.333*out_-c)/(1.333*out_+c);
+  mirrored+=k>0?(s*s+p*p)/6:1.0/3;
+ }
+ float leaves=sqrt(max(1-1.777*(1-along*along),0));
+ float3 way=normalize(1.333*sight+(leaves-1.333*along)*normal);
+ way.y=max(way.y,0.03); way=normalize(way);
+#else
+ float mirrored=0.75*pow(1-along,3);
+ float3 way=sight+float3(normal.x,0,normal.z)*1.3; way.y=max(way.y,0.02); way=normalize(way);
+#endif
+ q=water_to_screen(at+way*clamp(between,0.5,80),1); pixel=q.xy/max(q.z,1e-3);
+ float3 straight=water_to_screen(at,1);
+ bool shown=q.z>0.05 && all(pixel>=waterPart.xy) && all(pixel<=waterPart.zw+1) && water_far(pixel)>straight.z;
+ float3 behind=water_scene_at(straight.xy/straight.z);
+ float2 border=min(pixel-waterPart.xy,waterPart.zw-pixel)/waterMore.z;
+ seen=water_sky(way,behind);
+ [branch]if(shown)seen=lerp(seen,water_scene_at(pixel),saturate(min(border.x,border.y)*12));
+#if NV_WATER==2
+ float3 down=reflect(sight,-normal); down.y=min(down.y,-0.03); down=normalize(down);
+ float3 last=body; float4 hit=water_mirror(at-float3(0,0.02,0),down,noise,last);
+ float3 mirror=lerp(lerp(body,last,0.5),hit.rgb,hit.a*0.8);
+ return lerp(seen*lerp(1,body/max(max(body.r,max(body.g,body.b)),1e-3),0.35),mirror,mirrored);
+#else
+ return lerp(seen,game.rgb,saturate(game.a*0.55+mirrored));
+#endif
+}
 float4 water_surface(float4 game,float4 fog,Pixel input) {
  float w=input.depthW;
  float2 pixel=input.position.xy;
@@ -1017,7 +1054,7 @@ float4 water_surface(float4 game,float4 fog,Pixel input) {
  if(face.y<0)face=-face;
  if(!(face.y>0.2)||face.y>0.985)face=float3(0,1,0);
  float3 sight=at-waterEye.xyz; float away=length(sight); sight/=max(away,1e-4);
- bool below=sight.y>0;
+ bool below=dot(sight,face)>0;
  float2 flow=face.xz/face.y*1.5;
  float3 slope=water_slope(at.xz,flow);
  /* Under a leaf's edge the picture's depth is the leaf's: the farthest of
@@ -1030,6 +1067,20 @@ float4 water_surface(float4 game,float4 fog,Pixel input) {
  float rough=waterMore.y*lerp(0.35,1,saturate(deep*1.2));
  float3 normal=normalize(face-float3(slope.x,0,slope.y)*rough);
  float3 under=water_scene_at(pixel);
+#if NV_WATER==2
+ /* The title's picture on it, evened out: a colour, not leaves of light. */
+ float4 even=0;
+ [unroll]for(int tile=0;tile<9;tile++)even+=image0.SampleLevel(sampler0,input.tex0.xy/input.tex0.w+(float2(tile%3,tile/3)+0.5)/3,2)/9;
+ float3 body=lerp(fog.rgb,saturate(even.rgb*input.diffuse.rgb*1.05),fog.a);
+ float noise=waterMore.x<0?0.5:frac(52.9829189*frac(dot(pixel+5.588238*waterMore.x,float2(0.06711056,0.00583715))));
+#else
+ float3 body=game.rgb; float noise=0;
+#endif
+ [branch]if(below) {
+  float3 above=water_from_below(game,body,at,sight,normal,thick,sqrt(slope.z)*rough*0.5,noise);
+  above*=max(1+dot(slope.xy,float2(0.6,0.8))*rough*(NV_WATER==1?1.1:0.5),0);   /* light through the waves */
+  return float4(lerp(under,above,smoothstep(0,0.2,game.a)),1);
+ }
 #if NV_WATER==2
  /* Bent by the waves: seen where the bed would be from a slope like this. */
  float3 bed=at+sight*min(thick,6)+float3(normal.x-face.x,0,normal.z-face.z)*min(deep,2.5)*0.4;
@@ -1056,22 +1107,14 @@ float4 water_surface(float4 game,float4 fog,Pixel input) {
 #endif
 #if NV_WATER==2
  float3 seen=fog.rgb;
- [branch]if(!below) {
-  float noise=waterMore.x<0?0.5:frac(52.9829189*frac(dot(pixel+5.588238*waterMore.x,float2(0.06711056,0.00583715))));
-  float3 last=game.rgb;                          /* nothing passed: the title's own */
-  float4 hit=water_mirror(at+face*0.02,way,noise,last);
-  seen=lerp(water_sky(way,last),hit.rgb,hit.a);
- }
+ float3 last=game.rgb;                           /* nothing passed: the title's own */
+ float4 hit=water_mirror(at+face*0.02,way,noise,last);
+ seen=lerp(water_sky(way,last),hit.rgb,hit.a);
  seen=lerp(fog.rgb,seen,lerp(1,fog.a,0.5));
  /* Water takes red first; the title's own colour here is what is lost to. */
- /* The title's picture on it, evened out: a colour, not leaves of light. */
- float4 even=0;
- [unroll]for(int tile=0;tile<9;tile++)even+=image0.SampleLevel(sampler0,input.tex0.xy/input.tex0.w+(float2(tile%3,tile/3)+0.5)/3,2)/9;
- float3 body=lerp(fog.rgb,saturate(even.rgb*input.diffuse.rgb*1.05),fog.a);
  float3 tint=body/max(max(body.r,max(body.g,body.b)),1e-3);
  float3 left=exp(-thick*0.3*(1.25-tint*0.9))*(1-0.25*game.a);
  float3 color=under*left+body*(1-left);
- if(below)mirrored*=0.25;
  color=lerp(color,seen,mirrored);
 #else
  float clear=exp(-thick*0.45);
@@ -1079,7 +1122,7 @@ float4 water_surface(float4 game,float4 fog,Pixel input) {
  float3 color=lerp(under,game.rgb,solid);
  float lit=dot(slope.xy,float2(0.6,0.8))*rough;
  color*=1+lit*0.35;
- if(!below)color=lerp(color,seen,mirrored*0.6);
+ color=lerp(color,seen,mirrored*0.6);
 #endif
  /* Where the title's own fades out (its shores), so does this. */
  return float4(lerp(under,color,shore*smoothstep(0,0.2,game.a)),1);
