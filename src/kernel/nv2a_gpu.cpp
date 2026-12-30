@@ -3538,11 +3538,7 @@ static double zpass_wait_ms()
 }
 static double zpass_now_ms()
 {
-    static LARGE_INTEGER frequency;
-    LARGE_INTEGER now;
-    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
-    QueryPerformanceCounter(&now);
-    return (double)now.QuadPart * 1000.0 / (double)frequency.QuadPart;
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 extern "C" FILE *g_nv2a_capture_out;
 static std::deque<ZpassReport> zpass_reports;
@@ -4507,6 +4503,7 @@ static void stall_watch() {}
 /* DIAG, RECOMP_DRAW_LOG=1: F9 logs every draw of the next frame, in order
  * ([DRAW] lines: its first texture, blending, depth state). RECOMP_DRAW_LOG=<n> above 1 logs flip n too. */
 static uint64_t texture_hash(const void *source, size_t bytes);
+static int projection_register(const Nv2aGpuDraw &state);
 static int draw_log_frame;   /* 1 while a frame is being logged */
 extern "C" { volatile uint32_t g_nv2a_pb_ring_va; }   /* set by nv2a_pb_run */
 static volatile LONG draw_log_asked;   /* nv2a_gpu_draw_log_ask */
@@ -4570,6 +4567,32 @@ static void draw_log(const Nv2aGpuDraw &state, uint32_t count)
                  (const void *)state.color, (const void *)state.depth, state.fog_enable, state.fog_mode,
                  state.fog_gen_mode, state.combiners.final_input[0], state.combiners.final_input[1],
                  state.polygon_offset_enable, g_nv2a_pb_ring_va);
+    /* A 3D draw's view: pixels a unit across at distance 1, the centre, and
+     * depth (as a part of its range) at distances 1 and 100. */
+    const int projection = projection_register(state);
+    if (projection < 0 || projection + 4 > 192 || !state.vertex_constants) return;
+    const float (*rows)[4] = state.vertex_constants + projection, *w = rows[3];
+    const float forward = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+    if (!(forward > 1e-12f)) return;
+    const float scale[3] = {state.vertex_program ? state.vertex_constants[58][0] : 1, state.vertex_program ? state.vertex_constants[58][1] : 1,
+                            state.vertex_program ? state.vertex_constants[58][2] : 1};
+    const float offset[3] = {state.vertex_program ? state.vertex_constants[59][0] : 0, state.vertex_program ? state.vertex_constants[59][1] : 0,
+                             state.vertex_program ? state.vertex_constants[59][2] : 0};
+    float centre[3], focal[2];
+    for (int row = 0; row < 3; row++) centre[row] = (rows[row][0] * w[0] + rows[row][1] * w[1] + rows[row][2] * w[2]) / forward;
+    for (int row = 0; row < 2; row++) {
+        float sum = 0;
+        for (int component = 0; component < 3; component++) {
+            const float beside = rows[row][component] - centre[row] * w[component];
+            sum += beside * beside;
+        }
+        focal[row] = std::sqrt(sum / forward) * scale[row];
+    }
+    const float most = state.depth_format == 1 ? 65535.0f : 16777215.0f;
+    const float ahead = (rows[2][3] - centre[2] * w[3]) * scale[2], along = centre[2] * scale[2] + offset[2];
+    std::fprintf(stderr, "[DRAW]      view %.1f x %.1f about %.1f %.1f, depth %.6f at 1, %.6f at 100, zmin/max %g %g\n", focal[0], focal[1],
+                 centre[0] * scale[0] + offset[0], centre[1] * scale[1] + offset[1], (along + ahead) / most,
+                 (along + ahead / 100) / most, state.depth_clip_min, state.depth_clip_max);
 }
 
 static void prepare_scene();
@@ -5332,6 +5355,9 @@ static void near_shadow_place(const float (*rows)[4], const float light[4])
 
 extern "C" int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t color, uint32_t depth_value)
 {
+    if (draw_log_frame)
+        std::fprintf(stderr, "[DRAW] clear %X to %08X, depth %X, color %p depth %p\n", flags, color, depth_value,
+                     (const void *)state->color, (const void *)state->depth);
     if (!state) {
         std::fprintf(stderr, "[GPU] native clear has no surface state\n");
         return -1;
@@ -5844,6 +5870,77 @@ static void dump_texture(const Nv2aGpuTexture &binding, uint64_t hash)
         std::fwrite(binding.source, 1, binding.source_bytes, file);
         std::fclose(file);
     }
+}
+
+/* The title's pictures out to files as they are first drawn, named by the hash
+ * nv2a_gpu_set_texture_files knows them by: <folder>/<hash>_<w>x<h>.png. A
+ * thread of its own writes them; one that is there already is left alone. */
+static struct TextureExport {
+    struct Picture { std::string path; uint32_t format, width, height; std::vector<uint8_t> bytes; };
+    std::mutex lock;
+    std::condition_variable more;
+    std::string folder;
+    std::deque<Picture> waiting;
+    std::set<uint64_t> seen;
+    std::atomic<bool> on{false};
+    bool started = false;
+} *const texture_export = new TextureExport;   /* never destroyed: its thread may outlive main */
+
+static void texture_export_thread()
+{
+    for (;;) {
+        TextureExport::Picture picture;
+        {
+            std::unique_lock<std::mutex> hold(texture_export->lock);
+            texture_export->more.wait(hold, [] { return !texture_export->waiting.empty(); });
+            picture = std::move(texture_export->waiting.front());
+            texture_export->waiting.pop_front();
+        }
+        if (FILE *there = std::fopen(picture.path.c_str(), "rb")) { std::fclose(there); continue; }
+        std::vector<uint32_t> pixels((size_t)picture.width * picture.height);
+        const bool blocks = picture.format == 0x0C || picture.format == 0x0E || picture.format == 0x0F;
+        if (blocks) {
+            const uint32_t kind = picture.format == 0x0C ? TEXTURE_IMAGE_BC1 : picture.format == 0x0E ? TEXTURE_IMAGE_BC2 : TEXTURE_IMAGE_BC3;
+            if (!texture_image_unblock(kind, picture.bytes.data(), picture.bytes.size(), picture.width, picture.height, pixels.data())) continue;
+        } else {
+            xbox_unswizzle_rect(pixels.data(), picture.bytes.data(), picture.width, picture.height, 4);
+            if (picture.format == 0x07) for (uint32_t &pixel : pixels) pixel |= 0xFF000000u;
+        }
+        bool alpha = false;
+        for (uint32_t pixel : pixels) alpha |= pixel >> 24 != 0xFFu;
+        size_t size = 0;
+        if (uint8_t *png = texture_image_png(pixels.data(), picture.width, picture.height, alpha, &size)) {
+            if (FILE *file = std::fopen(picture.path.c_str(), "wb")) { std::fwrite(png, 1, size, file); std::fclose(file); }
+            std::free(png);
+        }
+    }
+}
+
+extern "C" void nv2a_gpu_set_texture_export(const char *folder)
+{
+    std::lock_guard<std::mutex> hold(texture_export->lock);
+    texture_export->folder = folder ? folder : "";
+    texture_export->on.store(folder != nullptr);
+    if (folder && !texture_export->started) {
+        texture_export->started = true;
+        std::thread(texture_export_thread).detach();
+    }
+}
+
+static void export_texture(const Nv2aGpuTexture &binding, uint64_t hash)
+{
+    if (!texture_export->on.load(std::memory_order_relaxed) || !file_kind(binding)) return;
+    const size_t bytes = (binding.format == 0x0C || binding.format == 0x0E || binding.format == 0x0F)
+        ? (size_t)((binding.width + 3) / 4) * ((binding.height + 3) / 4) * (binding.format == 0x0C ? 8 : 16)
+        : (size_t)binding.width * binding.height * 4;
+    if (bytes > binding.source_bytes) return;
+    char name[64];
+    std::snprintf(name, sizeof name, "/%016llX_%ux%u.png", (unsigned long long)hash, binding.width, binding.height);
+    std::lock_guard<std::mutex> hold(texture_export->lock);
+    if (!texture_export->seen.insert(hash).second) return;
+    texture_export->waiting.push_back({texture_export->folder + name, binding.format, binding.width, binding.height,
+                                       std::vector<uint8_t>(binding.source, binding.source + bytes)});
+    texture_export->more.notify_one();
 }
 
 /* DIAG: a 16-bit depth surface as a PGM (8-bit, or the full 16 bits when
@@ -6605,6 +6702,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
         }
         else if ((file = file_for(binding, hash)) != nullptr) ask_for_file(*file, hash, binding, levels);
         dump_texture(binding, hash);
+        export_texture(binding, hash);
     }
     CachedTexture entry = {};
     entry.source = binding.source; entry.width = binding.width; entry.height = binding.height; entry.format = binding.format;
@@ -8149,7 +8247,51 @@ static struct {
     float fog[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     uint64_t fog_frame = 0;
     uint32_t fog_tries = 0;
+    /* views done this frame (their centres), without the title's marks */
+    float done[8][2];
+    uint32_t done_count = 0;
+    uint64_t done_frame = 0;
 } ao;
+
+/* A title that marks nothing, but draws its layers (sky, world, the weapon in
+ * hand) each in a part of the depth range of its own: the world's is the one
+ * whose far end is from low to high (nv2a_gpu_set_occlusion_layer). It is
+ * drawn when the first draw comes that is flat, of another layer or of another
+ * view, or see-through: fixed-function, blended and without writing depth
+ * (Serious Sam's particles and water; its walls' later passes write depth, and
+ * the highlights on its models come from vertex programs). Once a frame for
+ * each view. */
+static std::atomic<float> occlusion_layer_low{0}, occlusion_layer_high{0};
+
+extern "C" void nv2a_gpu_set_occlusion_layer(float low, float high)
+{
+    occlusion_layer_low.store(low);
+    occlusion_layer_high.store(high);
+}
+
+/* Whether a draw is of that layer and not see-through, and its view's centre in pixels. */
+static bool occlusion_world(const Nv2aGpuDraw &state, const float (*constants)[4], int projection, float centre[2])
+{
+    if (projection < 0 || projection + 4 > 192 || !constants || !state.depth_enable) return false;
+    if (state.blend_enable && !state.depth_mask && !state.vertex_program) return false;
+    const float *w = constants[projection + 3], forward = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+    if (!(forward > 1e-12f)) return false;
+    float along[3];
+    for (int row = 0; row < 3; row++) {
+        const float *from = constants[projection + row];
+        along[row] = (from[0] * w[0] + from[1] * w[1] + from[2] * w[2]) / forward;
+        if (state.vertex_program) along[row] = along[row] * constants[58][row] + constants[59][row];
+    }
+    along[2] /= state.depth_format == 1 ? 65535.0f : 16777215.0f;
+    centre[0] = along[0]; centre[1] = along[1];
+    return along[2] >= occlusion_layer_low.load(std::memory_order_relaxed) &&
+           along[2] <= occlusion_layer_high.load(std::memory_order_relaxed);
+}
+
+static bool occlusion_same_view(const float a[2], const float b[2])
+{
+    return std::fabs(a[0] - b[0]) < 2 && std::fabs(a[1] - b[1]) < 2;   /* the two paths' centres are half a pixel apart */
+}
 
 /* The title's fog comes out of its vertex programs (oFog), so the program is
  * run here for points straight ahead, ever farther. Fog a surface has of its
@@ -8187,12 +8329,36 @@ static void occlusion_view(const Nv2aGpuDraw &state, const Surface &surface, con
                            const float (*constants)[4], int projection, const float *logical,
                            float covered_width, float covered_height)
 {
-    if (projection < 0 || projection + 4 > 192 || !state.vertex_program || !state.vertex_constants ||
+    const bool layered = occlusion_layer_high.load(std::memory_order_relaxed) > 0;
+    float centre[2] = {};
+    if (layered) {
+        if (!state.vertex_constants || !occlusion_world(state, constants, projection, centre)) return;
+        if (ao.done_frame == surface_frame_serial)
+            for (uint32_t view = 0; view < ao.done_count; view++)
+                if (occlusion_same_view(ao.done[view], centre)) return;
+    }
+    if (projection < 0 || projection + 4 > 192 || (!state.vertex_program && !layered) || !state.vertex_constants ||
             state.blend_enable || !state.depth_enable || !state.depth_mask || (state.control0 & 0x10000u) ||
             state.topology != NV2A_GPU_TOPOLOGY_TRIANGLES || !screen_shaped(surface.width, surface.height)) return;
     std::memcpy(ao.rows, constants[projection], sizeof ao.rows);
-    std::memcpy(ao.scale, constants[58], sizeof ao.scale);
-    std::memcpy(ao.offset, constants[59], sizeof ao.offset);
+    if (state.vertex_program) {
+        std::memcpy(ao.scale, constants[58], sizeof ao.scale);
+        std::memcpy(ao.offset, constants[59], sizeof ao.offset);
+    } else {
+        /* A fixed-function matrix ends in pixels and depth values: taken apart
+         * into a bare projection and a viewport, as far about its centre as
+         * the target goes on the nearer side (a part of a split screen too). */
+        const float *w = ao.rows[3];
+        for (int row = 0; row < 2; row++) {
+            const float half = std::min(centre[row], logical[row] - centre[row]);
+            if (!(half > 1)) return;
+            ao.scale[row] = row ? -half : half;
+            ao.offset[row] = centre[row];
+            for (int component = 0; component < 4; component++)
+                ao.rows[row][component] = (ao.rows[row][component] - centre[row] * w[component]) / ao.scale[row];
+        }
+        ao.scale[2] = 1; ao.offset[2] = 0;
+    }
     ao.logical[0] = logical[0]; ao.logical[1] = logical[1];
     ao.covered[0] = covered_width; ao.covered[1] = covered_height;
     if (ao.fog_frame != surface_frame_serial) {   /* once a frame, from its first draw that tells */
@@ -8513,6 +8679,20 @@ static void occlusion_draw()
                        (part.right * surface->width + width - 1) / width,
                        (part.bottom * surface->height + height - 1) / height, 1};
     mark_written_region(*surface, region);
+}
+
+/* Before each draw, for a title without marks. */
+static void occlusion_layered(const Nv2aGpuDraw &state)
+{
+    if (!(occlusion_layer_high.load(std::memory_order_relaxed) > 0) || !ao.seen || ao.frame != surface_frame_serial ||
+            state.color != ao.color) return;
+    float centre[2];
+    const float now[2] = {ao.offset[0], ao.offset[1]};
+    if (occlusion_world(state, state.vertex_constants, projection_register(state), centre) && occlusion_same_view(centre, now)) return;
+    occlusion_draw();
+    ao.seen = false;
+    if (ao.done_frame != surface_frame_serial) { ao.done_frame = surface_frame_serial; ao.done_count = 0; }
+    if (ao.done_count < 8) { ao.done[ao.done_count][0] = now[0]; ao.done[ao.done_count++][1] = now[1]; }
 }
 
 /* See-through fade. The title draws its see-through world (water, mist, the
@@ -8980,6 +9160,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         (!depth_only && (state->pitch < state->width * state->bytes_per_pixel ||
                          (state->bytes_per_pixel != 4 && state->bytes_per_pixel != 2))) ||
         (state->combiners.control & 255u) > 8 || !initialize_pipeline()) return 0;
+    occlusion_layered(*state);
     uint32_t haze_stages = heat_haze_stages(*state);
     gfx::Texture *shadow_stage_limit = nullptr;   /* shadow_limit_map, for the stage in shadow_limited */
     uint32_t shadow_limited = 0;
@@ -9309,7 +9490,9 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         better_water = (uint32_t)water_style();
     /* Temporal AA (see taa_scene_draw, taa_resolve): a 3D draw into the scene
      * is jittered and finds its previous constants; the first 2D draw into it
-     * resolves it first. */
+     * resolves it first. Not a depth-tested one in a title drawn in layers
+     * (nv2a_gpu_set_occlusion_layer): Serious Sam's sun glare, which comes
+     * before the weapon; nothing of its HUD is tested. */
     bool taa_draw = false, taa_writes_motion = false;
     const float (*taa_before)[4] = nullptr;
     if (taa_frame.pending) {   /* the scene sampled as a texture: resolved first */
@@ -9322,7 +9505,9 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     }
     if (surface && (taa_frame.pending || taa_active()) && taa_scene_surface(*surface)) {
         if (projection < 0) {
-            if (taa_frame.pending && taa_frame.scene == surface->memory) taa_resolve(*surface, TAA_AT_2D);
+            if (taa_frame.pending && taa_frame.scene == surface->memory &&
+                    !(occlusion_layer_high.load() > 0 && state->depth_enable))
+                taa_resolve(*surface, TAA_AT_2D);
         } else if (taa_active()) {
             float viewport_width = (float)scale_edge((LONG)state->width, guest_width, target_width);
             float viewport_height = (float)scale_edge((LONG)state->height, guest_height, target_height);

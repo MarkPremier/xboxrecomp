@@ -116,6 +116,10 @@ void nv2a_gpu_allow_dlaa(int allowed);
  * is on. */
 void nv2a_gpu_set_ambient_occlusion(int level);
 int nv2a_gpu_ambient_occlusion(void);
+/* For a title that marks nothing but gives its layers a part of the depth
+ * range each: the solid world is what ends, far away, from `low` to `high` of
+ * it (0 to 1). 0, 0: by the marks. */
+void nv2a_gpu_set_occlusion_layer(float low, float high);
 /* How the title's water is drawn (nv2a_gpu.cpp): 0 as the title does, 1 the
  * same colours but clear in the shallows and soft at the shore, the sky on it,
  * 2 bending what is under it and mirroring what is around. Any thread; the
