@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(nv2a_texture_cache_regression CXX)
+project(nv2a_texture_cache_regression C CXX)
 if(NOT WIN32)
     message(FATAL_ERROR "The texture cache regression requires D3D11.")
 endif()
@@ -7,7 +7,7 @@ enable_testing()
 # The renderer (in test_main.cpp) with its Direct3D 11 and 12 backends, and the
 # Vulkan one's stand-in, which needs no Vulkan-Headers or DXC.
 set(KERNEL ${CMAKE_CURRENT_SOURCE_DIR}/../../src/kernel)
-add_executable(nv2a_texture_cache_test test_main.cpp ${KERNEL}/nv2a_gfx_d3d11.cpp ${KERNEL}/nv2a_gfx_d3d12.cpp
+add_executable(nv2a_texture_cache_test test_main.cpp ${KERNEL}/texture_image.c ${KERNEL}/texture_loader.cpp ${KERNEL}/nv2a_gfx_d3d11.cpp ${KERNEL}/nv2a_gfx_d3d12.cpp
     ${KERNEL}/d3d12/nv2a_d3d12_engine.cpp ${KERNEL}/vulkan/nv2a_vulkan_none.cpp)
 target_include_directories(nv2a_texture_cache_test PRIVATE ${KERNEL}/..)
 target_compile_features(nv2a_texture_cache_test PRIVATE cxx_std_17)

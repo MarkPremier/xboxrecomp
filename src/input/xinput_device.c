@@ -21,6 +21,19 @@
 
 #include "keyboard_pad.h"
 
+/* A title may reshape the host pad's sticks before the guest sees them (for
+ * example to replace a game's own oversized deadzone with an optional one).
+ * It runs on the polling thread, only for a real pad, after the axis map. */
+static XboxStickFilter g_stick_filter;
+void xbox_InputSetStickFilter(XboxStickFilter filter) { g_stick_filter = filter; }
+static void apply_stick_filter(DWORD port, XBOX_INPUT_STATE *s)
+{
+    XboxStickFilter filter = g_stick_filter;
+    if (filter)
+        filter(port, &s->Gamepad.sThumbLX, &s->Gamepad.sThumbLY,
+               &s->Gamepad.sThumbRX, &s->Gamepad.sThumbRY);
+}
+
 /* ======================================================================== */
 #if defined(_WIN32)
 /* ====================  XInput backend  ================================== */
@@ -416,6 +429,16 @@ int xbox_KbmMenuWheel(void)
     return (int)InterlockedExchange(&kbm_menu_wheel, 0);
 }
 
+/* Every notch, menu pointer or not, for a title that turns each one into a
+ * press of its own (the WheelUp/WheelDown latch merges a quick spin into one
+ * hold): notches since the last call, up positive. */
+static volatile LONG kbm_wheel_notches;
+
+int xbox_KbmWheelNotches(void)
+{
+    return (int)InterlockedExchange(&kbm_wheel_notches, 0);
+}
+
 static void kbm_parse_map(const char *variable, struct kbm_bind *binds, int *listed)
 {
     char *spec = getenv(variable);
@@ -785,6 +808,7 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
     /* Wheel notches latch WheelUp/WheelDown; with WHEEL_MOVE they also push
      * the left stick forward/back for the same beat. */
     wheel = xbox_FramebufferMouseWheel();
+    if (wheel) InterlockedExchangeAdd(&kbm_wheel_notches, wheel);
     if (xbox_FramebufferMenuPointer()) {
         InterlockedExchangeAdd(&kbm_menu_wheel, wheel);
         wheel_dir = 0;
@@ -946,6 +970,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     map_stick(g_axis_flags & 1 ? pad->sThumbLX : pad->sThumbRX,
               g_axis_flags & 1 ? pad->sThumbLY : pad->sThumbRY, 1,
               &pState->Gamepad.sThumbRX, &pState->Gamepad.sThumbRY);
+    apply_stick_filter(dwPort, pState);
 
     /* Merge the keyboard on top rather than only standing in for a missing
      * pad.
@@ -1319,6 +1344,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         }
     }
     SDL_UnlockJoysticks();
+    apply_stick_filter(dwPort, pState);
 
     if (dwPort == 0 && overlay_enabled()) {
         XBOX_INPUT_STATE kb;

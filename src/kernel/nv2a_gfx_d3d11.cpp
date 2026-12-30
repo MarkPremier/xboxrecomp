@@ -634,6 +634,48 @@ public:
         timers_.erase(found);
     }
 
+    uint32_t occlusion_begin() override
+    {
+        ComPtr<ID3D11Query> query;
+        if (!spare_occlusion_.empty()) {
+            query = std::move(spare_occlusion_.back());
+            spare_occlusion_.pop_back();
+        } else {
+            D3D11_QUERY_DESC desc = {D3D11_QUERY_OCCLUSION, 0};
+            if (FAILED(device_->CreateQuery(&desc, &query))) return 0;
+        }
+        context_->Begin(query.Get());
+        if (!++occlusion_serial_) occlusion_serial_ = 1;
+        occlusion_[occlusion_serial_] = std::move(query);
+        return occlusion_serial_;
+    }
+
+    void occlusion_end(uint32_t id) override
+    {
+        auto found = occlusion_.find(id);
+        if (found != occlusion_.end()) context_->End(found->second.Get());
+    }
+
+    bool occlusion_result(uint32_t id, uint64_t &samples) override
+    {
+        auto found = occlusion_.find(id);
+        samples = kOcclusionUnknown;
+        if (found == occlusion_.end()) return true;
+        UINT64 counted = 0;
+        HRESULT result = context_->GetData(found->second.Get(), &counted, sizeof counted, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (result == S_FALSE) return false;
+        if (SUCCEEDED(result)) samples = counted;
+        return true;
+    }
+
+    void occlusion_free(uint32_t id) override
+    {
+        auto found = occlusion_.find(id);
+        if (found == occlusion_.end()) return;
+        if (spare_occlusion_.size() < 256) spare_occlusion_.push_back(std::move(found->second));
+        occlusion_.erase(found);
+    }
+
     /* The immediate context, for code that records on it itself: the rings unmapped first. */
     ID3D11DeviceContext *native()
     {
@@ -763,6 +805,9 @@ private:
     std::unordered_map<uint32_t, Timer> timers_;
     std::vector<Timer> spare_timers_;   /* finished timers' queries, used again */
     uint32_t timer_serial_ = 0;
+    std::unordered_map<uint32_t, ComPtr<ID3D11Query>> occlusion_;
+    std::vector<ComPtr<ID3D11Query>> spare_occlusion_;
+    uint32_t occlusion_serial_ = 0;
     std::unordered_map<StateKey, ComPtr<ID3D11BlendState>, StateKeyHash> blend_states_;
     std::unordered_map<StateKey, ComPtr<ID3D11RasterizerState>, StateKeyHash> raster_states_;
     std::unordered_map<StateKey, ComPtr<ID3D11DepthStencilState>, StateKeyHash> depth_states_;

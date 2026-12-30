@@ -95,18 +95,22 @@ typedef struct GpuState {
      * FLIP_STALL. Presenting the display buffer at the scene's 5120-byte
      * pitch showed its top half doubled with alternate rows garbled. */
     uint32_t drawn_pitch, drawn_height;
+    /* A full-screen movie drawn as a textured quad: this frame's, the last's. */
+    uint32_t frame_has_draw, frame_has_video, video_active;
     uint64_t pixels;
     uint32_t pixel_max;   /* brightest value any pixel write carried */
     uint32_t clip_x, clip_w, clip_y, clip_h;
     uint32_t window_clip_valid, window_clip_type;
     uint32_t window_clip_horizontal[8], window_clip_vertical[8];
     uint32_t clear_color;
-    /* Clear rectangle (SET_CLEAR_RECT_*): the region CLEAR_SURFACE is meant to
-     * touch. Recorded, not applied -- the software clear uses the surface clip,
-     * which the title sets to the same region when it matters.
-     * ponytail: honour clear_rect_* here if a title is ever seen clearing a
-     * sub-region it expects the rest of the surface to survive. */
+    /* Clear rectangle (SET_CLEAR_RECT_*): the part of the surface clip that
+     * CLEAR_SURFACE touches. As on the chip these are inclusive edges: _w is
+     * the last column and _h the last row, not a width and a height. Used
+     * only where clear_rect_valid says so (1 across, 2 down), so a title that
+     * leaves it alone clears its whole clip. Serious Sam fills its menus'
+     * sliders with it. */
     uint32_t clear_rect_x, clear_rect_w, clear_rect_y, clear_rect_h;
+    uint32_t clear_rect_valid;
     /* Benign render state captured so it is classified rather than counted.
      * The software rasteriser does not act on any of it. */
     uint32_t anti_alias_control, swath_width, stipple_enable, occlude_zstencil_en;
@@ -120,6 +124,8 @@ typedef struct GpuState {
     uint32_t semaphore_context, semaphore_offset;
     uint32_t report_context;
     uint64_t report_timestamp;
+    uint32_t zpass_enabled;        /* counting visible pixels */
+    uint64_t zpass_cpu_count;
     uint32_t flip_read, flip_write, flip_modulo, flips;
     uint32_t tris_drawn, tris_skipped_offscreen, batches_untransformed;
     /* Why a batch came out flat. "Untextured" has two causes that look

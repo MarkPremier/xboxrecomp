@@ -2015,6 +2015,31 @@ int main(void)
     _putenv_s("RECOMP_PB_EXEC", "1");
     if (!map_memory()) { printf("FAIL: no address space for guest memory\n"); return 1; }
     vertices = (TestVertex *)((uint8_t *)memory + 0x4000);
+    if (getenv("NV2A_GPU_REPORT_ONLY")) {
+        /* GET_REPORT type is in bits 24..31; the enum is an unshifted value.
+         * Serious Sam polls +12 for the completion sentinel to change. */
+        uint32_t *report = memory + 0x6000 / 4;
+        uint32_t *descriptor = nv2a_registers + 0x700200 / 4;
+        descriptor[0] = 0x0000003D;
+        descriptor[1] = MEMORY_BYTES - 1;
+        descriptor[2] = 0;
+        /* Small handles must still go through RAMHT, not be read as offsets. */
+        nv2a_registers[0x700000 / 4] = 12;
+        nv2a_registers[0x700004 / 4] = 0x80000020; /* instance 0x200, channel 0 */
+        method(0x01A8, 12);
+        method(0x0200, 640u << 16);
+        method(0x0204, 480u << 16);
+        for (index = 0; index < 5; index++) report[index] = 0xFFFFFFFF;
+        method(0x17D0, 0x02006000); /* Unsupported type must not signal. */
+        check("unknown report type preserves pending result", report[3] == 0xFFFFFFFF);
+        method(0x17D0, 0x01006000);
+        check("zpass report replaces pending timestamp", report[0] != 0xFFFFFFFF || report[1] != 0xFFFFFFFF);
+        check("zpass report with no counted draws is zero", report[2] == 0);
+        check("zpass report completes the query", report[3] == 0);
+        check("zpass report preserves following memory", report[4] == 0xFFFFFFFF);
+        printf("nv2a_shader_report: %s\n", failures ? "FAILED" : "ALL PASS");
+        return failures ? 1 : 0;
+    }
     check("DMA resolves harness memory",
           xbox_DmaPhysicalPointer(0x1000, 4) == (uint8_t *)memory + 0x1000);
     check("DMA rejects out-of-bounds span",
@@ -2057,8 +2082,10 @@ int main(void)
     _putenv_s("RECOMP_FB_DUMP", "");
     _putenv_s("RECOMP_TEX_DUMP", "");
     _putenv_s("RECOMP_RASTER_TEST", "");
-    test_pushbuffer_packets();
-    test_invalid_pushbuffer_packets();
+    if (!getenv("NV2A_GPU_RGB565_ONLY")) {
+        test_pushbuffer_packets();
+        test_invalid_pushbuffer_packets();
+    }
     surface_setup();
     method(0x1D90, 0xFF000000);
     method(0x1D8C, 0xFFFFFF00);
@@ -2090,6 +2117,80 @@ int main(void)
     draw(5, 3);
     check_color("uploaded vertex program translates geometry", pixel(1, 1), 0xFF000000);
     check_color("guest combiner computes lit pixel", pixel(3, 3), 0xFF401020);
+    /* Serious Sam presents RGB565. Native 16-bit depth passes must not
+     * swallow colour writes, and publication must respect the guest pitch. */
+    method(0x0208, 0x23);
+    method(0x020C, 16u | (32u << 16));
+    memory[0x1000 / 4 + 32] = 0x12345678;
+    method(0x1D94, 0xF0);
+    draw(5, 3);
+    if (getenv("NV2A_GPU_RGB565_ONLY")) nv2a_gpu_sync();
+    check("RGB565 colour draw reaches guest framebuffer",
+          ((uint16_t *)((uint8_t *)memory + 0x1000))[3 * 8 + 3] == 0x4084);
+    check("RGB565 colour draw preserves following memory",
+          memory[0x1000 / 4 + 32] == 0x12345678);
+    if (getenv("NV2A_GPU_RGB565_ONLY")) {
+        /* The boot movie uses a linear packed YUY2 texture, not ARGB. */
+        memory[0x3000 / 4] = 0xF0525A52; /* Y=82, U=90, V=240: red */
+        method(0x1B04, 0x24u << 8);
+        method(0x1B1C, 0x00020001);
+        for (index = 0; index < 3; index++)
+            for (attribute = 0; attribute < 4; attribute++)
+                vertices[index].diffuse[attribute] = 1;
+        method(0x1D94, 0xF0);
+        draw(5, 3);
+        nv2a_gpu_sync();
+        check("YUY2 movie texture reaches RGB565 framebuffer",
+              ((uint16_t *)((uint8_t *)memory + 0x1000))[3 * 8 + 3] == 0xF800);
+        nv2a_gpu_invalidate();
+        method(0x020C, 20u | (32u << 16)); /* Guest rows include four padding bytes. */
+        memset((uint8_t *)memory + 0x1000, 0xA5, 20 * 8 + 4);
+        method(0x1D90, 0x07E0); /* a clear value is packed as its target is */
+        method(0x1D94, 0xF0);
+        draw(5, 3);
+        nv2a_gpu_sync();
+        check("RGB565 padded rows publish drawn colour",
+              *(uint16_t *)((uint8_t *)memory + 0x1000 + 3 * 20 + 3 * 2) == 0xF800);
+        check("RGB565 clear preserves background outside geometry",
+              *(uint16_t *)((uint8_t *)memory + 0x1000 + 7 * 20 + 7 * 2) == 0x07E0);
+        for (index = 0; index < 8; index++)
+            check("RGB565 publication preserves row padding",
+                  *(uint32_t *)((uint8_t *)memory + 0x1000 + index * 20 + 16) == 0xA5A5A5A5);
+        check("RGB565 padded surface preserves trailing guard",
+              *(uint32_t *)((uint8_t *)memory + 0x1000 + 20 * 8) == 0xA5A5A5A5);
+        /* A guest lock/write must be uploaded before the next partial draw. */
+        nv2a_gpu_surface_modified((uint8_t *)memory + 0x1000, 20 * 8);
+        *(uint16_t *)((uint8_t *)memory + 0x1000 + 7 * 20 + 7 * 2) = 0x001F;
+        draw(5, 3);
+        nv2a_gpu_sync();
+        check("RGB565 partial draw preserves a guest CPU edit",
+              *(uint16_t *)((uint8_t *)memory + 0x1000 + 7 * 20 + 7 * 2) == 0x001F);
+        {
+            /* Assert native acceptance too: a silent CPU fallback must not
+             * make the pixel regression pass while losing the speedup. */
+            Nv2aGpuDraw native = {0};
+            Nv2aGpuVertex triangle[3] = {0};
+            native.color = (uint8_t *)memory + 0x1000;
+            native.width = native.height = native.clip_width = native.clip_height = 8;
+            native.pitch = 20; native.bytes_per_pixel = 2;
+            native.color_mask = 0x01010101;
+            triangle[1].position[0] = 8; triangle[2].position[1] = 8;
+            for (index = 0; index < 3; index++) {
+                triangle[index].position[3] = 1;
+                triangle[index].diffuse[0] = triangle[index].diffuse[3] = 1;
+            }
+            check("D3D11 accepts an RGB565 colour target", nv2a_gpu_draw(&native, triangle, 3));
+            nv2a_gpu_sync();
+            check("native RGB565 draw publishes red",
+                  *(uint16_t *)((uint8_t *)memory + 0x1000 + 3 * 20 + 3 * 2) == 0xF800);
+        }
+        printf("nv2a_shader_rgb565: %s\n", failures ? "FAILED" : "ALL PASS");
+        return failures ? 1 : 0;
+    }
+    method(0x0208, 0x28);
+    method(0x020C, 32u | (32u << 16));
+    method(0x1D94, 0xF0);
+    draw(5, 3);
     bind_texture(1, 0x3010, 0xFF202040);
     method(0x1E70, 0x21);
     method(0x0AC0, 0x08090000);

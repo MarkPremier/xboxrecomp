@@ -209,6 +209,7 @@ extern void xbox_worker_stack_free(int slot);
 extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
 extern uint32_t xbox_AllocThreadTib(void);
 extern int xbox_IrqlBlocksInterrupts(void);
+extern int xbox_IrqlGuestCrossings(void);
 extern int xbox_AsyncGateEnter(int force);
 extern void xbox_AsyncGateLeave(void);
 extern int xbox_InterruptLockTry(void);
@@ -234,6 +235,8 @@ static void apu_deliver_irq(MCPXAPUState *d)
 {
     static int tib_ready;
     static int64_t held_since;   /* by a raised IRQL; 0: it is not */
+    static unsigned forced;
+    static int held_transitions;
     uint32_t kint = 0, routine = 0, context = 0;
     uint8_t *guest_ram = (uint8_t *)(uintptr_t)xbox_GetMemoryOffset();
     apu_guest_fn fn = s_service;
@@ -242,11 +245,22 @@ static void apu_deliver_irq(MCPXAPUState *d)
     if (!irq_waiting())
         return;
     if (xbox_IrqlBlocksInterrupts()) {
+        /* A raise that never lowers must not silence audio, but threads that
+         * keep raising and lowering are making progress: delivering past
+         * them puts the ISR inside DirectSound's DISPATCH_LEVEL list edits,
+         * which one CPU never allows. Only a hold-off with no IRQL change at
+         * all is a stuck raise. */
         int64_t now = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
-        if (!held_since) held_since = now;
+        int transitions = xbox_IrqlGuestCrossings();
+        if (!held_since || transitions != held_transitions) {
+            held_transitions = transitions;
+            held_since = now;
+        }
         if (now - held_since < 33000)   /* 50 frames */
             return;
-        force = 1;   /* a raise that never lowers must not silence audio */
+        force = 1;
+        if (++forced <= 5 || !(forced & 1023u))
+            fprintf(stderr, "[APU] interrupt forced past a stuck raised IRQL (%u times)\n", forced);
     }
     held_since = 0;
     if (!fn) {
@@ -399,6 +413,16 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
         ds_stl(d->regs[NV_PAPU_FEMEMADDR], (uint32_t)val);
         qatomic_set(&d->regs[addr], (uint32_t)val);
         break;
+    case NV_PAPU_GPSADDR:
+    case NV_PAPU_EPSADDR:
+    case NV_PAPU_GPFADDR:
+    case NV_PAPU_EPFADDR: {
+        unsigned slot = addr == NV_PAPU_GPSADDR ? 0 : addr == NV_PAPU_EPSADDR ? 1 :
+                        addr == NV_PAPU_GPFADDR ? 2 : 3;
+        qatomic_set(&d->regs[addr], (uint32_t)val);
+        qatomic_fetch_add(&d->dsp_dma_epoch[slot], 1);
+        break;
+    }
     default:
         if (addr < 0x20000) {
             qatomic_set(&d->regs[addr], (uint32_t)val);
@@ -1280,6 +1304,7 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
     qemu_mutex_unlock(&d->lock);
 
     qemu_thread_join(&d->apu_thread);
+    mcpx_apu_dsp_dma_finalize(d);
     if (!s_service) mcpx_apu_vp_finalize(d);
     mcpx_apu_monitor_finalize(d);
 

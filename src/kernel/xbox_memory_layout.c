@@ -1580,8 +1580,15 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                 fflush(stderr);
             }
         }
-fence_mirrors_tick();
-        event_signals_tick();
+        /* GET_REPORT is asynchronous GPU work. Keep walking later commands,
+         * but do not retire a fence past its pending guest-memory write. */
+        {
+            extern int nv2a_pb_exec_poll_reports(void);
+            if (!nv2a_pb_exec_poll_reports()) {
+                fence_mirrors_tick();
+                event_signals_tick();
+            }
+        }
         if (s_nv2a_trace) {
             static uint32_t last_start = 0xFFFFFFFFu;
             uint32_t start = *(volatile uint32_t *)((char *)regs + 0x600800);
@@ -1838,6 +1845,73 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
     return 0;
 }
 
+/* ---- C++ catch continuations -------------------------------------------
+ *
+ * The same problem as longjmp, reached through MSVC's C++ exception handling.
+ * Once a catch funclet has run, the CRT's _JumpToContinuation reloads esp and
+ * ebp for the function that owns the try and jumps into the middle of it. The
+ * recompiled frames between the throw and that function are still on the
+ * native stack, and the continuation is not a function entry at all.
+ *
+ * So every function with a try block takes a native anchor right where it
+ * links its EH registration into fs:[0] (see recomp_types.h), keyed by that
+ * registration's guest address, and the continuation becomes a longjmp back
+ * to it. The resumed function then branches to g_eh_target.
+ *
+ * Registrations live in guest stack frames, which nest. A new one at address A
+ * means every anchor below A belongs to a frame that has already returned.
+ */
+#define RECOMP_EH_ANCHORS 64
+
+typedef struct {
+    uint32_t frame_va;
+    jmp_buf  native;
+} recomp_eh_anchor_slot;
+
+static RECOMP_TLS recomp_eh_anchor_slot s_eh[RECOMP_EH_ANCHORS];
+static RECOMP_TLS int                   s_eh_used;
+RECOMP_TLS uint32_t g_eh_target;
+
+jmp_buf *recomp_eh_anchor(uint32_t frame_va)
+{
+    while (s_eh_used > 0 && s_eh[s_eh_used - 1].frame_va <= frame_va)
+        s_eh_used--;                      /* dead frames, or this one re-armed */
+    if (s_eh_used >= RECOMP_EH_ANCHORS) {
+        /* Deeper than any real try nesting: drop the outermost. */
+        memmove(&s_eh[0], &s_eh[1], sizeof(s_eh[0]) * (RECOMP_EH_ANCHORS - 1));
+        s_eh_used = RECOMP_EH_ANCHORS - 1;
+    }
+    s_eh[s_eh_used].frame_va = frame_va;
+    return &s_eh[s_eh_used++].native;
+}
+
+int recomp_eh_continue(uint32_t target, uint32_t frame_va)
+{
+    int i;
+
+    for (i = s_eh_used - 1; i >= 0; i--) {
+        if (s_eh[i].frame_va != frame_va)
+            continue;
+        /* g_esp was already reloaded from the frame by the lifted
+         * _JumpToContinuation; ebp is a C local, so hand it over too. */
+        g_seh_ebp   = g_ebp;
+        g_eh_target = target;
+        s_eh_used   = i + 1;
+        longjmp(s_eh[i].native, 1);
+    }
+    fprintf(stderr, "  [EH] no anchor for frame 0x%08X (continuation 0x%08X)\n",
+            frame_va, target);
+    fflush(stderr);
+    return 0;
+}
+
+void recomp_eh_lost(uint32_t target)
+{
+    fprintf(stderr, "  [EH] continuation 0x%08X is not a label in its function\n",
+            target);
+    fflush(stderr);
+}
+
 /* Watchdog: dump the guest call stack if the title stops making progress.
  *
  * A hang gives nothing to work from -- no crash, no last log line, no native
@@ -1861,6 +1935,9 @@ static uint32_t *s_watchdog_esp;
  * registers are the thing being asked about. */
 static uint32_t *s_watchdog_regs[6];
 static unsigned  s_watchdog_secs;
+#if defined(_WIN32) && defined(_M_X64)
+static DWORD s_watchdog_tid;
+#endif
 
 /* Can RECOMP_PEEK dereference this guest address?
  *
@@ -2177,6 +2254,34 @@ static void watchdog_sample(const char *tag)
     const uint8_t *mem;
     uint32_t esp, i;
 
+#if defined(_WIN32) && defined(_M_X64)
+    if (getenv("RECOMP_WATCH_NATIVE")) {
+        CONTEXT context = {0};
+        uintptr_t stack[64] = {0};
+        SIZE_T bytes = 0;
+        BOOL captured = FALSE;
+        HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT,
+                                   FALSE, s_watchdog_tid);
+        if (thread && SuspendThread(thread) != (DWORD)-1) {
+            context.ContextFlags = CONTEXT_CONTROL;
+            captured = GetThreadContext(thread, &context);
+            if (captured)
+                ReadProcessMemory(GetCurrentProcess(), (void *)context.Rsp,
+                                  stack, sizeof stack, &bytes);
+            /* Resume before stdio: the guest may own the CRT's output lock. */
+            ResumeThread(thread);
+        }
+        if (thread) CloseHandle(thread);
+        if (captured) {
+            fprintf(stderr, "[%s NATIVE] RIP=0x%llX RSP=0x%llX\n", tag,
+                    (unsigned long long)context.Rip, (unsigned long long)context.Rsp);
+            for (i = 0; i < bytes / sizeof stack[0]; i++)
+                if (stack[i] >= 0x140000000ULL && stack[i] < 0x150000000ULL)
+                    fprintf(stderr, "    NS %u 0x%llX\n", i, (unsigned long long)stack[i]);
+        }
+    }
+#endif
+
     mem = (const uint8_t *)g_memory_offset;
     esp = s_watchdog_esp ? *s_watchdog_esp : 0;
     fprintf(stderr, "[%s] guest esp=0x%08X\n"
@@ -2213,6 +2318,20 @@ static void watchdog_sample(const char *tag)
      * CPU loop polling a global is exactly the case neither of those covers.
      */
     xbox_PeekSample("peek");
+    /* A worker can stall while the main thread sleeps. Allow its known guest
+     * stack range to be sampled as well; never dereference an unmapped page. */
+    {
+        const char *worker_stack = getenv("RECOMP_WATCH_STACK");
+        if (worker_stack) {
+            uint32_t start = (uint32_t)strtoul(worker_stack, NULL, 0);
+            for (i = 0; start && i < 256; i++) {
+                uint32_t slot = start + i * 4u;
+                if (slot < start || !peek_readable(slot)) break;
+                fprintf(stderr, "    WS %08X %08X\n", slot,
+                        *(const uint32_t *)(mem + slot));
+            }
+        }
+    }
     /* The pushbuffer pointers, unconditionally.
      *
      * "Extend the table as more handshakes turn up -- run the title and the
@@ -2304,6 +2423,9 @@ void xbox_WatchdogStart(void)
      * to be handed the address of the one that matters rather than reading
      * its own, which is always zero. */
     s_watchdog_esp = &g_esp;
+#if defined(_WIN32) && defined(_M_X64)
+    s_watchdog_tid = GetCurrentThreadId();
+#endif
     s_watchdog_regs[0] = &g_eax; s_watchdog_regs[1] = &g_ecx;
     s_watchdog_regs[2] = &g_edx; s_watchdog_regs[3] = &g_ebx;
     s_watchdog_regs[4] = &g_esi; s_watchdog_regs[5] = &g_edi;
@@ -2922,6 +3044,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         MEM32_INIT(XBOX_FS_BASE + 0x28, FAKE_TLS_VA);
         /* TLS[0x28] = pointer to RW data area */
         MEM32_INIT(FAKE_TLS_VA + 0x28, FAKE_RWDATA_VA);
+        /* fs:[0x28] is the current KTHREAD, not the image TLS block. XAPI's
+         * GetCurrentThreadId reads its UniqueThread at +0x12C. Leaving it zero
+         * made Serious Sam's engine locks regard every guest thread as the
+         * same recursive owner. Keep the legacy RW pointer above intact. */
+        MEM32_INIT(FAKE_TLS_VA + 0x12C, GetCurrentThreadId());
 
         /*
          * XBE TLS directory.
@@ -3779,23 +3906,32 @@ uint32_t xbox_AllocThreadTib(void)
     /* XBOX_VA is scoped to the loader; the same arithmetic, spelled here. */
     #define TIB_VA(va) ((void *)((uintptr_t)(va) + g_memory_offset))
     const uint32_t tib_size = 0x40;
-    uint32_t tib, block, thread_data, total;
+    const uint32_t current_thread_size = 0x200;
+    uint32_t tib, block, thread_data, current_thread, total;
 
     if (!g_tls_total)
         return 0;                    /* image has no TLS; nothing to copy */
 
     total = g_tls_total;
-    tib = xbox_HeapAlloc(tib_size + total + g_tls_thread_size, 16);
+    tib = xbox_HeapAlloc(tib_size + total + g_tls_thread_size + current_thread_size, 16);
     if (!tib)
         return 0;
     block       = tib + tib_size;
     thread_data = block + total;
+    current_thread = thread_data + g_tls_thread_size;
 
     /* The TIB itself, copied so stack bounds and the fields the title filled
      * in are inherited, then the two that must not be. */
     memcpy(TIB_VA(tib), TIB_VA(XBOX_TIB_MAIN), tib_size);
     memcpy(TIB_VA(block), TIB_VA(g_tls_template_va), total);
     memset(TIB_VA(thread_data), 0, g_tls_thread_size);
+    /* The TIB's current-thread pointer must be private too. Copy the existing
+     * compatibility fields (including the shared RW data pointer), then stamp
+     * the real host thread's unique ID. This allocator runs on the new worker. */
+    memcpy(TIB_VA(current_thread),
+           TIB_VA(*(uint32_t *)TIB_VA(XBOX_TIB_MAIN + 0x28)), current_thread_size);
+    *(uint32_t *)TIB_VA(current_thread + 0x12C) = GetCurrentThreadId();
+    *(uint32_t *)TIB_VA(tib + 0x28) = current_thread;
 
     *(uint32_t *)TIB_VA(tib + 0x00) = 0xFFFFFFFFu;   /* own SEH chain    */
     *(uint8_t *)TIB_VA(tib + XBOX_KPCR_IRQL_OFFSET) = 0;
@@ -4393,8 +4529,10 @@ uint8_t *xbox_ApuPhysicalPointer(uint64_t physical, uint32_t bytes)
         physical < (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE;
     static int no_redir = -1;
 
-    if (no_redir < 0)
-        no_redir = getenv("RECOMP_APU_NO_REDIR") != NULL;
+    if (no_redir < 0) {
+        const char *setting = getenv("RECOMP_APU_NO_REDIR");
+        no_redir = setting && *setting && strcmp(setting, "0");
+    }
     if (!no_redir && !explicit_contiguous && g_contig_memory &&
         physical < CONTIG_ARENA_BYTES &&
         contig_block_at((uint32_t)physical, NULL, NULL)) {

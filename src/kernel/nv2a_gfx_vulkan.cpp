@@ -15,6 +15,7 @@
  * 7-22, s0-s3 at 23-26; compute b0-b1 at 0-1, u0 at 2). Pipelines are cached
  * by key and made on worker threads while the renderer asks for that. */
 #include "nv2a_gfx_vulkan.h"
+#include "nv2a_gfx_occlusion.h"
 #include "nv2a_gfx_pipelines.h"
 #include "vulkan/nv2a_vulkan_engine.h"
 #include "vulkan/nv2a_vulkan_shader.h"
@@ -541,7 +542,10 @@ public:
     {
         if (prepare_draw()) {
             start_timer();
+            uint32_t slot;
+            bool counted = start_occlusion(slot);
             vkCmdDraw(engine_.cmd(), vertices, 1, first, 0);
+            if (counted) stop_occlusion(slot);
         }
     }
 
@@ -549,7 +553,10 @@ public:
     {
         if ((index_buffer_ || direct_indices_) && prepare_draw()) {
             start_timer();
+            uint32_t slot;
+            bool counted = start_occlusion(slot);
             vkCmdDrawIndexed(engine_.cmd(), indices, 1, first, base_vertex, 0);
+            if (counted) stop_occlusion(slot);
         }
     }
 
@@ -919,12 +926,85 @@ public:
         free_timers_.push_back(id);
     }
 
+    uint32_t occlusion_begin() override
+    {
+        occlusion_retired_.collect(engine_.completed(), [&](uint32_t id) { release_occlusion(id); });
+        return occlusion_ready() ? occlusion_slots_.arm() : 0;
+    }
+
+    void occlusion_end(uint32_t id) override { occlusion_slots_.end(id); }
+
+    bool occlusion_result(uint32_t id, uint64_t &samples) override
+    {
+        samples = kOcclusionUnknown;
+        switch (occlusion_slots_.answer(id, engine_.completed())) {
+        case gfx::OcclusionSlots::Answer::Waiting: return false;
+        case gfx::OcclusionSlots::Answer::Unknown: return true;
+        default: return read_occlusion(id - 1, samples);
+        }
+    }
+
+    void occlusion_free(uint32_t id) override
+    {
+        uint64_t serial;
+        if (occlusion_slots_.counted(id, serial) && engine_.completed() < serial) occlusion_retired_.push(id, serial);
+        else release_occlusion(id);
+    }
+
     /* ---- the backend's own ---- */
+
+    /* Inside the draw's rendering instance, where the query must also end. */
+    bool start_occlusion(uint32_t &slot)
+    {
+        if (!occlusion_slots_.take(slot)) return false;
+        vkCmdBeginQuery(engine_.cmd(), occlusion_pool_, slot, engine_.occlusion_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+        return true;
+    }
+
+    void stop_occlusion(uint32_t slot)
+    {
+        vkCmdEndQuery(engine_.cmd(), occlusion_pool_, slot);
+        occlusion_slots_.recorded(slot, engine_.pending());
+    }
+
+    bool read_occlusion(uint32_t slot, uint64_t &samples)
+    {
+        uint64_t counted = 0;
+        VkResult result = vkGetQueryPoolResults(engine_.device, occlusion_pool_, slot, 1, sizeof counted, &counted,
+                                                sizeof counted, VK_QUERY_RESULT_64_BIT);
+        if (result == VK_NOT_READY) return false;
+        if (result == VK_SUCCESS) samples = counted;
+        return true;
+    }
+
+    void release_occlusion(uint32_t id)
+    {
+        uint64_t serial;
+        if (occlusion_slots_.counted(id, serial)) vkResetQueryPool(engine_.device, occlusion_pool_, id - 1, 1);
+        occlusion_slots_.release(id);
+    }
+
+    bool occlusion_ready()
+    {
+        if (occlusion_pool_) return true;
+        if (occlusion_failed_) return false;
+        occlusion_failed_ = true;
+        if (!engine_.host_query_reset) return false;
+        VkQueryPoolCreateInfo info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_OCCLUSION;
+        info.queryCount = gfx::OcclusionSlots::kSlots;
+        if (vkCreateQueryPool(engine_.device, &info, nullptr, &occlusion_pool_) != VK_SUCCESS) {
+            occlusion_pool_ = VK_NULL_HANDLE;
+            return false;
+        }
+        vkResetQueryPool(engine_.device, occlusion_pool_, 0, info.queryCount);
+        return true;
+    }
 
     ~VContext()
     {
         Engine *e = &engine_;
-        VkQueryPool pools[2] = {timestamp_pool_, statistics_pool_};
+        VkQueryPool pools[3] = {timestamp_pool_, statistics_pool_, occlusion_pool_};
         for (VkQueryPool pool : pools)
             if (pool) e->Retire([e, pool] { vkDestroyQueryPool(e->device, pool, nullptr); });
     }
@@ -1136,6 +1216,10 @@ private:
     std::vector<Query> queries_;
     std::vector<uint32_t> free_timers_, free_queries_, armed_;
     bool timers_failed_ = false;
+    VkQueryPool occlusion_pool_ = VK_NULL_HANDLE;
+    gfx::OcclusionSlots occlusion_slots_;
+    gfx::OcclusionRetired occlusion_retired_;
+    bool occlusion_failed_ = false;
 
     struct ConstantSlot {
         gfx::Ref<VBuffer> buffer;

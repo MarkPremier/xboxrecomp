@@ -95,6 +95,13 @@ void xbox_InputInit(void);
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState);
 
 /**
+ * Reshape a real pad's stick axes (Xbox convention, +Y up) before the guest
+ * reads them. NULL removes the filter.
+ */
+typedef void (*XboxStickFilter)(DWORD port, SHORT *lx, SHORT *ly, SHORT *rx, SHORT *ry);
+void xbox_InputSetStickFilter(XboxStickFilter filter);
+
+/**
  * Set controller vibration.
  */
 DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration);
@@ -111,6 +118,13 @@ int xbox_KbmInputDown(int code);
  * Get controller capabilities.
  */
 DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps);
+
+#ifdef _WIN32
+/* A PC binding for a title's own action builder: VK code, or 0x101..0x107
+ * (left/right/middle mouse, wheel up/down, mouse 4/5). Uses the overlay's
+ * menu-click suppression and wheel latch; does not change controller input. */
+int xbox_KbmInputDown(int key);
+#endif
 
 #ifdef __cplusplus
 }

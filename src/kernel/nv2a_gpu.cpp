@@ -9,6 +9,7 @@
 #endif
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <d3dcompiler.h>
 #ifdef _WIN32
 #include <tlhelp32.h>
@@ -64,23 +65,25 @@ static HRESULT compile_shader_cached(const char *source, size_t size, const char
                                      Microsoft::WRL::ComPtr<ID3DBlob> &code, Microsoft::WRL::ComPtr<ID3DBlob> &errors,
                                      bool compile = true);
 
+/* Shaders made from source, not from the disk cache. */
+static std::atomic<uint64_t> shader_source_compiles{0};
+
 static HRESULT shader_compile(LPCVOID source, SIZE_T size, LPCSTR name, const D3D_SHADER_MACRO *defines,
                               ID3DInclude *include, LPCSTR entry, LPCSTR profile, UINT flags1, UINT flags2,
                               ID3DBlob **code, ID3DBlob **errors)
 {
-    if (vulkan_shaders) {
-        /* DXC is slower than FXC: the renderer's own shaders (present, clear,
-         * TAA...) come from the disk cache too, as the game's do. */
-        if (!compiling_cached && !include && !flags2) {
-            Microsoft::WRL::ComPtr<ID3DBlob> made, said;
-            HRESULT result = compile_shader_cached((const char *)source, size, name, defines, entry, profile, flags1,
-                                                   made, said, true);
-            if (code) *code = made.Detach();
-            if (errors) *errors = said.Detach();
-            return result;
-        }
-        return nv2a_vulkan_compile(source, size, name, defines, entry, profile, flags1, code, errors);
+    /* The renderer's own shaders (present, clear, TAA...) come from the disk
+     * cache too, as the game's do. */
+    if (!compiling_cached && !include && !flags2) {
+        Microsoft::WRL::ComPtr<ID3DBlob> made, said;
+        HRESULT result = compile_shader_cached((const char *)source, size, name, defines, entry, profile, flags1,
+                                               made, said, true);
+        if (code) *code = made.Detach();
+        if (errors) *errors = said.Detach();
+        return result;
     }
+    shader_source_compiles.fetch_add(1, std::memory_order_relaxed);
+    if (vulkan_shaders) return nv2a_vulkan_compile(source, size, name, defines, entry, profile, flags1, code, errors);
 #ifndef _WIN32
     return E_NOTIMPL;   /* Vulkan alone here: every shader is DXC's, above */
 #else
@@ -318,8 +321,10 @@ extern "C" void nv2a_gpu_report(void)
                  (unsigned long long)gpu_timing.pixel_shader_misses,
                  (unsigned long long)gpu_timing.pixel_shader_failures, gpu_timing.pixel_compile,
                  (unsigned long long)gpu_timing.shader_evictions);
-    std::fprintf(stderr, "[GPU] shader disk cache: %llu loaded; background compiles: %llu pixel (%llu draws with the generic shader meanwhile), %llu vertex (%llu draws skipped meanwhile)\n",
-                 (unsigned long long)gpu_timing.shader_disk_hits, (unsigned long long)gpu_timing.pixel_async_compiles,
+    std::fprintf(stderr, "[GPU] shader disk cache: %llu loaded, %llu source compiles; background compiles: %llu pixel (%llu draws with the generic shader meanwhile), %llu vertex (%llu draws skipped meanwhile)\n",
+                 (unsigned long long)gpu_timing.shader_disk_hits,
+                 (unsigned long long)shader_source_compiles.load(std::memory_order_relaxed),
+                 (unsigned long long)gpu_timing.pixel_async_compiles,
                  (unsigned long long)gpu_timing.pixel_generic_draws, (unsigned long long)gpu_timing.vertex_async_compiles,
                  (unsigned long long)gpu_timing.vertex_skipped_draws);
     std::fprintf(stderr, "[GPU] fixed function: %llu draws, %llu lit, %llu skinned, %llu texgen, %llu texture-matrix\n",
@@ -617,6 +622,7 @@ struct TargetExtent {
 struct Surface {
     uint8_t *memory;
     uint32_t width, height, pitch;
+    uint32_t bytes;   /* a guest pixel's: 4, or 2 for R5G6B5 (kept as BGRA8 here, packed when published) */
     uint32_t texture_width, texture_height;
     gfx::Ref<gfx::Texture> resolve, upload;
     bool dirty, needs_refresh, snapshot_valid;
@@ -673,6 +679,7 @@ struct DepthSurface {
     bool exact;   /* a shadow map kept as float depth (see exact_shadow_depth) */
     uint64_t drawn;   /* when it was last a target (depth_drawn_serial) */
     uint64_t drawn_before;   /* and when before that */
+    bool scene_owned;   /* drawn with colour: a colour-masked pass over it is no shadow map */
 };
 static uint64_t depth_drawn_serial;
 
@@ -2624,7 +2631,7 @@ static void mark_written_mask(SurfaceType &surface, const gfx::Box &region)
     }
 }
 
-static uint32_t target_bytes(const Surface &) { return 4; }
+static uint32_t target_bytes(const Surface &surface) { return surface.bytes; }
 static uint32_t target_bytes(const DepthSurface &surface) { return surface.format == 1 ? 2 : 4; }
 
 /* A hash of the guest RAM a target covers (FNV-1a over 8-byte words, the
@@ -2844,6 +2851,36 @@ static gfx::Box texture_box(const Target &target, const gfx::Box &box)
     return scaled;
 }
 
+static uint16_t pack_rgb565(uint32_t color)
+{
+    return (uint16_t)(((color >> 8) & 0xF800u) | ((color >> 5) & 0x07E0u) | ((color >> 3) & 31u));
+}
+
+/* A read-back R5G6B5 target's written pixels into guest RAM. */
+template<typename Coverage>
+static void publish_rgb565(Surface &surface, const gfx::Mapped &mapped, const Coverage &coverage, bool keep_snapshot)
+{
+    bool snapshot = keep_snapshot && prepare_surface_snapshot(surface, 2);
+    const size_t row_bytes = (size_t)surface.width * 2;
+    if (snapshot && !surface.snapshot_valid)
+        for (uint32_t row = 0; row < surface.height; row++)
+            std::memcpy(surface.source_snapshot.data() + row * row_bytes,
+                        surface.memory + (size_t)row * surface.pitch, row_bytes);
+    for (uint32_t row = coverage.written_region.top; row < coverage.written_region.bottom; row++) {
+        const uint32_t *source = (const uint32_t *)((const uint8_t *)mapped.data + (size_t)row * mapped.row_pitch);
+        uint16_t *destination = (uint16_t *)(surface.memory + (size_t)row * surface.pitch);
+        uint16_t *cached = snapshot ? (uint16_t *)(surface.source_snapshot.data() + row * row_bytes) : nullptr;
+        for_each_written_span(coverage, row, [&](uint32_t first, uint32_t end) {
+            for (uint32_t x = first; x < end; x++) {
+                destination[x] = pack_rgb565(source[x]);
+                if (cached) cached[x] = destination[x];
+            }
+            gpu_timing.color_publish_bytes += (uint64_t)(end - first) * 2;
+        });
+    }
+    surface.snapshot_valid = snapshot;
+}
+
 /* Guest RAM's pixels (`box` of them, or all) into a colour target. */
 static void upload_surface(Surface &surface, const gfx::Box *box, const void *data, UINT row_pitch)
 {
@@ -2887,6 +2924,33 @@ static void refresh_surface(Surface &surface)
      * went lazy. Keep the GPU copy; the surface is published at the next real
      * fence, and the texture path samples the GPU view while it is dirty. */
     if (surface.dirty) { surface.needs_refresh = false; return; }
+    if (surface.bytes == 2) {
+        /* The snapshot is in the guest's format, so that what is compared
+         * with guest RAM is the same bytes. */
+        if (surface_memory_matches(surface, 2)) {
+            surface.needs_refresh = false;
+            gpu_timing.color_refresh_reused++;
+            return;
+        }
+        std::vector<uint32_t> pixels((size_t)surface.width * surface.height);
+        for (uint32_t row = 0; row < surface.height; row++) {
+            const uint16_t *source = (const uint16_t *)(surface.memory + (size_t)row * surface.pitch);
+            for (uint32_t x = 0; x < surface.width; x++) {
+                uint32_t r = (source[x] >> 11) & 31u, g = (source[x] >> 5) & 63u, b = source[x] & 31u;
+                pixels[(size_t)row * surface.width + x] = 0xFF000000u |
+                    (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | (b << 3) | (b >> 2);
+            }
+        }
+        upload_surface(surface, nullptr, pixels.data(), surface.width * 4);
+        surface.clear_value_valid = false;
+        surface.alias_copy_serial = 0;
+        surface.needs_refresh = false;
+        surface.snapshot_valid = false;
+        gpu_timing.color_refresh_bytes += (uint64_t)surface.width * surface.height * 4;
+        gpu_timing.color_refresh_full_bytes += (uint64_t)surface.width * surface.height * 4;
+        gpu_timing.color_refreshed++;
+        return;
+    }
     if (surface.snapshot_valid && !surface.dirty) {
         size_t row_bytes = (size_t)surface.width * 4;
         gfx::Box changed = {surface.width, surface.height, 0, 0, 0, 1};
@@ -2993,11 +3057,18 @@ static bool create_color_textures(Surface &surface, const gfx::SubresourceData *
            target_made("color", "create upload", surface.upload, description);
 }
 
+static bool matches_color_target(const Surface &surface, const Nv2aGpuDraw &state, TargetExtent extent)
+{
+    return surface.memory == state.color && surface.width == extent.width &&
+        surface.height == extent.height && surface.pitch == state.pitch &&
+        surface.bytes == state.bytes_per_pixel;
+}
+
 static Surface *get_surface(const Nv2aGpuDraw &state, bool preserve = true, TargetExtent extent = {})
 {
     if (!extent.width) extent = {state.width, state.height};
     for (auto &surface : surfaces)
-        if (surface.memory == state.color && surface.width == extent.width && surface.height == extent.height && surface.pitch == state.pitch) {
+        if (matches_color_target(surface, state, extent)) {
             surface.last_used = ++surface_use_serial;
             surface.used_frame = surface_frame_serial;
             if (preserve) refresh_surface(surface);
@@ -3006,12 +3077,13 @@ static Surface *get_surface(const Nv2aGpuDraw &state, bool preserve = true, Targ
         }
     Surface surface = {};
     surface.memory = state.color; surface.width = extent.width; surface.height = extent.height; surface.pitch = state.pitch;
+    surface.bytes = state.bytes_per_pixel;
     texture_size(extent.width, extent.height, true, surface.texture_width, surface.texture_height);
     surface.last_used = ++surface_use_serial;
     surface.used_frame = surface_frame_serial;
     bool scaled = is_scaled(surface);
     gfx::SubresourceData data = {state.color, state.pitch, 0};
-    if (!create_color_textures(surface, preserve ? &data : nullptr) || !create_ms_color(surface)) return nullptr;
+    if (!create_color_textures(surface, preserve && surface.bytes == 4 ? &data : nullptr) || !create_ms_color(surface)) return nullptr;
     gfx::TextureDesc description;
     description.width = extent.width; description.height = extent.height;
     description.format = gfx::Format::BGRA8;
@@ -3020,7 +3092,7 @@ static Surface *get_surface(const Nv2aGpuDraw &state, bool preserve = true, Targ
     surfaces.push_back(std::move(surface));
     gpu_timing.color_created++;
     Surface &created = surfaces.back();
-    if (preserve && scaled) {
+    if (preserve && (scaled || created.bytes == 2)) {
         created.needs_refresh = true;
         refresh_surface(created);
     }
@@ -3389,12 +3461,256 @@ extern "C" void nv2a_gpu_set_wide_factor(float factor)
     pending_wide_factor.store(factor >= 1.0f && factor <= 4.0f ? factor : 1.0f);
 }
 
+/* A title that widens its own field of view for the wide targets (Serious
+ * Sam's engine culls to its view, so a view widened only here would leave the
+ * new edges empty) draws its 3D already squeezed into 4:3: stretching it
+ * across the target is then the whole of Hor+, and its projection must not be
+ * divided again. 2D draws are still squeezed back. Any thread. */
+static std::atomic<bool> wide_title_fov{false};
+
+extern "C" void nv2a_gpu_set_wide_title_fov(int on)
+{
+    wide_title_fov.store(on != 0);
+}
+
+/* Consecutive flips without a 3D draw on the screen: loading screens, menus,
+ * briefings and movies, as opposed to play. Any thread (a racy read is fine). */
+extern "C" int nv2a_gpu_frames_without_3d(void)
+{
+    return (int)frames_without_3d;
+}
+
 static void readback_failed(const char *kind, HRESULT result, const char *operation = "map")
 {
     std::fprintf(stderr, "[GPU] readback failed: %s %s 0x%08X%s\n",
                  kind, operation, (unsigned)result, gpu && gpu->lost() ? "; device removed" : "");
     std::fflush(stderr);
     std::_Exit(EXIT_FAILURE);
+}
+
+/* Visible pixels (NV097 ZPASS), counted draw by draw: the reports a title
+ * reads to decide whether a lens flare or a model shows. */
+struct ZpassSegment {
+    uint32_t counter = 0;      /* gfx occlusion counter; 0: none to be had, or its draw was left out */
+    double pixels_per_sample = 1.0;
+    double pixels = 0;
+    bool ready = false;
+    bool view_space = false;   /* counted a 3D draw: a model's bounding-box test */
+    ZpassSegment() = default;
+    ZpassSegment(const ZpassSegment &) = delete;
+    ZpassSegment &operator=(const ZpassSegment &) = delete;
+    ~ZpassSegment() { if (counter && gctx) gctx->occlusion_free(counter); }
+};
+static bool zpass_enabled;
+static std::vector<std::shared_ptr<ZpassSegment>> zpass_segments;
+static double zpass_total;
+struct ZpassReport {
+    std::vector<std::shared_ptr<ZpassSegment>> segments;
+    double total;
+    void *context;
+    Nv2aGpuZpassCompletion complete;
+    double queued_ms;
+    uintptr_t key;
+};
+/* Fences wait for earlier reports (pb_flush_ordering), so a query that never
+ * completes would stall the title's BlockOnTime for good. Past this, an
+ * unfinished segment counts as a whole 640x480 screen visible -- the fixed
+ * answer the runtime gave before real counts -- and that is logged. */
+static const double zpass_timeout_ms = 250;
+static const double zpass_timeout_pixels = 640.0 * 480.0;
+/* A title reads last frame's test and spins until it has it: Serious Sam
+ * once per lens flare. The console's GPU always had it by then; a host GPU
+ * rendering at several times the resolution can be frames behind, and each
+ * wait was a stutter in torch-lit rooms. A keyed report still unfinished
+ * after this is answered with its key's last real count (one more frame of
+ * latency) and moves to zpass_late, whose counts keep that answer current.
+ * Every fence release drains the reports, several times a frame, so the
+ * wait is kept short: at 2 ms a frame-limited host GPU (idle, clocked
+ * down) used the whole wait at each drain and Tomb of Ramses fell from
+ * 120 to 64 fps. RECOMP_ZPASS_WAIT_MS sets it; 0 always waits. */
+static double zpass_wait_ms()
+{
+    static const double wait = [] {
+        const char *value = std::getenv("RECOMP_ZPASS_WAIT_MS");
+        return value && *value ? std::atof(value) : 0.25;
+    }();
+    return wait;
+}
+static double zpass_now_ms()
+{
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER now;
+    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000.0 / (double)frequency.QuadPart;
+}
+extern "C" FILE *g_nv2a_capture_out;
+static std::deque<ZpassReport> zpass_reports;
+static std::deque<ZpassReport> zpass_late;
+static std::unordered_map<uintptr_t, uint32_t> zpass_last;
+static bool zpass_needs_flush;
+
+extern "C" void nv2a_gpu_zpass_enable(int enabled)
+{
+    zpass_enabled = enabled != 0;
+}
+
+extern "C" void nv2a_gpu_zpass_reset(void)
+{
+    zpass_segments.clear();
+    zpass_total = 0;
+}
+
+/* Around the draw being counted. `left_out`: it was not drawn (its shader or
+ * pipeline is still being made), so what it would have shown is not known. */
+static std::shared_ptr<ZpassSegment> zpass_begin_draw(double pixels_per_sample, bool view_space)
+{
+    if (!zpass_enabled) return nullptr;
+    auto segment = std::make_shared<ZpassSegment>();
+    segment->pixels_per_sample = pixels_per_sample;
+    segment->view_space = view_space;
+    segment->counter = gctx->occlusion_begin();
+    if (!segment->counter) {
+        static bool shown;
+        if (!shown) std::fprintf(stderr, "[GPU] no occlusion queries: visibility tests answer visible\n");
+        shown = true;
+        segment->pixels = zpass_timeout_pixels;
+        segment->ready = true;
+    }
+    return segment;
+}
+
+static void zpass_end_draw(std::shared_ptr<ZpassSegment> segment)
+{
+    if (!segment) return;
+    if (segment->counter) gctx->occlusion_end(segment->counter);
+    zpass_segments.push_back(std::move(segment));
+}
+
+/* A model whose test could not be drawn is shown: drawing a hidden one costs
+ * a little, hiding a visible one is wrong. A lens flare waits. */
+static double zpass_unknown_pixels(bool view_space) { return view_space ? 1.0 : 0.0; }
+
+static void zpass_skip_draw(bool view_space)
+{
+    if (!zpass_enabled) return;
+    auto segment = std::make_shared<ZpassSegment>();
+    segment->view_space = view_space;
+    segment->pixels = zpass_unknown_pixels(view_space);
+    segment->ready = true;
+    zpass_segments.push_back(std::move(segment));
+}
+
+static uint32_t zpass_count(double total)
+{
+    if (total >= 4294967295.0) return UINT32_MAX;
+    return total > 0 && total < 1 ? 1 : (uint32_t)(total + 0.5);
+}
+
+extern "C" void nv2a_gpu_zpass_queue_report_keyed(void *opaque, Nv2aGpuZpassCompletion complete, uintptr_t key)
+{
+    if (zpass_segments.empty() && zpass_reports.empty()) { complete(opaque, zpass_count(zpass_total)); return; }
+    zpass_reports.push_back({zpass_segments, zpass_total, opaque, complete, zpass_now_ms(), key});
+    zpass_needs_flush = true;
+}
+
+extern "C" void nv2a_gpu_zpass_queue_report(void *opaque, Nv2aGpuZpassCompletion complete)
+{
+    nv2a_gpu_zpass_queue_report_keyed(opaque, complete, 0);
+}
+
+/* Reads a report's segments that have finished. False while one is still
+ * running; then a nonnegative `timeout_ms` past its queueing gives it up as a
+ * whole screen visible. */
+static bool zpass_collect(ZpassReport &report, double *total, double timeout_ms)
+{
+    *total = report.total;
+    for (auto &segment : report.segments) {
+        if (!segment->ready) {
+            uint64_t samples = 0;
+            if (!gctx->occlusion_result(segment->counter, samples)) {
+                if (timeout_ms < 0 || zpass_now_ms() - report.queued_ms < timeout_ms) return false;
+                static std::atomic<unsigned> timeouts{0};
+                if (timeouts.fetch_add(1) < 5)
+                    std::fprintf(stderr, "[GPU] occlusion query unfinished after %.0f ms; "
+                                 "reporting it visible so fences can retire\n", timeout_ms);
+                segment->pixels = zpass_timeout_pixels;
+            } else if (samples == gfx::Context::kOcclusionUnknown) {
+                segment->pixels = zpass_unknown_pixels(segment->view_space);
+            } else {
+                segment->pixels = (double)samples * segment->pixels_per_sample;
+            }
+            segment->ready = true;
+        }
+        *total += segment->pixels;
+    }
+    return true;
+}
+
+extern "C" int nv2a_gpu_zpass_poll(void)
+{
+    if (zpass_needs_flush) { gctx->flush(); zpass_needs_flush = false; }
+    double total;
+    while (!zpass_late.empty() && zpass_collect(zpass_late.front(), &total, -1)) {
+        zpass_last[zpass_late.front().key] = zpass_count(total);
+        zpass_late.pop_front();
+    }
+    while (!zpass_reports.empty()) {
+        auto &report = zpass_reports.front();
+        if (!zpass_collect(report, &total, zpass_timeout_ms)) {
+            auto last = report.key ? zpass_last.find(report.key) : zpass_last.end();
+            double wait = zpass_wait_ms();
+            if (last == zpass_last.end() || wait <= 0 || zpass_now_ms() - report.queued_ms < wait) return 1;
+            uint32_t pixels = last->second;
+            /* A model's test answered from its slot's last count can inherit
+             * "hidden" from whatever used the slot before, and the title then
+             * skips drawing it (a werebull and a biomech stayed invisible).
+             * Drawing an occluded model costs a little GPU time; hiding one
+             * the console would show is wrong, so a late 3D test is never 0.
+             * Lens flares (2D tests) keep the last count: they must not shine
+             * through walls. */
+            for (auto &segment : report.segments)
+                if (segment->view_space && !pixels) pixels = 1;
+            if (g_nv2a_capture_out)
+                std::fprintf(g_nv2a_capture_out, "[ZPASS] late: slot's last count %u, answering %u\n",
+                             last->second, pixels);
+            auto complete = report.complete;
+            void *opaque = report.context;
+            zpass_late.push_back(std::move(report));
+            zpass_reports.pop_front();
+            complete(opaque, pixels);
+            continue;
+        }
+        if (report.key) zpass_last[report.key] = zpass_count(total);
+        auto complete = report.complete;
+        void *opaque = report.context;
+        zpass_reports.pop_front();
+        complete(opaque, zpass_count(total));
+    }
+    /* Compact completed counter segments; queued reports own independent refs. */
+    for (auto it = zpass_segments.begin(); it != zpass_segments.end();) {
+        if ((*it)->ready) { zpass_total += (*it)->pixels; it = zpass_segments.erase(it); }
+        else ++it;
+    }
+    return 0;
+}
+
+extern "C" void nv2a_gpu_zpass_drain(void)
+{
+    while (nv2a_gpu_zpass_poll()) {
+        xbox_Nv2aAcknowledgeHandshakes();
+        SwitchToThread();
+    }
+}
+
+extern "C" uint32_t nv2a_gpu_zpass_result(void)
+{
+    uint32_t result = 0;
+    nv2a_gpu_zpass_queue_report(&result, [](void *opaque, uint32_t pixels) {
+        *static_cast<uint32_t *>(opaque) = pixels;
+    });
+    nv2a_gpu_zpass_drain();
+    return result;
 }
 
 static void mark_target_aliases(const void *owner, const uint8_t *memory, size_t bytes)
@@ -3619,7 +3935,7 @@ static void gpu_sync_impl(bool publish, const void *only = nullptr, size_t only_
         }
         return;
     }
-    for (auto &surface : surfaces) abandoned_surface(surface, 4);
+    for (auto &surface : surfaces) abandoned_surface(surface, surface.bytes);
     for (auto &surface : depth_surfaces) abandoned_surface(surface, surface.format == 1 ? 2 : 4);
     {
         /* Diagnostic (the menu that came back white after a heat haze change):
@@ -3702,8 +4018,8 @@ static void gpu_sync_impl(bool publish, const void *only = nullptr, size_t only_
         if (surface.clear_value_valid) {
             GpuTimer publish_timer(gpu_timing.sync_publish);
             GpuTimer color_timer(gpu_timing.color_publish);
-            publish_known_clear(surface, 4);
-            gpu_timing.color_publish_bytes += (uint64_t)surface.width * surface.height * 4;
+            publish_known_clear(surface, surface.bytes);
+            gpu_timing.color_publish_bytes += (uint64_t)surface.width * surface.height * surface.bytes;
             gpu_timing.color_clear_publications++;
             continue;
         }
@@ -3715,7 +4031,11 @@ static void gpu_sync_impl(bool publish, const void *only = nullptr, size_t only_
         }
         if (!read) readback_failed("color", E_FAIL);
         gpu_timing.color_readbacks++;
-        {
+        if (surface.bytes == 2) {
+            GpuTimer publish_timer(gpu_timing.sync_publish);
+            GpuTimer color_timer(gpu_timing.color_publish);
+            publish_rgb565(surface, mapped, surface, true);
+        } else {
             GpuTimer publish_timer(gpu_timing.sync_publish);
             GpuTimer color_timer(gpu_timing.color_publish);
             bool snapshot = prepare_surface_snapshot(surface, 4);
@@ -3983,6 +4303,13 @@ static void publish_staged_color(Surface &surface, gfx::Texture *staging,
     if (!gctx->map(staging, gfx::MapMode::Read, mapped)) return;
     GpuTimer publish_timer(gpu_timing.sync_publish);
     GpuTimer color_timer(gpu_timing.color_publish);
+    if (surface.bytes == 2) {
+        publish_rgb565(surface, mapped, coverage, present_snapshot());
+        gctx->unmap(staging);
+        mark_target_aliases(&surface, surface.memory, (size_t)surface.pitch * surface.height);
+        if (current) surface.dirty = false;
+        return;
+    }
     bool snapshot = present_snapshot() && prepare_surface_snapshot(surface, 4);
     bool initialize_snapshot = snapshot && !surface.snapshot_valid;
     const auto &region = coverage.written_region;
@@ -4829,12 +5156,6 @@ extern "C" void nv2a_gpu_invalidate(void)
     depth_surfaces.clear();
 }
 
-static bool matches_color_target(const Surface &surface, const Nv2aGpuDraw &state, TargetExtent extent)
-{
-    return surface.memory == state.color && surface.width == extent.width &&
-        surface.height == extent.height && surface.pitch == state.pitch;
-}
-
 static bool matches_depth_target(const DepthSurface &surface, const Nv2aGpuDraw &state, TargetExtent extent)
 {
     UINT texture_width, texture_height;
@@ -4865,7 +5186,7 @@ static TargetExtent reusable_target_extent(const Nv2aGpuDraw &state)
     };
     if (state.color) {
         for (const auto &surface : surfaces)
-            if (surface.memory == state.color && surface.pitch == state.pitch)
+            if (surface.memory == state.color && surface.pitch == state.pitch && surface.bytes == state.bytes_per_pixel)
                 consider(surface.width, surface.height);
     } else if (needs_depth) {
         for (const auto &surface : depth_surfaces)
@@ -5021,10 +5342,12 @@ extern "C" int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t
     uint32_t depth_bytes = state->depth_format == 1 ? 2u : 4u;
     auto cpu_path = []() { gpu_timing.clear_fallbacks++; return 0; };
     if ((flags & ~0xF3u) || !state->width || !state->height || state->width > 4096 || state->height > 4096 ||
-        state->clip_x || state->clip_y || state->clip_width != state->width || state->clip_height != state->height)
+        state->clip_x > state->width || state->clip_y > state->height ||
+        state->clip_width > state->width - state->clip_x || state->clip_height > state->height - state->clip_y)
         return cpu_path();
-    if (clear_color && ((flags & 0xF0u) != 0xF0u || !state->color || state->bytes_per_pixel != 4 ||
-        state->pitch < state->width * 4)) return cpu_path();
+    if (clear_color && ((flags & 0xF0u) != 0xF0u || !state->color ||
+        (state->bytes_per_pixel != 4 && state->bytes_per_pixel != 2) ||
+        state->pitch < state->width * state->bytes_per_pixel)) return cpu_path();
     if ((flags & 3u) && (!state->depth || (state->depth_format != 1 && state->depth_format != 2) ||
         (state->control0 & 0x1000u) || state->depth_pitch < state->width * depth_bytes)) return cpu_path();
     // Arbitrary Z24 integers need a bit-exact CPU clear, not a floating-point clear value.
@@ -5043,7 +5366,8 @@ extern "C" int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t
     targets.stencil_enable = clear_stencil;
     if (!targets.depth_enable) targets.depth = nullptr;
     TargetExtent extent = reusable_target_extent(targets);
-    bool partial = extent.width != state->width || extent.height != state->height;
+    bool partial = extent.width != state->width || extent.height != state->height ||
+        state->clip_x || state->clip_y || state->clip_width != state->width || state->clip_height != state->height;
     prepare_target_cache(targets, extent);
     Surface *surface = clear_color ? get_surface(targets, partial, extent) : nullptr;
     if (clear_color && !surface) return -1;
@@ -5054,7 +5378,8 @@ extern "C" int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t
         const char *value = std::getenv("RECOMP_NV2A_KNOWN_CLEARS");
         return !value || std::strcmp(value, "0") != 0;
     }();
-    gfx::Box region = {0, 0, 0, state->width, state->height, 1};
+    gfx::Box region = {state->clip_x, state->clip_y, 0,
+                       state->clip_x + state->clip_width, state->clip_y + state->clip_height, 1};
     if (partial) {
         if (!clear_target_rectangle(*state, surface, depth, clear_depth, clear_stencil, color, depth_value)) return -1;
         gpu_timing.partial_target_clears++;
@@ -5090,7 +5415,10 @@ extern "C" int nv2a_gpu_clear(const Nv2aGpuDraw *state, uint32_t flags, uint32_t
     }
     if (surface) {
         mark_written_region(*surface, region);
-        if (known_clears && !partial) { surface->clear_value = color; surface->clear_value_valid = true; }
+        if (known_clears && !partial) {
+            surface->clear_value = surface->bytes == 2 ? pack_rgb565(color) : color;
+            surface->clear_value_valid = true;
+        }
     }
     if (depth) {
         bool known = known_clears && !partial && (depth->format == 1 ? clear_depth :
@@ -5937,14 +6265,17 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
     }();
     bool swizzled_view = swizzled_views ? (binding.format == 0x06 || binding.format == 0x07)
                                         : binding.format == 0x07;
-    bool surface_viewable = (binding.format == 0x12 || binding.format == 0x1E)
-                                ? binding.linear : swizzled_view;
-    uint32_t want_pitch = swizzled_view && swizzled_views ? binding.width * 4 : binding.pitch;
+    bool rgb565_view = binding.format == 0x05 || (binding.linear && binding.format == 0x11);
+    bool surface_viewable = rgb565_view || ((binding.format == 0x12 || binding.format == 0x1E)
+                                ? binding.linear : swizzled_view);
+    uint32_t want_bytes = rgb565_view ? 2u : 4u;
+    uint32_t want_pitch = !binding.linear && (rgb565_view || (swizzled_view && swizzled_views))
+                              ? binding.width * want_bytes : binding.pitch;
     if (levels == 1 && !binding.cube && !binding.depth && surface_viewable)
         for (auto &surface : surfaces) {
             gpu_timing.surface_scan_iters++;
             if (surface.memory == binding.source && surface.width == binding.width &&
-                surface.height == binding.height && surface.pitch == want_pitch) {
+                surface.height == binding.height && surface.pitch == want_pitch && surface.bytes == want_bytes) {
                 direct = &surface;
                 break;
             }
@@ -5957,7 +6288,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
         if (begin >= surface_end || end <= surface_begin) continue;
         if (&surface != direct && surface.dirty) {
             dirty_alias = true;
-            if (!direct || surface.memory != direct->memory || surface.pitch != direct->pitch)
+            if (!direct || surface.memory != direct->memory || surface.pitch != direct->pitch || surface.bytes != direct->bytes)
                 copyable_aliases = false;
             alias_serial = std::max(alias_serial, surface.content_serial);
         }
@@ -5976,7 +6307,7 @@ static gfx::Texture *get_texture(const Nv2aGpuTexture &binding, const Surface &d
             if (direct->alias_copy_serial != alias_serial) {
                 for (auto &surface : surfaces) {
                     if (&surface == direct || !surface.dirty || surface.memory != direct->memory ||
-                        surface.pitch != direct->pitch) continue;
+                        surface.pitch != direct->pitch || surface.bytes != direct->bytes) continue;
                     resolve_color(surface);
                     resolve_color(*direct);
                     if (direct->ms_texture) direct->ms_stale = true;
@@ -6689,12 +7020,15 @@ static bool clear_target_rectangle(const Nv2aGpuDraw &state, Surface *surface, D
     uint32_t guest_width = surface ? surface->width : depth->width, guest_height = surface ? surface->height : depth->height;
     uint32_t texture_width = surface ? surface->texture_width : depth->texture_width;
     uint32_t texture_height = surface ? surface->texture_height : depth->texture_height;
-    gfx::Rect clip = {0, 0, (int32_t)scale_edge((LONG)state.width, guest_width, texture_width),
-                      (int32_t)scale_edge((LONG)state.height, guest_height, texture_height)};
+    gfx::Rect clip = {(int32_t)scale_edge((LONG)state.clip_x, guest_width, texture_width),
+                      (int32_t)scale_edge((LONG)state.clip_y, guest_height, texture_height),
+                      (int32_t)scale_edge((LONG)(state.clip_x + state.clip_width), guest_width, texture_width),
+                      (int32_t)scale_edge((LONG)(state.clip_y + state.clip_height), guest_height, texture_height)};
     gfx::RasterDesc raster;
     raster.scissor = true;
     gctx->set_raster(raster);
-    gctx->set_viewport({0, 0, (float)clip.right, (float)clip.bottom, 0, 1});
+    gctx->set_viewport({0, 0, (float)scale_edge((LONG)state.width, guest_width, texture_width),
+                        (float)scale_edge((LONG)state.height, guest_height, texture_height), 0, 1});
     gctx->set_scissor(clip);
     gctx->draw(3, 0);
     return true;
@@ -8643,7 +8977,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     bool depth_only = state && !state->color && state->bytes_per_pixel == 2;
     if (!state || !vertices || !count || count > NV2A_GPU_MAX_VERTICES || (!state->color && !depth_only) ||
         !state->width || !state->height || state->width > 4096 || state->height > 4096 ||
-        (!depth_only && (state->pitch < state->width * 4 || state->bytes_per_pixel != 4)) ||
+        (!depth_only && (state->pitch < state->width * state->bytes_per_pixel ||
+                         (state->bytes_per_pixel != 4 && state->bytes_per_pixel != 2))) ||
         (state->combiners.control & 255u) > 8 || !initialize_pipeline()) return 0;
     uint32_t haze_stages = heat_haze_stages(*state);
     gfx::Texture *shadow_stage_limit = nullptr;   /* shadow_limit_map, for the stage in shadow_limited */
@@ -8669,7 +9004,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     if (haze_stages && heat_haze_mode() == 3) return 1;  /* handled: suppress refraction, not fire/smoke */
     if (dark_matter_overlay(*state)) return 1;
 
-    if (depth_only && !state->depth_enable && !state->stencil_enable) return 1;   /* nothing it can change */
+    if (depth_only && !state->depth_enable && !state->stencil_enable && !zpass_enabled) return 1;   /* nothing it can change */
     if (state->topology > NV2A_GPU_TOPOLOGY_POINTS) return reject("primitive topology");
     uint32_t primitive_width = state->topology == NV2A_GPU_TOPOLOGY_TRIANGLES ? 3u :
                                state->topology == NV2A_GPU_TOPOLOGY_LINES ? 2u : 1u;
@@ -8761,7 +9096,19 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             !nv_cpu_finite(vertices[vertex].position[2]) || !nv_cpu_finite(vertices[vertex].position[3])) return 0;
     /* Kept at every scale, so a change of scale knows which to leave alone. */
     if (state->depth && (state->depth_enable || state->stencil_enable)) {
-        if (depth_only) depth_only_targets.insert(state->depth);
+        /* A colour-masked visibility test reads the scene's own depth: it is
+         * no new shadow map. Taking that depth to the title's size made a
+         * second, conflicting copy and read the frame back twice. */
+        if (depth_only) {
+            bool scene_owned = std::any_of(depth_surfaces.begin(), depth_surfaces.end(),
+                [&](const DepthSurface &owner) {
+                    return owner.scene_owned && owner.memory == state->depth &&
+                           owner.width == state->width && owner.height == state->height &&
+                           owner.pitch == state->depth_pitch && owner.format == state->depth_format;
+                });
+            if (scene_owned) depth_only_targets.erase(state->depth);
+            else if (!zpass_enabled) depth_only_targets.insert(state->depth);
+        }
         else depth_only_targets.erase(state->depth);
     }
     TargetExtent extent = reusable_target_extent(*state);
@@ -8898,6 +9245,30 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     /* Widescreen (see wide_factor): a 3D draw widens its view, a 2D one is
      * squeezed back (viewport.w, in gs_main). */
     int projection = projection_register(*state);
+    /* A title that widens its own view (wide_title_fov) may still draw its 2D
+     * -- Serious Sam's HUD, text and loading screens -- through the transform,
+     * with an orthographic projection. That has no depth in its w row
+     * (c[projection + 3] is 0, 0, 0, 1), where any perspective view has; such
+     * a draw is 2D here. */
+    const bool title_fov = wide_title_fov.load(std::memory_order_relaxed);
+    bool ortho_from_view = false;
+    if (title_fov && projection >= 0 && projection + 3 < 192) {
+        const float *w_row = constants.vertex_constants[projection + 3];
+        if (std::fabs(w_row[0]) + std::fabs(w_row[1]) + std::fabs(w_row[2]) < 1e-6f) {
+            projection = -1;
+            /* Lens flares (additive: Serious Engine's RenderLensFlares blends
+             * ONE, ONE) are 2D sprites placed where the widened view projected
+             * a light: their place is already right on the wide target, only
+             * their shape needs squeezing. The HUD (ordinary alpha) is laid
+             * out for 4:3 and moves to the middle as a whole. */
+            ortho_from_view = (state->blend_enable && state->blend_destination == 1) ||
+                              !(state->color_mask & 0x10101u);
+        }
+    }
+    /* The occlusion test at each light (a small triangle drawn while ZPASS
+     * counts) must sample exactly where the game put it: moved, it tests
+     * the wrong depth and flares shine through walls. */
+    const bool visibility_test = projection < 0 && zpass_enabled && title_fov;
     if (projection >= 0 && surface && screen_shaped(surface->width, surface->height)) screen_3d_draws++;
     float widened = ((float)target_width / (float)guest_width) / ((float)target_height / (float)guest_height);
     /* Screen-width 3D draws a double-width target at half density across
@@ -8911,11 +9282,15 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     }
     bool squeeze_2d = false;
     if (widened > 1.001f) {
-        if (state->fixed_transform) scale_fixed_projection(constants.vertex_constants, 0, 1.0f / widened, constants.viewport);
+        if (title_fov && projection >= 0) {}   /* the title's own view is as wide */
+        else if (state->fixed_transform && !title_fov)
+            scale_fixed_projection(constants.vertex_constants, 0, 1.0f / widened, constants.viewport);
         else if (projection >= 0)
             for (int component = 0; component < 4; component++) constants.vertex_constants[projection][component] /= widened;
-        else if (!nv2a_pb_exec_batch_spans(constants.viewport[0])) {
-            constants.viewport[3] = 1.0f / widened;
+        else if (!visibility_test && !nv2a_pb_exec_batch_spans(constants.viewport[0])) {
+            /* Positive squeezes about the screen's centre, negative about each
+             * primitive's own (gs_main). */
+            constants.viewport[3] = (ortho_from_view ? -1.0f : 1.0f) / widened;
             squeeze_2d = true;
         }
     }
@@ -9436,6 +9811,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     bool vertex_pending = false;
     VertexVariant *guest_vertex = state->vertex_program ? get_vertex_shader(*state, &vertex_pending, light_slot != 0) : nullptr;
     if (vertex_pending) {   /* its shader is compiling: drawn once it exists */
+        zpass_skip_draw(projection >= 0);
         track_late_draw(*state, true);
         return 1;
     }
@@ -9450,6 +9826,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     phase_timer.next_phase(gpu_timing.draw_submit);
     gfx::Texture *target = nullptr, *depth_target = nullptr;
     bind_draw_targets(surface, depth, target, depth_target);
+    if (depth && surface) depth->scene_owned = true;
     gfx::Texture *resources[12] = {}; gfx::Sampler *sampler_states[4];
     for (uint32_t stage = 0; stage < 4; stage++) {
         resources[state->textures[stage].depth ? stage + 8 : state->textures[stage].cube ? stage + 4 : stage] = views[stage].get();
@@ -9545,8 +9922,13 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         gctx->set_textures(12, 2, more);
     }
     gctx->set_stand_in(uncombined || see_fade ? nullptr : generic_pixel_shader.get());
+    const gfx::Texture *sampled = target ? target : depth_target;
+    auto visible = zpass_begin_draw(((double)guest_width * guest_height) /
+                                    ((double)target_width * target_height * (sampled ? sampled->desc().samples : 1)),
+                                    projection >= 0);
     if (state->indices) gctx->draw_indexed(state->index_count, 0, 0);
     else gctx->draw(count, 0);
+    zpass_end_draw(std::move(visible));
     track_late_draw(*state, gctx->left_out());
     if (near_drawn) {
         gfx::Upload memory = gctx->upload(gfx::UploadKind::Constants, sizeof constants, 256);

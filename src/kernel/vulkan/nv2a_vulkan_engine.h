@@ -128,7 +128,7 @@ public:
     /* For GPU timers: the queue's timestamp bits (0: none), and whether
      * pipeline statistics and resetting queries from the CPU are on. */
     uint32_t timestamp_bits = 0;
-    bool pipeline_statistics = false, host_query_reset = false;
+    bool pipeline_statistics = false, host_query_reset = false, occlusion_precise = false;
     std::string device_name;
     bool lost = false;
     /* What the instance and the device were made with. */

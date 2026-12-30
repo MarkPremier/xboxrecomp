@@ -820,6 +820,8 @@ bool Engine::CreateDevice()
     on.shaderClipDistance = have.shaderClipDistance;
     on.pipelineStatisticsQuery = have.pipelineStatisticsQuery;   /* the GPU profiler's (RECOMP_GPU_PROFILE) */
     pipeline_statistics = have.pipelineStatisticsQuery;
+    on.occlusionQueryPrecise = have.occlusionQueryPrecise;   /* a count, not just "some" (Context::occlusion_begin) */
+    occlusion_precise = have.occlusionQueryPrecise;
     /* Off: points a geometry shader emits are then 1 pixel without it writing PointSize. */
     on.fragmentStoresAndAtomics = have.fragmentStoresAndAtomics;
     on.imageCubeArray = have.imageCubeArray;

@@ -77,7 +77,7 @@ class FpuReverseFormTest(unittest.TestCase):
 
     def test_fptan_pushes_the_implicit_one(self):
         """FPTAN leaves tan(x) and then 1.0 on the stack."""
-        self.assertIn("fp_push(1.0);", _lift("fptan", "", [])[0])
+        self.assertIn("fp_push(isnan(_a) ? _a : 1.0);", _lift("fptan", "", [])[0])
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@
  * geometry b0 as root constant buffers, the pixel shader's t0-t15 and s0-s3
  * as tables; compute has b0-b1 and u0 at the root. */
 #include "nv2a_gfx_d3d12.h"
+#include "nv2a_gfx_occlusion.h"
 #include "nv2a_gfx_pipelines.h"
 #include "d3d12/nv2a_d3d12_engine.h"
 #include <psapi.h>
@@ -489,7 +490,10 @@ public:
     {
         if (prepare_draw()) {
             start_timer();
+            uint32_t slot;
+            bool counted = start_occlusion(slot);
             engine_.list()->DrawInstanced(vertices, 1, first, 0);
+            if (counted) stop_occlusion(slot);
         }
     }
 
@@ -497,7 +501,10 @@ public:
     {
         if (prepare_draw()) {
             start_timer();
+            uint32_t slot;
+            bool counted = start_occlusion(slot);
             engine_.list()->DrawIndexedInstanced(indices, 1, first, base_vertex, 0);
+            if (counted) stop_occlusion(slot);
         }
     }
 
@@ -817,7 +824,80 @@ public:
         free_timers_.push_back(id);
     }
 
+    uint32_t occlusion_begin() override
+    {
+        occlusion_retired_.collect(engine_.completed(), [&](uint32_t id) { release_occlusion(id); });
+        return occlusion_ready() ? occlusion_slots_.arm() : 0;
+    }
+
+    void occlusion_end(uint32_t id) override { occlusion_slots_.end(id); }
+
+    bool occlusion_result(uint32_t id, uint64_t &samples) override
+    {
+        samples = kOcclusionUnknown;
+        switch (occlusion_slots_.answer(id, engine_.completed())) {
+        case OcclusionSlots::Answer::Waiting: return false;
+        case OcclusionSlots::Answer::Unknown: return true;
+        default: return read_occlusion(id - 1, samples);
+        }
+    }
+
+    void occlusion_free(uint32_t id) override
+    {
+        uint64_t serial;
+        if (occlusion_slots_.counted(id, serial) && engine_.completed() < serial) occlusion_retired_.push(id, serial);
+        else release_occlusion(id);
+    }
+
     /* ---- the backend's own ---- */
+
+    bool start_occlusion(uint32_t &slot)
+    {
+        if (!occlusion_slots_.take(slot)) return false;
+        engine_.list()->BeginQuery(occlusion_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, slot);
+        return true;
+    }
+
+    void stop_occlusion(uint32_t slot)
+    {
+        ID3D12GraphicsCommandList *list = engine_.list();
+        list->EndQuery(occlusion_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, slot);
+        list->ResolveQueryData(occlusion_heap_.Get(), D3D12_QUERY_TYPE_OCCLUSION, slot, 1, occlusion_readback_.Get(),
+                               (UINT64)slot * 8);
+        occlusion_slots_.recorded(slot, engine_.pending());
+    }
+
+    bool read_occlusion(uint32_t slot, uint64_t &samples)
+    {
+        std::memcpy(&samples, occlusion_bytes_ + (size_t)slot * 8, 8);
+        return true;
+    }
+
+    void release_occlusion(uint32_t id) { occlusion_slots_.release(id); }
+
+    bool occlusion_ready()
+    {
+        if (occlusion_bytes_) return true;
+        if (occlusion_failed_) return false;
+        occlusion_failed_ = true;
+        ID3D12Device *device = engine_.device();
+        D3D12_QUERY_HEAP_DESC heap = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, OcclusionSlots::kSlots, 0};
+        if (FAILED(device->CreateQueryHeap(&heap, IID_PPV_ARGS(&occlusion_heap_)))) return false;
+        D3D12_HEAP_PROPERTIES properties = {D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC desc = {};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = (UINT64)OcclusionSlots::kSlots * 8;
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        void *mapped = nullptr;
+        if (FAILED(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   nullptr, IID_PPV_ARGS(&occlusion_readback_))) ||
+                FAILED(occlusion_readback_->Map(0, nullptr, &mapped)))
+            return false;
+        occlusion_bytes_ = (const uint8_t *)mapped;
+        return true;
+    }
 
     /* The timers armed since the last draw, started for the draw about to be
      * recorded: one set of queries, however many timers (Vulkan allows one
@@ -1010,6 +1090,12 @@ private:
     std::vector<Query> queries_;
     std::vector<uint32_t> free_timers_, free_queries_, armed_;
     bool timers_failed_ = false;
+    ComPtr<ID3D12QueryHeap> occlusion_heap_;
+    ComPtr<ID3D12Resource> occlusion_readback_;
+    const uint8_t *occlusion_bytes_ = nullptr;
+    OcclusionSlots occlusion_slots_;
+    OcclusionRetired occlusion_retired_;
+    bool occlusion_failed_ = false;
 
     static void new_list(void *self)
     {

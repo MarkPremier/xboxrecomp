@@ -216,6 +216,7 @@ static const CompareField SURFACE_FIELDS[] = {
 };
 static const CompareField CLEAR_FIELDS[] = {
     FH(clear_color), FH(depth_clear), FH(clear_rect_x), FH(clear_rect_w), FH(clear_rect_y), FH(clear_rect_h),
+    FH(clear_rect_valid),
 };
 static const CompareField DRAW_FIELDS[] = {
     FH(window_clip_type), FH(window_clip_horizontal), FH(window_clip_vertical),

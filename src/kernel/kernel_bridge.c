@@ -517,6 +517,10 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     struct bridge_thread_start *s = (struct bridge_thread_start *)param;
     recomp_func_t fn = s->fn;
     uint32_t ctx1 = s->ctx1, ctx2 = s->ctx2;
+    ULONG guarantee = 64 * 1024;
+
+    /* Room for a crash handler to report a native stack overflow. */
+    SetThreadStackGuarantee(&guarantee);
 
     /* Own register set (RECOMP_TLS), own simulated stack -- and own TIB.
      *
@@ -1754,17 +1758,25 @@ static void bridge_NtWaitForSingleObjectEx(void)
     uint32_t alertable   = STACK_ARG(2);
     uint32_t timeout_ptr = STACK_ARG(3);
 
-    static int logged = 0;
-    if (logged++ < 20) {
+    static LONG logged = 0;
+    int trace = InterlockedIncrement(&logged) <= 20;
+    uint32_t caller = g_xbox_kernel_caller;
+    uint32_t token = STACK_ARG(0);
+    if (trace) {
         fprintf(stderr, "  [KERNEL] NtWaitForSingleObjectEx: token=0x%08X "
-                "handle=%p timeout=%s\n",
-                STACK_ARG(0), handle, timeout_ptr ? "finite" : "INFINITE");
+                "handle=%p timeout=%s caller=%08X esp=%08X\n",
+                token, handle, timeout_ptr ? "finite" : "INFINITE", caller, g_esp);
         fflush(stderr);
     }
 
     g_eax = (uint32_t)xbox_NtWaitForSingleObjectEx(
         handle, (KPROCESSOR_MODE)wait_mode, (BOOLEAN)alertable,
         XBOX_TO_NATIVE(timeout_ptr));
+    if (trace) {
+        fprintf(stderr, "  [KERNEL] NtWaitForSingleObjectEx returned: token=%08X "
+                "caller=%08X status=%08X\n", token, caller, g_eax);
+        fflush(stderr);
+    }
 }
 
 /* ── MmQueryAddressProtect (ordinal 179) ─────────────────── */
@@ -4592,6 +4604,16 @@ static void bridge_RtlRaiseException(void)
     if (raise_count <= 10) {
         fprintf(stderr, "  [KERNEL] RtlRaiseException: record=0x%08X code=0x%08X (#%d)\n",
                 record_ptr, code, raise_count);
+        if (code == 0xE06D7363u && getenv("RECOMP_EXCEPTION_TRACE")) {
+            uint32_t object = BRIDGE_MEM32(record_ptr + 24);
+            fprintf(stderr, "  [CXX] object=%08X info=%08X caller=%08X\n",
+                object, BRIDGE_MEM32(record_ptr + 28), g_xbox_kernel_caller);
+            if (object >= 0x10000 && object < XBOX_TOTAL_RAM - 1024) {
+                uint32_t text = BRIDGE_MEM32(object);
+                if (text >= 0x10000 && text < XBOX_TOTAL_RAM - 1024)
+                    fprintf(stderr, "  [CXX] text: %.1024s\n", (const char *)XBOX_TO_NATIVE(text));
+            }
+        }
         fflush(stderr);
     }
 
@@ -4607,6 +4629,79 @@ static void bridge_RtlRaiseException(void)
      */
     if (code >= 0xC0000090u && code <= 0xC0000096u) {
         _clearfp();
+    }
+
+    /* C++ throws (0xE06D7363) go through the SEH chain as on the console, so
+     * the title's catch blocks run. A handler that catches never returns here:
+     * __CxxFrameHandler unwinds through RtlUnwind above, runs the catch funclet
+     * and leaves through _JumpToContinuation, which the lifter turns into a
+     * native longjmp (recomp_eh_continue). Anything still here was not caught
+     * -- terminate() on the console -- and keeps the old log-and-return.
+     * RECOMP_EH_DISPATCH=0 restores that for every throw. */
+    if (code == 0xE06D7363u && record_ptr) {
+        static int dispatch = -1;
+        if (dispatch < 0) {
+            const char *v = getenv("RECOMP_EH_DISPATCH");
+            dispatch = !(v && v[0] == '0');
+        }
+        if (dispatch) {
+            uint32_t saved_esp = g_esp;
+            uint32_t reg = BRIDGE_MEM32(XBOX_FS_BASE), prev_reg = 0, context;
+            int guard;
+
+            g_esp -= 0x300;              /* CONTEXT the handlers may look at */
+            context = g_esp;
+            memset((uint8_t *)XBOX_TO_NATIVE(context), 0, 0x300);
+            g_eax = 1;                   /* ExceptionContinueSearch */
+
+            for (guard = 0; guard < XBOX_SEH_MAX_FRAMES; guard++) {
+                uint32_t handler, nested;
+                recomp_func_t fn;
+
+                if (reg == XBOX_SEH_END_OF_CHAIN || reg == 0)
+                    break;
+                if ((reg & 3u) || reg < XBOX_STACK_BASE || reg >= XBOX_STACK_TOP)
+                    break;
+                if (prev_reg && reg <= prev_reg)
+                    break;
+
+                handler = BRIDGE_MEM32(reg + 4);
+                fn = handler ? recomp_lookup(handler) : NULL;
+                if (!fn && handler) fn = recomp_lookup_manual(handler);
+                if (fn) {
+                    /* The dispatcher's own registration, as the kernel pushes
+                     * one around each handler: _UnwindNestedFrames relinks it
+                     * above the target frame and _JumpToContinuation pops it.
+                     * No handler, so RtlUnwind steps over it. */
+                    g_esp -= 8;
+                    nested = g_esp;
+                    BRIDGE_MEM32(nested)     = BRIDGE_MEM32(XBOX_FS_BASE);
+                    BRIDGE_MEM32(nested + 4) = 0;
+                    BRIDGE_MEM32(XBOX_FS_BASE) = nested;
+
+                    g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;       /* dispatcher ctx */
+                    g_esp -= 4; BRIDGE_MEM32(g_esp) = context;
+                    g_esp -= 4; BRIDGE_MEM32(g_esp) = reg;
+                    g_esp -= 4; BRIDGE_MEM32(g_esp) = record_ptr;
+                    g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;       /* return address */
+                    fn();
+                    g_esp += 16;                 /* cdecl: see RtlUnwind above */
+
+                    BRIDGE_MEM32(XBOX_FS_BASE) = BRIDGE_MEM32(nested);
+                    g_esp += 8;
+                    if (g_eax == 0)              /* ExceptionContinueExecution */
+                        break;
+                }
+                prev_reg = reg;
+                reg = BRIDGE_MEM32(reg);
+            }
+            g_esp = saved_esp;
+            if (g_eax != 0) {
+                fprintf(stderr, "  [EH] C++ exception 0x%08X not caught by the title\n",
+                        record_ptr);
+                fflush(stderr);
+            }
+        }
     }
 
     g_eax = 0;
@@ -5090,8 +5185,9 @@ static void bridge_KeAlertThread(void)
 /* ── KeWaitForMultipleObjects (ordinal 158, 8 args)
  *
  * KeWaitForSingleObject is routed; the multiple-object sibling was not. Like
- * NtWaitForMultipleObjectsEx, the Objects[] array in guest memory holds 32-bit
- * handle tokens, so each is resolved before the native wait sees it. */
+ * NtWaitForMultipleObjectsEx, the Objects[] array uses 32-bit values. Ke waits
+ * also accept guest dispatcher-object addresses: Serious Sam's multimedia
+ * worker waits on an event and a set of KTIMERs, not NT handle tokens. */
 #define BRIDGE_MAXIMUM_WAIT_OBJECTS 64
 
 static void bridge_KeWaitForMultipleObjects(void)
@@ -5102,6 +5198,7 @@ static void bridge_KeWaitForMultipleObjects(void)
     uint32_t alertable  = STACK_ARG(5);   /* 3=WaitReason, 4=WaitMode */
     uint32_t timeout_va = STACK_ARG(6);
     HANDLE handles[BRIDGE_MAXIMUM_WAIT_OBJECTS];
+    uint32_t guest_events[BRIDGE_MAXIMUM_WAIT_OBJECTS] = {0};
     uint32_t i;
 
     if (count == 0) {
@@ -5110,15 +5207,34 @@ static void bridge_KeWaitForMultipleObjects(void)
     }
     if (count > BRIDGE_MAXIMUM_WAIT_OBJECTS)
         count = BRIDGE_MAXIMUM_WAIT_OBJECTS;
-    for (i = 0; i < count; i++)
-        handles[i] = bridge_resolve_handle(
-            objects_va ? BRIDGE_MEM32(objects_va + i * 4) : 0);
+    for (i = 0; i < count; i++) {
+        uint32_t object = objects_va ? BRIDGE_MEM32(objects_va + i * 4) : 0;
+        int type;
+        handles[i] = ke_guest_event(object, &type);
+        if (handles[i]) {
+            if (BRIDGE_MEM32(object + 4))
+                SetEvent(handles[i]);
+            else {
+                ResetEvent(handles[i]);
+                if (BRIDGE_MEM32(object + 4)) SetEvent(handles[i]);
+            }
+            if (type == 1) guest_events[i] = object;
+        } else {
+            handles[i] = ke_shadow_lookup(object);
+            if (!handles[i]) handles[i] = bridge_resolve_handle(object);
+        }
+    }
 
     g_eax = (uint32_t)xbox_KeWaitForMultipleObjects(
         count, (PVOID *)handles, wait_type,
         STACK_ARG(3), (KPROCESSOR_MODE)STACK_ARG(4),
         (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_va),
         XBOX_TO_NATIVE(STACK_ARG(7)));
+    if (g_eax < count) {
+        for (i = 0; i < count; i++)
+            if (guest_events[i] && (wait_type == 0 || i == g_eax))
+                BRIDGE_MEM32(guest_events[i] + 4) = 0;
+    }
 }
 
 #undef BRIDGE_MAXIMUM_WAIT_OBJECTS
@@ -8048,10 +8164,14 @@ static void bridge_KeGetCurrentIrql(void)
     g_eax = 0;  /* PASSIVE_LEVEL */
 }
 
-/* --- KeGetCurrentThread (ordinal 104, 0 args = 0 bytes) --- */
+/* --- KeGetCurrentThread (ordinal 104, 0 args = 0 bytes) ---
+ * The calling thread's KTHREAD, which the console keeps at fs:[0x28]. Each
+ * thread's TIB points at its own record there (xbox_AllocThreadTib), whose
+ * +0x12C is the UniqueThread GetCurrentThreadId reads; returning 0 made every
+ * thread the same null thread to a title comparing the two. */
 static void bridge_KeGetCurrentThread(void)
 {
-    g_eax = 0;
+    g_eax = XBOX_FS_BASE ? BRIDGE_MEM32(XBOX_FS_BASE + 0x28) : 0;
 }
 
 /* --- KeSetDisableBoostThread (ordinal 144, 2 args = 8 bytes) --- */
@@ -10421,8 +10541,9 @@ void xbox_kernel_bridge_init(void)
      * Halo that hung main() in a file-enumeration loop before it reached any
      * initialisation.
      *
-     * Only entries still carrying the ordinal marker are touched, so scanning
-     * back over unrelated .rdata is harmless.
+     * The marker alone is insufficient: Serious Sam's XPP instructions end
+     * immediately before its import table. Only valid kernel ordinals may be
+     * rewritten, or this scan corrupts unrelated guest image bytes.
      */
     {
         const int LOOKBEHIND = 16;   /* entries, i.e. 64 bytes */
@@ -10437,7 +10558,9 @@ void xbox_kernel_bridge_init(void)
             uint32_t current = BRIDGE_MEM32(va);
             int slot;
 
-            if (!(current & 0x80000000)) {
+            if (!(current & 0x80000000) ||
+                !(current & 0x7FFFFFFF) ||
+                (current & 0x7FFFFFFF) > XBOX_KERNEL_THUNK_TABLE_SIZE) {
                 continue;            /* NULL separator or ordinary data */
             }
             slot = g_thunk_table_count + i;   /* park these above the main run */

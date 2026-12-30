@@ -38,6 +38,7 @@
 #include <nmmintrin.h>   /* _mm_crc32_u64 (geometry cache keys) */
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
 #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
+#include "nv2a_frame_pacing.h"
 /* The swizzle decoder the D3D8 layer already uses -- one implementation of
  * Morton order, not a second one that can disagree with it. */
 #include "../d3d/d3d8_swizzle.h"
@@ -74,10 +75,13 @@ static int pb_sync_light(void)
     return on;
 }
 
-static void pb_flush_ordering(void)
+static void pb_flush_ordering(int memory_release)
 {
 #if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+    if (memory_release) nv2a_gpu_zpass_drain();
     if (pb_sync_light()) { nv2a_gpu_wait(); return; }
+#else
+    (void)memory_release;
 #endif
     nv2a_pb_exec_flush();
 }
@@ -159,6 +163,11 @@ static int present_interval(void)
         xbox_SetPresentInterval(e ? atoi(e) : 0);
     }
     return s_present_interval;
+}
+
+int xbox_GetPresentInterval(void)
+{
+    return present_interval();
 }
 extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
 
@@ -514,7 +523,7 @@ static void semaphore_release(uint32_t value)
         goto failure;
     /* Retire the command's value, not a concurrently advanced CPU counter. */
     s_gpu.flush_semaphore++;
-    pb_flush_ordering();
+    pb_flush_ordering(1);
     *(volatile uint32_t *)destination = value;
     return;
 
@@ -525,15 +534,117 @@ failure:
     _Exit(EXIT_FAILURE);
 }
 
-/* ZPASS occlusion reports. The NV2A counts the pixels that pass the depth
- * test while SET_ZPASS_PIXEL_COUNT_ENABLE is on and GET_REPORT writes {u64
- * timestamp, u32 count, u32 done} at its 24-bit offset in the report DMA
- * object (xemu: pgraph_write_zpass_pixel_cnt_report). Nothing is counted or
- * written here. In this memory layout a title's report page can sit above
- * the 16 MB that offset reaches -- Turok Evolution's is at 0x01A89000 and its
- * reports say 0xA89000 -- so a write at the offset lands 16 MB too low, on
- * other data (DirectSound crashed in it). A title that spins on its reports
- * answers them itself (Turok: its sub_00194B40 override). */
+/* ZPASS occlusion report. The title writes a 64-bit stamp into the report
+ * buffer, rings GET_REPORT, then spins until the stamp changes; the GPU is
+ * meant to overwrite it with a fresh timestamp plus the number of pixels that
+ * passed the depth test. xemu answers exactly that way
+ * (pgraph_write_zpass_pixel_cnt_report: u64 timestamp, u32 result, u32 done).
+ * Count real depth/alpha-test survivors: reporting the whole surface visible
+ * makes Serious Sam's lens flares shine through occluding walls. */
+typedef struct ZpassCompletion {
+    uint8_t *destination;
+    uint64_t timestamp, cpu_count;
+} ZpassCompletion;
+
+/* The F11 capture's file while it is being written (see raster_batch):
+ * ZPASS clears, reports and their answers go to it in stream order. */
+FILE *g_nv2a_capture_out;
+
+/* The thread that runs the visibility commands, and the reports it has queued
+ * that are not yet in guest memory. */
+static volatile DWORD s_report_thread;
+static volatile LONG s_reports_due;
+
+static void complete_zpass(void *opaque, uint32_t gpu_count)
+{
+    ZpassCompletion *report = (ZpassCompletion *)opaque;
+    uint64_t count = report->cpu_count + gpu_count;
+    uint32_t result = count > UINT32_MAX ? UINT32_MAX : (uint32_t)count;
+    if (g_nv2a_capture_out)
+        fprintf(g_nv2a_capture_out, "[ZPASS] report %llu answered %u (cpu %llu)\n",
+                (unsigned long long)report->timestamp, result, (unsigned long long)report->cpu_count);
+    uint32_t done = 0;
+    memcpy(report->destination + 8, &result, 4);
+#ifdef _WIN32
+    MemoryBarrier();
+#else
+    __sync_synchronize();
+#endif
+    memcpy(report->destination, &report->timestamp, 8);
+#ifdef _WIN32
+    MemoryBarrier();
+#else
+    __sync_synchronize();
+#endif
+    memcpy(report->destination + 12, &done, 4);
+    InterlockedDecrement(&s_reports_due);
+    free(report);
+}
+
+/* Called even when PUT stops, so a guest polling its report can make progress.
+ * Pending reports also gate fence mirrors until their memory writes retire. */
+int nv2a_pb_exec_poll_reports(void)
+{
+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+    /* The renderer and its counts are one thread's: whichever runs the
+     * visibility commands. Any other only asks whether a report is due. */
+    if (s_report_thread && s_report_thread != GetCurrentThreadId())
+        return s_reports_due != 0;
+    return nv2a_gpu_zpass_poll();
+#else
+    return 0;
+#endif
+}
+
+static void report_zpass(uint32_t offset)
+{
+    uint32_t ramin_offset;
+    /* SET_CONTEXT_DMA_REPORT supplies an object handle, even when it is
+     * numerically small (Serious Sam uses 12). Resolve it through RAMHT just
+     * like a semaphore context; it is never a direct RAMIN byte offset. */
+    if (!ramht_instance(s_gpu.report_context, &ramin_offset))
+        goto failure;
+    volatile uint32_t *descriptor = xbox_Nv2aRegisterPointer(0x700000 + ramin_offset, 12);
+    if (!descriptor)
+        goto failure;
+    uint32_t flags = descriptor[0];
+    uint32_t limit = descriptor[1];
+    uint32_t frame = descriptor[2];
+    uint32_t dma_class = flags & 0xFFFu;
+    uint32_t target = flags & 0x30000u;
+    uint64_t address = (frame & 0xFFFFF000u) + (flags >> 20);
+    if ((dma_class != 0x03u && dma_class != 0x3Du) ||
+            (target != 0 && target != 0x20000u) || (offset & 3u) ||
+            (uint64_t)offset + 16 > (uint64_t)limit + 1)
+        goto failure;
+    uint8_t *destination = xbox_DmaPhysicalPointer(address + offset, 16);
+    if (!destination)
+        goto failure;
+    ZpassCompletion *completion = (ZpassCompletion *)malloc(sizeof *completion);
+    if (!completion) { fprintf(stderr, "[GPU] occlusion report allocation failed\n"); _Exit(EXIT_FAILURE); }
+    completion->destination = destination;
+    completion->timestamp = ++s_gpu.report_timestamp;
+    completion->cpu_count = s_gpu.zpass_cpu_count;
+    if (g_nv2a_capture_out)
+        fprintf(g_nv2a_capture_out, "[ZPASS] report %llu queued, slot %08X\n",
+                (unsigned long long)completion->timestamp, (uint32_t)(address + offset));
+    s_report_thread = GetCurrentThreadId();
+    InterlockedIncrement(&s_reports_due);
+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+    nv2a_gpu_zpass_queue_report_keyed(completion, complete_zpass, (uintptr_t)destination);
+#else
+    complete_zpass(completion, 0);
+#endif
+    return;
+
+failure:
+    {
+        static unsigned warned;
+        if (warned++ < 4)
+            fprintf(stderr, "[GPU] zpass report unresolved: handle 0x%08X offset 0x%08X\n",
+                    s_gpu.report_context, offset);
+    }
+}
 
 /* Every texture-stage register, as the title last set it.
  * Texturing is not implemented yet; knowing which formats and sizes a title
@@ -1169,6 +1280,39 @@ static uint32_t window_clip_scale(uint32_t packed, uint32_t scale)
  * animation. A deadline that advances by one period per flip (resynced after a
  * stall rather than caught up in a burst) restores a steady rate. Off by
  * default. */
+/* xbox_SetFrameLimit, RECOMP_FPS_CAP and RECOMP_VIDEO_FPS_CAP. */
+static int video_fps_limit(void)
+{
+    static int hz = -1;
+    if (hz < 0) {
+        const char *value = getenv("RECOMP_VIDEO_FPS_CAP");
+        hz = value ? atoi(value) : 0;
+        if (hz < 0 || hz > 1000) hz = 0;
+    }
+    return hz;
+}
+
+static volatile LONG s_frame_limit = -3; /* Unconfigured; preserve env policy. */
+
+void xbox_SetFrameLimit(int hz)
+{
+    if(hz != -2 && (hz < 0 || hz > 1000)) hz = 0;
+    InterlockedExchange(&s_frame_limit, hz);
+}
+
+int xbox_GetFrameLimit(void)
+{
+    LONG hz = InterlockedCompareExchange(&s_frame_limit, -3, -3);
+    if(hz == -3) {
+        const char *e = getenv("RECOMP_FPS_CAP");
+        hz = !e ? 0 : strcmp(e,"vblank") == 0 ? -2 : atoi(e);
+        if(hz != -2 && (hz < 0 || hz > 1000)) hz = 0;
+        InterlockedCompareExchange(&s_frame_limit, hz, -3);
+        hz = InterlockedCompareExchange(&s_frame_limit, -3, -3);
+    }
+    return (int)hz;
+}
+
 #ifdef _WIN32
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -1246,34 +1390,25 @@ static void flip_wait_vblank(HANDLE timer)
     }
 }
 
-static void flip_fps_cap(void)
+static void flip_fps_cap(int is_video)
 {
-    static int hz, inited;
-    static uint64_t deadline;
+    static Nv2aFramePacer pacer;
     static HANDLE timer;
-    uint64_t period, now;
+    uint64_t deadline, now;
+    int hz;
 
-    if (!inited) {
-        const char *e = getenv("RECOMP_FPS_CAP");
-        inited = 1;
-        hz = !e ? 0 : strcmp(e, "vblank") == 0 ? -2 : atoi(e);
-        if (hz < -2 || hz > 1000) hz = 0;
-        if (hz)
-            timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                           TIMER_ALL_ACCESS);
-    }
+    int global_hz = xbox_GetFrameLimit();
+    if (!timer && (global_hz || video_fps_limit()))
+        timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                       TIMER_ALL_ACCESS);
+    hz = nv2a_frame_limit(global_hz, video_fps_limit(), is_video);
     if (hz == -2) {
         flip_wait_vblank(timer);
         return;
     }
-    if (!hz)
-        return;
-    period = 1000000000ull / (uint64_t)hz;
     now = fps_cap_now_ns();
-    if (!deadline || now > deadline + period) {
-        deadline = now + period;          /* first flip, or resync after a stall */
-        return;
-    }
+    deadline = nv2a_frame_deadline(&pacer, hz, now);
+    if (deadline <= now) return;
     if (timer && deadline > now + 500000u) {
         LARGE_INTEGER due;
         due.QuadPart = -(LONGLONG)((deadline - now - 500000u) / 100u);
@@ -1282,7 +1417,6 @@ static void flip_fps_cap(void)
     }
     while (fps_cap_now_ns() < deadline)
         YieldProcessor();
-    deadline += period;
 }
 #else
 /* While the cap holds a flip: when (CLOCK_MONOTONIC ns) the hold ends, 0
@@ -1306,60 +1440,44 @@ void xbox_SetFlipUnlimited(int on)
     s_flip_unlimited = on != 0;
 }
 
-static void flip_fps_cap(void)
+static void flip_fps_cap(int is_video)
 {
     extern int xbox_Nv2aVblankSchedule(long long *epoch, long long *period);
     extern void xbox_Nv2aVblankAtFlip(void);
-    static int hz, initialized;
-    static long long last, deadline;
-    LARGE_INTEGER now, frequency;
-    long long period, target;
+    static Nv2aFramePacer pacer;
+    static long long last;
+    struct timespec clock_now;
+    long long now, target;
+    int hz = nv2a_frame_limit(xbox_GetFrameLimit(), video_fps_limit(), is_video);
 
-    if (!initialized) {
-        const char *setting = getenv("RECOMP_FPS_CAP");
-        if (setting && !strcmp(setting, "vblank")) {
-            hz = -1;
-        } else if (setting) {
-            int requested = atoi(setting);
-            if (requested > 0 && requested <= 1000)
-                hz = requested;
-        }
-        initialized = 1;
-    }
-    if (!hz || !QueryPerformanceCounter(&now) ||
-        !QueryPerformanceFrequency(&frequency))
-        return;
-
-    if (hz == -1) {
-        long long epoch;
+    clock_gettime(CLOCK_MONOTONIC, &clock_now);
+    now = (long long)clock_now.tv_sec * 1000000000LL + clock_now.tv_nsec;
+    if (hz == -2) {
+        LARGE_INTEGER counter, frequency;
+        long long epoch, period, boundary;
+        if (!QueryPerformanceCounter(&counter) || !QueryPerformanceFrequency(&frequency))
+            return;
         if (!xbox_Nv2aVblankSchedule(&epoch, &period) || !last || last < epoch) {
-            last = now.QuadPart;
+            last = counter.QuadPart;
             return;
         }
-        target = epoch + ((last - epoch) / period + 1) * period;
+        boundary = epoch + ((last - epoch) / period + 1) * period;
+        target = now + (long long)((boundary - counter.QuadPart) * 1e9 / frequency.QuadPart);
     } else {
-        period = frequency.QuadPart / hz;
-        if (!deadline || now.QuadPart > deadline + period) {
-            deadline = now.QuadPart + period;
-            return;
-        }
-        target = deadline;
-        deadline += period;
+        target = (long long)nv2a_frame_deadline(&pacer, hz, (uint64_t)now);
     }
-
-    if (target > now.QuadPart && !s_flip_unlimited) {
-        long long ns = (long long)((target - now.QuadPart) * 1e9 / frequency.QuadPart);
-        struct timespec delay = {ns / 1000000000LL, ns % 1000000000LL}, wake;
-        clock_gettime(CLOCK_MONOTONIC, &wake);
-        __atomic_store_n(&s_flip_pace_until,
-                         (long long)wake.tv_sec * 1000000000LL + wake.tv_nsec + ns, __ATOMIC_RELEASE);
+    if (target > now && !s_flip_unlimited) {
+        long long ns = target - now;
+        struct timespec delay = {ns / 1000000000LL, ns % 1000000000LL};
+        __atomic_store_n(&s_flip_pace_until, target, __ATOMIC_RELEASE);
         while (nanosleep(&delay, &delay) == -1 && errno == EINTR)
             ;
         __atomic_store_n(&s_flip_pace_until, 0, __ATOMIC_RELEASE);
     }
-    if (hz == -1) {
-        QueryPerformanceCounter(&now);
-        last = now.QuadPart;
+    if (hz == -2) {
+        LARGE_INTEGER counter;
+        QueryPerformanceCounter(&counter);
+        last = counter.QuadPart;
         xbox_Nv2aVblankAtFlip();
     }
 }
@@ -1377,7 +1495,9 @@ static void note_drawn_surface(void)
 }
 
 #if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
-static int gpu_clear_surface(uint32_t param)
+/* The rectangle in logical pixels: the clear rectangle within the clip. */
+static int gpu_clear_surface(uint32_t param, uint32_t left, uint32_t top,
+                             uint32_t right, uint32_t bottom)
 {
     static int enabled = -1;
     Nv2aGpuDraw state = {0};
@@ -1387,23 +1507,24 @@ static int gpu_clear_surface(uint32_t param)
         const char *setting = getenv("RECOMP_NV2A_NATIVE_CLEARS");
         enabled = !setting || strcmp(setting, "0") != 0;
     }
-    if (!enabled || s_gpu.clip_x || s_gpu.clip_y || !s_gpu.clip_w || !s_gpu.clip_h)
+    if (!enabled || !s_gpu.clip_w || !s_gpu.clip_h)
         return 0;
     {   /* the whole real surface, not its left (or top) part */
         uint32_t sx, sy;
         surface_aa_scale(&sx, &sy);
         state.aa_scale_x = sx; state.aa_scale_y = sy;
-        state.width = state.clip_width = s_gpu.clip_w * sx;
-        state.height = state.clip_height = s_gpu.clip_h * sy;
+        state.width = (s_gpu.clip_x + s_gpu.clip_w) * sx;
+        state.height = (s_gpu.clip_y + s_gpu.clip_h) * sy;
+        state.clip_x = left * sx; state.clip_y = top * sy;
+        state.clip_width = (right - left) * sx; state.clip_height = (bottom - top) * sy;
     }
     state.bytes_per_pixel = surface_bpp();
     state.pitch = s_gpu.pitch;
     state.depth_pitch = s_gpu.depth_pitch;
     state.depth_format = (s_gpu.format >> 4) & 15u;
     state.control0 = s_gpu.control0;
-    /* A 16-bit target only ever has depth on the GPU (gpu_raster_batch):
-     * clear that here and leave its colour bytes to clear_surface. */
-    if ((param & NV097_CLEAR_COLOR_MASK) && state.bytes_per_pixel == 2 && (param & 3u)) {
+    int native_565 = (s_gpu.format & 15u) == 3u;   /* a BGRA8 target, published as 16 bits */
+    if ((param & NV097_CLEAR_COLOR_MASK) && state.bytes_per_pixel == 2 && !native_565 && (param & 3u)) {
         uint32_t base = dma_resolve(s_gpu.depth_offset);
         uint32_t bytes = state.depth_format == 1 ? 2u : state.depth_format == 2 ? 4u : 0u;
         if (!s_gpu.depth_offset || !state.depth_pitch || !bytes || (state.control0 & 0x1000u) ||
@@ -1420,6 +1541,8 @@ static int gpu_clear_surface(uint32_t param)
         }
         return result > 0 ? 2 : 0;
     }
+    if ((param & NV097_CLEAR_COLOR_MASK) && state.bytes_per_pixel == 2 && !native_565)
+        return 0;
     if (param & NV097_CLEAR_COLOR_MASK) {
         uint32_t base = dma_resolve(s_gpu.color_offset);
         if (!s_gpu.color_offset || !state.pitch || !state.bytes_per_pixel ||
@@ -1435,7 +1558,16 @@ static int gpu_clear_surface(uint32_t param)
             surface_write_refused(base, state.height * state.depth_pitch, "depth clear")) return 0;
         state.depth = memory + base;
     }
-    result = nv2a_gpu_clear(&state, param, s_gpu.clear_color, s_gpu.depth_clear);
+    /* COLOR_CLEAR_VALUE is already packed in the target format. The native
+     * backend accepts ARGB, so expand RGB565 here rather than treating its raw
+     * 0xCCC0 (Sam's gold slider) as the cyan ARGB value 0x0000CCC0. */
+    uint32_t color = s_gpu.clear_color;
+    if ((s_gpu.format & 15u) == 3u) {
+        uint32_t r = (color >> 11) & 31u, g = (color >> 5) & 63u, b = color & 31u;
+        color = 0xFF000000u | ((r * 255u / 31u) << 16) |
+                ((g * 255u / 63u) << 8) | (b * 255u / 31u);
+    }
+    result = nv2a_gpu_clear(&state, param, color, s_gpu.depth_clear);
     if (result < 0) {
         fprintf(stderr, "  [GPU] native clear failed: flags 0x%08X, color 0x%08X, depth 0x%08X\n",
                 param, s_gpu.color_offset, s_gpu.depth_offset);
@@ -1452,17 +1584,27 @@ static void clear_surface(uint32_t param)
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
     uint32_t bpp = surface_bpp();
     uint32_t y, x, width;
-    uint32_t sx, sy, clip_x, clip_y, clip_w, clip_h;
+    uint32_t sx, sy, left, top, right, bottom;
     int native_clear = 0;
 
     if (xbox_GpuQueueUse() == GPU_QUEUE_COMPARE) compare_clear(param);
-    cpu_surface_scale(&sx, &sy);
-    clip_x = s_gpu.clip_x * sx; clip_w = s_gpu.clip_w * sx;
-    clip_y = s_gpu.clip_y * sy; clip_h = s_gpu.clip_h * sy;
+    left = s_gpu.clip_x; top = s_gpu.clip_y;
+    right = left + s_gpu.clip_w; bottom = top + s_gpu.clip_h;
+    if (s_gpu.clear_rect_valid & 1u) {
+        if (left < s_gpu.clear_rect_x) left = s_gpu.clear_rect_x;
+        if (right > s_gpu.clear_rect_w + 1u) right = s_gpu.clear_rect_w + 1u;
+    }
+    if (s_gpu.clear_rect_valid & 2u) {
+        if (top < s_gpu.clear_rect_y) top = s_gpu.clear_rect_y;
+        if (bottom > s_gpu.clear_rect_h + 1u) bottom = s_gpu.clear_rect_h + 1u;
+    }
+    if (right <= left || bottom <= top) return;
 
 #if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
-    native_clear = gpu_clear_surface(param);
+    native_clear = gpu_clear_surface(param, left, top, right, bottom);
 #endif
+    cpu_surface_scale(&sx, &sy);
+    left *= sx; right *= sx; top *= sy; bottom *= sy;
     if (native_clear == 2) {
         /* Depth cleared on the GPU; the 16-bit colour bytes no draw ever
          * writes are cleared below in guest RAM, with no sync needed. */
@@ -1475,11 +1617,11 @@ static void clear_surface(uint32_t param)
         uint32_t depth_bpp = format == 1 ? 2u : format == 2 ? 4u : 0u;
         uint32_t base = dma_resolve(s_gpu.depth_offset);
         if (depth_bpp && !(s_gpu.control0 & 0x1000u) &&
-            s_gpu.depth_pitch >= (clip_x + clip_w) * depth_bpp &&
-            !surface_write_refused(base, (clip_y + clip_h) * s_gpu.depth_pitch, "depth clear")) {
-            for (y = clip_y; y < clip_y + clip_h; y++) {
+            s_gpu.depth_pitch >= right * depth_bpp &&
+            !surface_write_refused(base, bottom * s_gpu.depth_pitch, "depth clear")) {
+            for (y = top; y < bottom; y++) {
                 uint8_t *row = mem + base + (size_t)y * s_gpu.depth_pitch;
-                for (x = clip_x; x < clip_x + clip_w; x++) {
+                for (x = left; x < right; x++) {
                     if (depth_bpp == 2) {
                         if (param & 1u) ((uint16_t *)row)[x] = (uint16_t)s_gpu.depth_clear;
                     } else {
@@ -1493,33 +1635,29 @@ static void clear_surface(uint32_t param)
     }
     if (!(param & NV097_CLEAR_COLOR_MASK))
         return;                            /* depth/stencil only */
-    if (!s_gpu.color_offset || !s_gpu.pitch || !clip_h || bpp == 0 || clip_x >= s_gpu.pitch / bpp)
+    if (!s_gpu.color_offset || !s_gpu.pitch || bpp == 0 || left >= s_gpu.pitch / bpp)
         return;
-    width = clip_w;
-    if (width > s_gpu.pitch / bpp - clip_x) width = s_gpu.pitch / bpp - clip_x;
+    width = right - left;
+    if (width > s_gpu.pitch / bpp - left) width = s_gpu.pitch / bpp - left;
     {
         uint32_t base = dma_resolve(s_gpu.color_offset);
         if (surface_write_refused(base,
-                                  (clip_y + clip_h) * s_gpu.pitch,
+                                  bottom * s_gpu.pitch,
                                   "clear"))
             return;
         s_gpu.color_base = base;
     }
 
-    for (y = 0; !native_clear && y < clip_h; y++) {
+    for (y = top; !native_clear && y < bottom; y++) {
         uint8_t *row = mem + s_gpu.color_base
-                     + (size_t)(clip_y + y) * s_gpu.pitch;
+                     + (size_t)y * s_gpu.pitch;
         if (bpp == 4) {
-            uint32_t *p = (uint32_t *)row + clip_x;
+            uint32_t *p = (uint32_t *)row + left;
             for (x = 0; x < width; x++)
                 p[x] = s_gpu.clear_color;
         } else if (bpp == 2) {
-            /* The clear value is always given as A8R8G8B8; a 16-bit surface
-             * takes the same colour reduced to 5:6:5. */
-            uint16_t v = (uint16_t)(((s_gpu.clear_color >> 8) & 0xF800)
-                                  | ((s_gpu.clear_color >> 5) & 0x07E0)
-                                  | ((s_gpu.clear_color >> 3) & 0x001F));
-            uint16_t *p = (uint16_t *)row + clip_x;
+            uint16_t v = (uint16_t)s_gpu.clear_color;
+            uint16_t *p = (uint16_t *)row + left;
             for (x = 0; x < width; x++)
                 p[x] = v;
         }
@@ -1994,6 +2132,7 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
     if (y < (int)s_gpu.clip_y || y >= (int)(s_gpu.clip_y + s_gpu.clip_h))
         return;
     s_gpu.pixels++;
+    if (s_gpu.zpass_enabled) s_gpu.zpass_cpu_count++;
     if ((argb & 0x00FFFFFFu) > (s_gpu.pixel_max & 0x00FFFFFFu))
         s_gpu.pixel_max = argb;
     x *= s_cpu_sx;
@@ -2052,6 +2191,23 @@ static int pvideo_overlay_active(void)
     uint32_t slot = (buffer & 0x10u) ? 1u : 0u;
     return (buffer & 0x11u) && !(regs[0x704 / 4] & 1u)
         && ((regs[0x958 / 4 + slot] >> 16) & 3u) == 1u;
+}
+
+/* Whether recent flips show a full-screen video: a movie drawn as a textured
+ * quad (s_gpu.video_active, see the flip) or the PVIDEO overlay. Any thread;
+ * a title can let the keyboard skip its movies with it. */
+int xbox_VideoActive(void)
+{
+    return s_gpu.video_active || pvideo_overlay_active();
+}
+
+/* A flip's hold: a movie has a limit of its own (RECOMP_VIDEO_FPS_CAP). */
+static void flip_pace(void)
+{
+    s_gpu.video_active = nv2a_video_frame_mode(s_gpu.video_active,
+                                              s_gpu.frame_has_draw, s_gpu.frame_has_video);
+    flip_fps_cap(s_gpu.video_active || pvideo_overlay_active());
+    s_gpu.frame_has_draw = s_gpu.frame_has_video = 0;
 }
 
 static void present_pvideo_overlay_registers(uint32_t destination)
@@ -3441,17 +3597,16 @@ static int gpu_raster_batch(void)
     gpu_begin_chunk();
     gpu_fast_attr_ready = 0;
     if (!s_gpu.combiners_configured) return gpu_batch_rejected("unconfigured combiners");
-    /* 16-bit colour targets draw depth only (state.color stays NULL). The
-     * backend's colour surfaces are 32-bit throughout, and the 16-bit pass
-     * that matters -- Turok Evolution's 512x512 R5G6B5 + Z16 shadow pass --
-     * is sampled for its depth alone; its colour writes are dropped. */
+    /* RGB565 with colour writes uses a BGRA8 GPU target with 16-bit guest
+     * publication. Other 16-bit passes retain their depth-only path. */
     if (surface_bpp() != 4 && surface_bpp() != 2) return gpu_batch_rejected("surface pixel format");
     if (!s_gpu.clip_w || !s_gpu.clip_h || !surface_begin_batch(memory)) return gpu_batch_rejected("surface mapping or clip extent");
     {
         uint32_t sx, sy, bpp = surface_bpp();
         surface_aa_scale(&sx, &sy);
         state.aa_scale_x = sx; state.aa_scale_y = sy;
-        state.color = bpp == 4 ? s_surface : NULL;
+        state.color = bpp == 4 || ((s_gpu.format & 15u) == 3u &&
+                      (s_gpu.color_mask & 0x01010101u)) ? s_surface : NULL;
         state.width = (s_gpu.clip_x + s_gpu.clip_w) * sx; state.height = (s_gpu.clip_y + s_gpu.clip_h) * sy;
         if (state.width > s_gpu.pitch / bpp) state.width = s_gpu.pitch / bpp;
         state.pitch = s_gpu.pitch; state.bytes_per_pixel = bpp;
@@ -3729,9 +3884,7 @@ extern volatile LONG g_nv2a_capture_active;   /* nv2a_gpu.cpp: the capture recor
 
 static void raster_batch(void)
 {
-#if !defined(_WIN32) && !defined(RECOMP_GPU_NATIVE)
     uint32_t i;
-#endif
 
     if (s_gpu.idx_count < (s_gpu.prim == NV_PRIM_POINTS ? 1u : s_gpu.prim <= NV_PRIM_LINE_STRIP ? 2u : 3u))
         return;
@@ -3745,6 +3898,25 @@ static void raster_batch(void)
         }
         s_gpu.batches_untransformed++;
         return;
+    }
+
+    s_gpu.frame_has_draw = 1;
+    /* Sam's XMV frames are full-screen packed-YUV quads. Mark actual draws,
+     * not a lingering texture binding, so the limit ends at the first menu
+     * frame. The coverage check also excludes small in-world video screens. */
+    if (!s_gpu.frame_has_video && s_gpu.tex.valid &&
+        nv2a_video_texture(s_gpu.tex.color, s_gpu.tex.width, s_gpu.tex.height) && s_gpu.idx_count <= 64u) {
+        float left = INFINITY, top = INFINITY, right = -INFINITY, bottom = -INFINITY;
+        for (i = 0; i < s_gpu.idx_count; i++) {
+            Nv2aCpuVertex vertex;
+            if (!fetch_shader_vertex(s_gpu.idx[i], &vertex) || !(vertex.output[0][3] > 0)) break;
+            float x = vertex.output[0][0], y = vertex.output[0][1];
+            if (x < left) left = x; if (x > right) right = x;
+            if (y < top) top = y; if (y > bottom) bottom = y;
+        }
+        if (i == s_gpu.idx_count && nv2a_video_coverage(left, top, right, bottom,
+                                                       (float)s_gpu.clip_w, (float)s_gpu.clip_h))
+            s_gpu.frame_has_video = 1;
     }
 
     /* Count why, once per batch: the texture stage cannot change inside one. */
@@ -3794,6 +3966,7 @@ static void raster_batch(void)
                 if (info_out != stderr) {
                     fclose(info_out);
                     info_out = stderr;
+                    g_nv2a_capture_out = NULL;
                     fprintf(stderr, "[BINFO] capture %u written\n", capture_seq);
                     InterlockedExchange(&g_nv2a_capture_active, 0);
                 }
@@ -3813,6 +3986,7 @@ static void raster_batch(void)
                 FILE *f = fopen(path, "w");
                 if (f) {
                     info_out = f;
+                    g_nv2a_capture_out = f;
                     info_lo = 1; info_hi = 0x7FFFFFFF; info_state = 1;
                     InterlockedExchange(&g_nv2a_capture_active, (LONG)capture_seq);   /* shadow maps it reads are saved */
                     fprintf(stderr, "[BINFO] capture %u -> %s\n", capture_seq, path);
@@ -3832,6 +4006,11 @@ static void raster_batch(void)
                 fprintf(info_out, "[BINFO]   tex%u valid %d off %08X raw %08X %ux%u ctl0 %08X filt %08X addr %u/%u/%u\n",
                         st, t->valid, t->offset, t->raw_format, t->width, t->height, t->control0,
                         t->filter, t->addr_u, t->addr_v, t->addr_w);
+                float uv[4] = {0};
+                if (s_gpu.idx_count) fetch_attr(&s_gpu.attr[9 + st], s_gpu.idx[0], uv);
+                fprintf(info_out, "[BINFO]   uv%u %.7g,%.7g,%.7g,%.7g matrix %u texgen %X/%X/%X/%X\n",
+                        st, uv[0], uv[1], uv[2], uv[3], s_gpu.texture_matrix_enable[st],
+                        s_gpu.texgen[st][0], s_gpu.texgen[st][1], s_gpu.texgen[st][2], s_gpu.texgen[st][3]);
             }
             fprintf(info_out, "[BINFO]   combiner control %08X final %08X %08X c0 %.2f,%.2f,%.2f,%.2f c1 %.2f,%.2f,%.2f,%.2f\n",
                     s_gpu.combiners.control, s_gpu.combiners.final_input[0], s_gpu.combiners.final_input[1],
@@ -3861,6 +4040,30 @@ static void raster_batch(void)
                     s_gpu.polygon_offset_enable, s_gpu.polygon_offset_scale, s_gpu.polygon_offset_bias,
                     s_gpu.color_mask, s_gpu.depth_offset & 0x0FFFFFFFu, s_gpu.control0,
                     (s_gpu.control0 & 0x10000u) ? " w-buffer" : "");
+            /* Multiplicative shadow quads need all corners in an F11 capture:
+             * the first vertex alone cannot expose a near-plane crossing,
+             * zero intensity, or a shadow projected underneath its receiver. */
+            if (s_gpu.blend_enable && s_gpu.blend_sfactor == 0 &&
+                s_gpu.blend_dfactor == 0x301 && s_gpu.prim == NV_PRIM_QUADS) {
+                uint32_t v;
+                fprintf(info_out, "[BINFO]   shadow composite %04X depth-range %u/%X %.9g..%.9g\n",
+                        s_gpu.composite_valid, s_gpu.depth_range_valid, s_gpu.zmin_max_control,
+                        s_gpu.depth_clip_min, s_gpu.depth_clip_max);
+                for (v = 0; v < 4; v++)
+                    fprintf(info_out, "[BINFO]   shadow matrix%u %.9g,%.9g,%.9g,%.9g\n", v,
+                            s_gpu.vp_constants[v][0], s_gpu.vp_constants[v][1],
+                            s_gpu.vp_constants[v][2], s_gpu.vp_constants[v][3]);
+                for (v = 0; v < s_gpu.idx_count && v < 1024u; v++) {
+                    Nv2aCpuVertex cv;
+                    float p[4];
+                    if (!fetch_attr(&s_gpu.attr[0], s_gpu.idx[v], p) ||
+                        !fetch_shader_vertex(s_gpu.idx[v], &cv)) continue;
+                    fprintf(info_out, "[BINFO]   shadow v%u in %.9g,%.9g,%.9g,%.9g screen %.9g,%.9g,%.9g,%.9g color %.9g,%.9g,%.9g,%.9g\n",
+                            v, p[0], p[1], p[2], p[3], cv.output[0][0], cv.output[0][1],
+                            cv.output[0][2], cv.output[0][3], cv.output[3][0], cv.output[3][1],
+                            cv.output[3][2], cv.output[3][3]);
+                }
+            }
             if ((s_gpu.transform_execution_mode & 3u) == 2u) {
                 /* Where the batch lands (logical pixels) and the oFog its
                  * vertex program wrote, from the CPU interpreter. */
@@ -4752,7 +4955,7 @@ static void present_frame(void)
     {
         LARGE_INTEGER start, end, frequency;
         QueryPerformanceCounter(&start);
-        flip_fps_cap();
+        flip_pace();
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&frequency);
 #if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
@@ -4976,7 +5179,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         return;
     if (method == NV097_WAIT_FOR_IDLE) {
         s_gpu.flush_wait_idle++;
-        pb_flush_ordering();
+        pb_flush_ordering(0);
         return;
     }
     if (method == 0x0100) {
@@ -5405,9 +5608,24 @@ transform_registers:
 state_switch:
     switch (method) {
     case NV097_CLEAR_REPORT_VALUE:
+        s_gpu.zpass_cpu_count = 0;
+        if (g_nv2a_capture_out) fprintf(g_nv2a_capture_out, "[ZPASS] clear\n");
+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+        s_report_thread = GetCurrentThreadId();
+        nv2a_gpu_zpass_reset();
+#endif
+        return;
     case NV097_SET_ZPASS_PIXEL_COUNT_ENABLE:
+        s_gpu.zpass_enabled = param != 0;
+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+        s_report_thread = GetCurrentThreadId();
+        nv2a_gpu_zpass_enable(s_gpu.zpass_enabled);
+#endif
+        return;
     case NV097_GET_REPORT:
-        return;   /* the occlusion query trio: taken, not acted on (above) */
+        if (((param & NV097_GET_REPORT_TYPE) >> 24) == NV097_GET_REPORT_TYPE_ZPASS_PIXEL_CNT)
+            report_zpass(param & NV097_GET_REPORT_OFFSET);
+        return;
     case NV097_SET_SURFACE_CLIP_HORIZONTAL:
         s_gpu.clip_x = param & 0xFFFF;
         s_gpu.clip_w = (param >> 16) & 0xFFFF;
@@ -5559,7 +5777,7 @@ state_switch:
 
     case NV097_FLIP_STALL:
         if (xbox_GpuQueueUse() == GPU_QUEUE_COMPARE) compare_present();
-        flip_fps_cap();
+        flip_pace();
         s_gpu.flush_flip++;
         cloak_marker_idle();
         /* The stall ends when the buffer being read is the one just finished.
@@ -5662,12 +5880,14 @@ state_switch:
         s_gpu.dither_enable = param;
         break;
     case NV097_SET_CLEAR_RECT_HORIZONTAL:
-        s_gpu.clear_rect_x = param & 0xFFFF;
-        s_gpu.clear_rect_w = (param >> 16) & 0xFFFF;
+        s_gpu.clear_rect_x = param & 0xFFF;
+        s_gpu.clear_rect_w = (param >> 16) & 0xFFF;
+        s_gpu.clear_rect_valid |= 1u;
         break;
     case NV097_SET_CLEAR_RECT_VERTICAL:
-        s_gpu.clear_rect_y = param & 0xFFFF;
-        s_gpu.clear_rect_h = (param >> 16) & 0xFFFF;
+        s_gpu.clear_rect_y = param & 0xFFF;
+        s_gpu.clear_rect_h = (param >> 16) & 0xFFF;
+        s_gpu.clear_rect_valid |= 2u;
         break;
 
     default:
@@ -6009,8 +6229,9 @@ void nv2a_pb_exec_report(void)
                 nv_class_name(s_engine_class[i].class_id),
                 s_engine_class[i].count);
 
-    /* The ZPASS query trio (0x17C8/0x17CC/0x17D0) is taken and dropped above:
-     * no count, no report written (see "ZPASS occlusion reports"). */
+    /* The ZPASS query trio (0x17C8/0x17CC/0x17D0) is handled above: GET_REPORT
+     * resolves the report DMA object (SET_CONTEXT_DMA_REPORT) and writes a
+     * fresh stamp and the actual passing-pixel count before completion. */
 
     /* Top ten by frequency: selection sort over a small table, once every few
      * seconds, is not worth a better algorithm.

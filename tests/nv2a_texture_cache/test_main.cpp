@@ -11,6 +11,7 @@ extern "C" void xbox_Nv2aAcknowledgeHandshakes(void)
 
 extern "C" {
 void (*g_xbox_path_hook)(const char *) = nullptr;
+FILE *g_nv2a_capture_out = nullptr;
 void xbox_CloakMarker(const char *)
 {
     std::fprintf(stderr, "Unexpected cloak marker in texture-only regression\n");

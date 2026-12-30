@@ -29,6 +29,8 @@ class _Op:
 
 
 class _Insn:
+    address = 0x1000
+
     def __init__(self, mnemonic, operands):
         self.mnemonic = mnemonic
         self.operands = operands

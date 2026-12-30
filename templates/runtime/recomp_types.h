@@ -60,6 +60,8 @@
  * CMakeLists) -- MSVC's C4013 was emitted and discarded. Same failure as the
  * missing stdlib.h in kernel_bridge.c, in a hotter path. */
 #include <math.h>
+#include <limits.h>
+#include <fenv.h>
 #if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
 #include <xmmintrin.h>
 #endif
@@ -233,6 +235,14 @@ extern RECOMP_TLS uint32_t g_seh_ebp;
 #include <setjmp.h>
 jmp_buf *recomp_setjmp_slot(uint32_t buf_va);
 int recomp_guest_longjmp(uint32_t buf_va, uint32_t value);
+/* C++ catch continuations (see xbox_memory_layout.c). A function with a try
+ * block arms recomp_eh_anchor() where it links its registration into fs:[0];
+ * the lifted _JumpToContinuation calls recomp_eh_continue(), which longjmps
+ * there with g_eh_target set, or returns 0 when no anchor matches. */
+jmp_buf *recomp_eh_anchor(uint32_t frame_va);
+int recomp_eh_continue(uint32_t target, uint32_t frame_va);
+void recomp_eh_lost(uint32_t target);
+extern RECOMP_TLS uint32_t g_eh_target;
 extern RECOMP_TLS uint32_t g_ebp;
 extern RECOMP_TLS uint32_t g_eflags;
 
@@ -271,7 +281,7 @@ extern RECOMP_TLS uint16_t g_fp_cc;
  * So a plain (float) cast is right only inside float's range -- outside it,
  * it would turn a large intermediate into inf (and inf*0 into NaN) or flush a
  * tiny one to 0, where the x87 carries on. Those go the long way. */
-static inline double recomp_fp_round24(double x) {
+static inline double recomp_fp_round24_slow(double x) {
     double ax = fabs(x);
     int e;
     if ((ax <= 3.4028234663852886e38 && ax >= 1.1754943508222875e-38) || ax == 0.0
@@ -279,6 +289,25 @@ static inline double recomp_fp_round24(double x) {
         return (double)(float)x;
     x = frexp(x, &e);                      /* |x| in [0.5, 1): float-exact range */
     return ldexp((double)(float)x, e);
+}
+/* Keep the ordinary float-range case inline even in large translated model
+ * routines. A single unsigned range check replaces several FP comparisons;
+ * the rare exponent-preserving path stays outside the hot arithmetic. The
+ * conversion still obeys the host rounding mode, just as the old helper did. */
+#if defined(_MSC_VER)
+static __forceinline double recomp_fp_round24(double x) {
+#elif defined(__GNUC__) || defined(__clang__)
+static inline __attribute__((always_inline)) double recomp_fp_round24(double x) {
+#else
+static inline double recomp_fp_round24(double x) {
+#endif
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof bits);
+    bits &= UINT64_C(0x7FFFFFFFFFFFFFFF);
+    if (bits - UINT64_C(0x3810000000000000) <=
+            UINT64_C(0x47EFFFFFE0000000) - UINT64_C(0x3810000000000000) || !bits)
+        return (double)(float)x;
+    return recomp_fp_round24_slow(x);
 }
 #define RECOMP_FP_PC(x) ((g_fp_control_word & 0x300u) ? (double)(x) : recomp_fp_round24(x))
 #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
@@ -289,6 +318,33 @@ static inline uint16_t recomp_fxam(double value) {
     return (uint16_t)((signbit(value) ? 0x0200u : 0u) |
         (isnan(value) ? 0x0100u : isinf(value) ? 0x0500u :
          value == 0.0 ? 0x4000u : 0x0400u));
+}
+
+/* Trig instructions report failed range reduction through C2 and do not
+ * change ST(0) or push a second result in that case. Completed operations
+ * must clear C2, even when it was set by an earlier FXAM/compare. */
+static inline int recomp_trig_ready(double value) {
+    if (isfinite(value) && fabs(value) >= 0x1p63) {
+        g_fp_cc |= 0x0400u;
+        return 0;
+    }
+    g_fp_cc &= (uint16_t)~0x0400u;
+    return 1;
+}
+
+/* FSCALE truncates the exponent toward zero, independently of RC. Bound it
+ * before converting to int: a large positive exponent must overflow upward,
+ * rather than becoming INT_MIN (or invoking an undefined C conversion). */
+static inline double recomp_fscale(double value, double exponent) {
+    int shift;
+    if (isnan(value) || isnan(exponent)) return value + exponent;
+    if (isinf(exponent)) {
+        if (exponent > 0.0) return value == 0.0 ? NAN : copysign(INFINITY, value);
+        return isinf(value) ? NAN : copysign(0.0, value);
+    }
+    shift = exponent >= (double)INT_MAX ? INT_MAX :
+            exponent <= (double)INT_MIN ? INT_MIN : (int)exponent;
+    return ldexp(value, shift);
 }
 
 /* Result of an x87 compare, in the shape the status word wants:
@@ -436,6 +492,69 @@ extern const ptrdiff_t g_xbox_mem_offset_fixed;
 #define SMEM64(addr) (*(volatile int64_t  *)XBOX_PTR(addr))
 
 /** Float/double memory access. */
+/* The host stack holds binary64, but FLD m80 reads the x87 10-byte format,
+ * not the float occupying its low four bytes. In particular the CRT's asin
+ * endpoint constant is extended pi/2. Decode the explicit integer bit and
+ * round once to binary64, including subnormal and directed-rounding cases. */
+static inline uint64_t recomp_ext80_shift(uint64_t significand, unsigned shift, int negative) {
+    uint64_t value = shift < 64 ? significand >> shift : 0;
+    uint64_t lost = shift < 64 ? significand & ((UINT64_C(1) << shift) - 1) : significand;
+    if (!lost) return value;
+    int mode = fegetround(), increment = 0;
+    if (mode == FE_UPWARD) increment = !negative;
+    else if (mode == FE_DOWNWARD) increment = negative;
+    else if (mode != FE_TOWARDZERO && shift <= 64) {
+        uint64_t half = UINT64_C(1) << (shift - 1);
+        increment = lost > half || (lost == half && (value & 1));
+    }
+    return value + increment;
+}
+static inline double recomp_load_ext80(const void *memory) {
+    uint64_t sig, bits; uint16_t se;
+    memcpy(&sig, memory, 8); memcpy(&se, (const uint8_t *)memory + 8, 2);
+    int negative = se >> 15, raw_exp = se & 0x7FFF;
+    uint64_t sign = (uint64_t)negative << 63;
+    if (raw_exp == 0x7FFF) {
+        bits = sign | UINT64_C(0x7FF0000000000000);
+        if (sig != UINT64_C(0x8000000000000000))
+            bits |= UINT64_C(0x8000000000000) | ((sig >> 11) & UINT64_C(0xFFFFFFFFFFFFF));
+    } else if (raw_exp && !(sig >> 63)) bits = UINT64_C(0xFFF8000000000000); /* unsupported unnormal */
+    else if (!sig) bits = sign;
+    else {
+        int exponent = raw_exp ? raw_exp - 16383 : -16382;
+        while (!(sig >> 63)) { sig <<= 1; --exponent; }
+        if (exponent < -1022)
+            bits = sign | recomp_ext80_shift(sig, (unsigned)(11 - 1022 - exponent), negative);
+        else {
+            uint64_t rounded = recomp_ext80_shift(sig, 11, negative);
+            if (rounded == (UINT64_C(1) << 53)) { rounded >>= 1; ++exponent; }
+            if (exponent > 1023) {
+                int mode = fegetround();
+                int finite = mode == FE_TOWARDZERO || (mode == FE_DOWNWARD && !negative) ||
+                             (mode == FE_UPWARD && negative);
+                bits = sign | (finite ? UINT64_C(0x7FEFFFFFFFFFFFFF) : UINT64_C(0x7FF0000000000000));
+            } else bits = sign | ((uint64_t)(exponent + 1023) << 52) | (rounded & UINT64_C(0xFFFFFFFFFFFFF));
+        }
+    }
+    double result; memcpy(&result, &bits, 8); return result;
+}
+static inline void recomp_store_ext80(void *memory, double value) {
+    uint64_t bits, sig; uint16_t se;
+    memcpy(&bits, &value, 8);
+    unsigned exponent = (unsigned)((bits >> 52) & 0x7FF);
+    uint64_t fraction = bits & UINT64_C(0xFFFFFFFFFFFFF);
+    se = (uint16_t)((bits >> 48) & 0x8000);
+    if (exponent == 0x7FF) { se |= 0x7FFF; sig = UINT64_C(0x8000000000000000) | (fraction << 11); }
+    else if (!exponent && !fraction) sig = 0;
+    else {
+        int unbiased = exponent ? (int)exponent - 1023 : -1022;
+        sig = (fraction | (exponent ? UINT64_C(1) << 52 : 0)) << 11;
+        while (!(sig >> 63)) { sig <<= 1; --unbiased; }
+        se |= (uint16_t)(unbiased + 16383);
+    }
+    memcpy(memory, &sig, 8); memcpy((uint8_t *)memory + 8, &se, 2);
+}
+#define MEM80(addr)  recomp_load_ext80((const void *)XBOX_PTR(addr))
 #define MEMF(addr)   (*(volatile float    *)XBOX_PTR(addr))
 #define MEMD(addr)   (*(volatile double   *)XBOX_PTR(addr))
 

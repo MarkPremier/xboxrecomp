@@ -376,6 +376,17 @@ public:
     virtual void timer_end(uint32_t timer) = 0;
     virtual bool timer_result(uint32_t timer, TimerResult &result) = 0;   /* false: not yet */
     virtual void timer_free(uint32_t timer) = 0;
+
+    /* Occlusion: how many samples of one draw pass the depth and stencil
+     * tests (and are not discarded by its shader). begin, the draw, end: a
+     * counter covers one draw, as a query may span neither command lists nor
+     * passes. The answer comes once the GPU has done the draw (after a
+     * flush); kOcclusionUnknown for a draw that was left out. */
+    static constexpr uint64_t kOcclusionUnknown = ~0ull;
+    virtual uint32_t occlusion_begin() = 0;   /* 0: none (no queries on this backend, or none free) */
+    virtual void occlusion_end(uint32_t counter) = 0;
+    virtual bool occlusion_result(uint32_t counter, uint64_t &samples) = 0;   /* false: not yet */
+    virtual void occlusion_free(uint32_t counter) = 0;
 };
 
 /* ---- the swap chain ------------------------------------------------------ */

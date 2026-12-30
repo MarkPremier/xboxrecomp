@@ -20,6 +20,7 @@ import struct
 
 from .disasm import Instruction, Operand, LOOP_JUMPS
 from .config import is_code_address, is_data_address, va_to_file_offset
+from .cxx_eh import EH_PROLOG_RECORD
 
 # Function export names of the Windows libraries the host exe links
 # (kernel32/user32/gdi32/advapi32/winmm/ws2_32/ole32/dbghelp/...). A guest
@@ -573,7 +574,7 @@ def _make_condition(jcc, flag_setter, flag_ops):
     # The MSVC CPUID-support probe is `pushfd; pop eax; xor eax,0x200000;
     # push eax; popfd; pushfd; pop eax; ...; cmp eax,ebx; je` -- with popfd a
     # no-op the two words were always equal and cpuid was never reached.
-    if flag_setter == "popfd":
+    if flag_setter in ("popfd", "sahf"):
         cf = "(g_eflags & 0x1u) != 0"
         pf = "(g_eflags & 0x4u) != 0"
         zf = "(g_eflags & 0x40u) != 0"
@@ -638,7 +639,7 @@ def _make_condition(jcc, flag_setter, flag_ops):
 
     # ── FPU compare-to-EFLAGS and sahf: no standard operands ──
     if flag_setter in ("fcompi", "fcomip", "fucomi", "fucompi",
-                        "fucomip", "fcomi", "sahf"):
+                        "fucomip", "fcomi"):
         # g_fp_cmp is -1 less, 0 equal, 1 greater, 2 unordered. An
         # unordered compare sets ZF, PF and CF all three, so it reads as
         # below AND equal AND parity. Comparing g_fp_cmp against 0 made 2 look
@@ -1430,6 +1431,11 @@ class Lifter:
         # Addresses loaded as immediates into a register inside the current
         # function, used to resolve `jmp <reg>`. See _lift_jmp.
         self.imm_code_refs = set()
+        # C++ exception handling (cxx_eh.py): the `mov fs:[0], esp` of each
+        # try-block registration in the current function -> its catch
+        # continuations, and the `jmp eax` sites of _JumpToContinuation.
+        self.eh_anchor_sites = {}
+        self.eh_continue_sites = set()
 
     def _call_target_name(self, addr):
         """Get the name for a call target address.
@@ -1461,6 +1467,35 @@ class Lifter:
         m = insn.mnemonic
         ops = insn.operands
         nops = len(ops)
+
+        # ── C++ exception handling (see cxx_eh.py) ──
+        # A try-block registration is live from here: arm the native anchor a
+        # catch continuation longjmps back to, and branch to the continuation.
+        if insn.address in self.eh_anchor_sites and m in ("mov", "call"):
+            if m == "mov":
+                lines, record = self._lift_mov(insn, ops), "esp"
+            else:   # __EH_prolog linked the record and set ebp above it
+                lines = self._lift_call(insn, ops)
+                record = f"ebp - 0x{-EH_PROLOG_RECORD:X}u"
+            lines.append(f"if (setjmp(*recomp_eh_anchor({record}))) {{"
+                         " ebp = g_ebp; /* C++ catch continuation */")
+            for cont in sorted(self.eh_anchor_sites[insn.address]):
+                if self.func_start <= cont < self.func_end:
+                    lines.append(f"    if (g_eh_target == 0x{cont:08X}u)"
+                                 f" goto loc_{cont:08X};")
+                else:            # a separate piece: resume as a tail jump
+                    lines.append(f"    if (g_eh_target == 0x{cont:08X}u) {{"
+                                 f" g_seh_ebp = ebp;"
+                                 f" {self._call_target_name(cont)}(); return; }}")
+            lines.append("    recomp_eh_lost(g_eh_target); return; }")
+            return lines
+        # _JumpToContinuation's `jmp eax`, after esp and ebp were reloaded for
+        # the frame in ebx: longjmp there. Falls through to the plain indirect
+        # jump only when that frame armed no anchor.
+        if insn.address in self.eh_continue_sites and m == "jmp":
+            return (["g_ebp = ebp; recomp_eh_continue(eax, ebx);"
+                     " /* C++ catch continuation */"]
+                    + self._lift_jmp(insn, ops))
 
         # ── NOP ──
         if m == "nop" or (m == "lea" and nops == 2 and
@@ -1656,7 +1691,18 @@ class Lifter:
         if m == "lahf":
             return ["/* lahf - load AH from flags (used in FPU compare idiom) */"]
         if m == "sahf":
-            return ["/* sahf - store AH to flags */"]
+            # SAHF reads AH, not the last floating-point comparison. FPREM
+            # changes C2 without comparing, and FNSTSW exposes that new bit.
+            # Snapshot AH so later writes to EAX cannot change these flags.
+            out = []
+            fs, fo = self.last_flag_setter, self.last_flag_ops
+            if fs and fs not in ("popfd", "sahf"):
+                overflow = _make_condition("jo", fs, fo)
+                if overflow:
+                    out.append(f"g_eflags = (g_eflags & ~0x800u) | "
+                               f"(({overflow[0]}) ? 0x800u : 0u); /* OF preserved by sahf */")
+            out.append("g_eflags = (g_eflags & ~0xD5u) | (HI8(eax) & 0xD5u) | 0x2u; /* sahf */")
+            return out
         if m == "shld":
             return self._lift_shld(insn, ops)
         if m == "shrd":
@@ -2261,14 +2307,22 @@ class Lifter:
         if len(ops) < 2:
             return [f"/* shift: bad operands */"]
         dst = _fmt_operand_read(ops[0])
-        cnt = _fmt_operand_read(ops[1])
+        if ops[1].type == "imm" and (ops[1].imm & 31) == 0:
+            return [f"/* {insn.mnemonic}: masked count zero, value and flags unchanged */"]
+        cnt = (str(ops[1].imm & 31) if ops[1].type == "imm" else
+               f"((uint32_t)({_fmt_operand_read(ops[1])}) & 31u)")
         out = []
         if self.needs_cf:
             w = (_operand_width(ops[0]) or 4) * 8
             # CF is the last bit shifted out; a zero count leaves CF alone.
             bit = f"({cnt}) - 1" if c_op == ">>" else f"{w} - ({cnt})"
-            out.append(f"if ({cnt}) _cf = (int)((({dst}) >> ({bit})) & 1);")
-        out.append(_fmt_operand_write(ops[0], f"{dst} {c_op} {cnt}"))
+            # Narrow left shifts past the width have undefined hardware CF;
+            # choose zero without creating a negative C shift count.
+            carry = f"(((uint32_t)({dst}) >> ({bit})) & 1u)"
+            if c_op == "<<" and w < 32:
+                carry = f"(({cnt}) <= {w} ? {carry} : 0u)"
+            out.append(f"if ({cnt}) _cf = (int)({carry});")
+        out.append(_fmt_operand_write(ops[0], f"(uint32_t)({dst}) {c_op} {cnt}"))
         out.append(self._result_snapshot(ops, "shift"))
         return out
 
@@ -2367,7 +2421,18 @@ class Lifter:
         bits = (_operand_width(ops[0]) or 4) * 8
         suffix = {8: "8", 16: "16"}.get(bits, "32")
         func = ("ROL" if m == "rol" else "ROR") + suffix
-        return [_fmt_operand_write(ops[0], f"{func}({dst}, {cnt})")]
+        if not self.needs_cf:
+            return [_fmt_operand_write(ops[0], f"{func}({dst}, {cnt})")]
+        # Serious Sam's shadow-mask walker uses rol dl,1 / adc esi,0:
+        # the wrapped bit advances to the next mask byte. Leaving CF stale
+        # repeats the first byte across the lightmap. Capture CL before the
+        # write, since it can also be the rotated destination.
+        carry = f"(({dst}) & 1u)" if m == "rol" else f"(((uint32_t)({dst}) >> {bits - 1}) & 1u)"
+        return [
+            f"{{ unsigned _rot_count = (unsigned)({cnt}) & 31u;",
+            "  " + _fmt_operand_write(ops[0], f"{func}({dst}, _rot_count)"),
+            f"  if (_rot_count) _cf = (int){carry}; }} /* {m} carry-out; zero count preserves flags */",
+        ]
 
     # ── Compare / Test (standalone) ──
 
@@ -3681,6 +3746,8 @@ class Lifter:
                         return [f"fp_push(MEMF({_fmt_mem(ops[0])})); /* fld float */"]
                     elif ops[0].mem_size == 8:
                         return [f"fp_push(MEMD({_fmt_mem(ops[0])})); /* fld double */"]
+                    elif ops[0].mem_size == 10:
+                        return [f"fp_push(MEM80({_fmt_mem(ops[0])})); /* fld extended */"]
                     return [f"fp_push(MEMF({_fmt_mem(ops[0])})); /* fld */"]
                 if ops[0].type == "reg":
                     # fld st(i) pushes a COPY of st(i). Was a no-op comment,
@@ -3708,6 +3775,8 @@ class Lifter:
                     return [f"MEMF({_fmt_mem(ops[0])}) = (float)fp_top();{do_pop} /* {m} */"]
                 elif ops[0].mem_size == 8:
                     return [f"MEMD({_fmt_mem(ops[0])}) = fp_top();{do_pop} /* {m} */"]
+                elif ops[0].mem_size == 10:
+                    return [f"recomp_store_ext80((void *)XBOX_PTR({_fmt_mem(ops[0])}), fp_top());{do_pop} /* {m} extended */"]
             # fst/fstp st(i): copy st0 to st(i); fstp then pops. This used to be
             # a bare comment -- a no-op -- which LEAKS the FPU stack. `fstp st(0)`
             # is the common idiom for "pop the value fptan/fsincos just pushed";
@@ -3832,18 +3901,19 @@ class Lifter:
         # real x87 are not reproduced -- fp_stack is double -- which is the same
         # approximation every other op here already makes.
         if m == "fsin":
-            return [f"fp_top() = sin(fp_top()); /* fsin */"]
+            return ["if (recomp_trig_ready(fp_top())) fp_top() = sin(fp_top()); /* fsin */"]
         if m == "fcos":
-            return [f"fp_top() = cos(fp_top()); /* fcos */"]
+            return ["if (recomp_trig_ready(fp_top())) fp_top() = cos(fp_top()); /* fcos */"]
         if m == "fsincos":
             # Replaces st0 with sin, then pushes cos. Order matters: the push
             # must see the sine already stored.
-            return [f"{{ double _a = fp_top(); fp_top() = sin(_a);"
+            return [f"if (recomp_trig_ready(fp_top())) {{ double _a = fp_top(); fp_top() = sin(_a);"
                     f" fp_push(cos(_a)); }} /* fsincos */"]
         if m == "fptan":
             # st0 = tan(st0), then push 1.0. The constant push is not decoration:
             # callers use it as the denominator of a subsequent fdiv.
-            return [f"{{ fp_top() = tan(fp_top()); fp_push(1.0); }} /* fptan */"]
+            return ["if (recomp_trig_ready(fp_top())) { double _a = tan(fp_top());"
+                    " fp_top() = _a; fp_push(isnan(_a) ? _a : 1.0); } /* fptan */"]
         if m == "fpatan":
             # st1 = atan2(st1, st0), pop. Argument order is st1 over st0.
             return [f"{{ fp_st1() = atan2(fp_st1(), fp_top()); fp_pop(); }}"
@@ -3862,9 +3932,10 @@ class Lifter:
             # fprem truncates toward zero, fprem1 rounds to nearest (IEEE), which
             # is the difference between fmod and remainder.
             fn = "fmod" if m == "fprem" else "remainder"
-            return [f"fp_top() = {fn}(fp_top(), fp_st1()); /* {m} */"]
+            return [f"fp_top() = {fn}(fp_top(), fp_st1());"
+                    f" g_fp_cc &= (uint16_t)~0x0400u; /* {m}: complete, clear C2 */"]
         if m == "fscale":
-            return [f"fp_top() = ldexp(fp_top(), (int)fp_st1()); /* fscale */"]
+            return [f"fp_top() = recomp_fscale(fp_top(), fp_st1()); /* fscale */"]
         if m == "frndint":
             # Rounds under the guest's x87 RC bits, like FIST. rint() used the
             # host's rounding mode, which the guest's fldcw never reaches, so
@@ -4196,6 +4267,9 @@ def lift_basic_block(lifter, bb, flag_state=None):
             last_flag_ops = list(curr.operands)
         elif curr.mnemonic in _SSE_CMP_NAMED:
             pass  # SSE compares write a mask, not EFLAGS
+        elif (curr.mnemonic in ("shl", "sal", "shr") and curr.operands
+              and curr.operands[-1].type == "imm" and (curr.operands[-1].imm & 31) == 0):
+            pass  # A masked zero-count shift does not replace the incoming flags.
         elif curr.mnemonic in FLAG_SETTERS:
             last_flag_setter, last_flag_ops = normalise_zero_test(
                 curr.mnemonic, list(curr.operands))

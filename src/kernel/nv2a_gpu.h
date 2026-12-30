@@ -17,6 +17,14 @@ int nv2a_gpu_available(void);
 void nv2a_gpu_set_lost_handler(void (*handler)(const char *why));
 int nv2a_gpu_check_lost(void);
 int nv2a_gpu_compile(void);
+/* Current native presentation interval, including live window changes. */
+int xbox_GetPresentInterval(void);
+/* Recent flips show a full-screen video (a textured-quad movie or PVIDEO). */
+int xbox_VideoActive(void);
+/* Live fixed flip limit: 0 unlimited, -2 emulated vblank, 1..1000 Hz.
+ * Reads RECOMP_FPS_CAP until explicitly set; movie pacing remains separate. */
+void xbox_SetFrameLimit(int hz);
+int xbox_GetFrameLimit(void);
 void nv2a_gpu_sync(void);
 void nv2a_gpu_wait(void);
 void nv2a_gpu_flush(void);
@@ -40,6 +48,12 @@ void nv2a_gpu_set_render_scale(float scale);
  * registers (most specific first; D3D's c0, c[96], by default) and 2D draws
  * kept at 4:3. From the next flip; any thread. */
 void nv2a_gpu_set_wide_factor(float factor);
+/* The title widens its own field of view (and culling) by the wide factor:
+ * 3D draws then keep their projection and are only stretched; 2D draws are
+ * still squeezed back to 4:3. Off by default. Any thread. */
+void nv2a_gpu_set_wide_title_fov(int on);
+/* Consecutive flips with no 3D draw on the screen (2D-only screens). */
+int nv2a_gpu_frames_without_3d(void);
 void nv2a_gpu_set_projection_registers(const int *registers, int count);
 /* Draw `bgra` (width x height, B8G8R8A8) wherever the title binds a texture
  * whose bytes in guest memory hash (FNV-1a 64) to `hash`. Before the title
@@ -118,6 +132,21 @@ void nv2a_gpu_surface_modified(const void *addr, size_t bytes);
 void nv2a_gpu_surface_publish(const void *addr, size_t bytes);
 void nv2a_gpu_invalidate(void);
 void nv2a_gpu_report(void);
+/* NV097 occlusion counter. Counting survives enable/disable until reset;
+ * result waits for the counted draws and returns logical guest pixels. */
+void nv2a_gpu_zpass_reset(void);
+void nv2a_gpu_zpass_enable(int enabled);
+uint32_t nv2a_gpu_zpass_result(void);
+/* Async reports retain their counter snapshot across resets. Poll from the
+ * executor thread even when PUT stops; callbacks run there once data is ready. */
+typedef void (*Nv2aGpuZpassCompletion)(void *context, uint32_t pixels);
+void nv2a_gpu_zpass_queue_report(void *context, Nv2aGpuZpassCompletion complete);
+/* As above for a report the title reissues every frame at the same place
+ * (key, e.g. its destination): once the host GPU runs behind, it is answered
+ * with that place's previous count instead of stalling the title. */
+void nv2a_gpu_zpass_queue_report_keyed(void *context, Nv2aGpuZpassCompletion complete, uintptr_t key);
+int nv2a_gpu_zpass_poll(void); /* nonzero while reports remain pending */
+void nv2a_gpu_zpass_drain(void); /* ordering barrier before GPU memory releases */
 
 #define NV2A_GPU_MAX_VERTICES 65536u
 #define NV2A_GPU_MAX_INDICES 196608u
