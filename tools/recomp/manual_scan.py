@@ -50,11 +50,21 @@ def strip_disabled(src):
     return "".join(out)
 
 
+def _files(path):
+    """Several hand-written files are given as one path, joined by ';'."""
+    return [part for part in path.split(";") if part]
+
+
+def _read(path):
+    return "\n".join(strip_disabled(open(part, encoding="utf-8", errors="replace").read())
+                     for part in _files(path))
+
+
 def definition_names(path):
     """Names of functions actually defined (compiled) in `path`."""
-    if not os.path.exists(path):
+    if not all(map(os.path.exists, _files(path))):
         return set()
-    live = strip_disabled(open(path, encoding="utf-8", errors="replace").read())
+    live = _read(path)
     return {m.group(1) for m in _SUB_DEF_RE.finditer(live)}
 
 
@@ -70,9 +80,9 @@ _ENTER_RE = re.compile(r"^void sub_([0-9A-Fa-f]{8})_enter\(void\)\s*(?:\{|$)", r
 
 def entry_hooks(path):
     """Addresses of functions the manual file defines an entry hook for."""
-    if not os.path.exists(path):
+    if not all(map(os.path.exists, _files(path))):
         return set()
-    live = strip_disabled(open(path, encoding="utf-8", errors="replace").read())
+    live = _read(path)
     return {int(m.group(1), 16) for m in _ENTER_RE.finditer(live)}
 
 
@@ -88,10 +98,10 @@ def scan(path):
                 to SwapCopy_D3D_..., gen defines that and nothing defines
                 sub_00350C10. Correctness beats a prettier name.
     """
-    if not os.path.exists(path):
+    if not all(map(os.path.exists, _files(path))):
         print(f"WARNING: {path} not found; excluding nothing.", file=sys.stderr)
         return set(), set(), set()
-    live = strip_disabled(open(path, encoding="utf-8", errors="replace").read())
+    live = _read(path)
     skip = {int(m.group(2), 16) for m in _SUB_DEF_RE.finditer(live)}
     wrap = {int(m.group(2), 16) for m in _WRAP_RE.finditer(live)}
     referenced = {int(m.group(1), 16) for m in _REF_RE.finditer(live)}

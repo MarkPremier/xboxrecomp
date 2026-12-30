@@ -144,6 +144,30 @@ NTSTATUS __stdcall xbox_PsTerminateSystemThread(NTSTATUS ExitStatus)
     return STATUS_SUCCESS;
 }
 
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+/* A delay to the console's precision, whose clock ticks every millisecond.
+ * Sleep's is Windows' own tick, up to 15.6 ms: Serious Sam's limiter (500
+ * frames a second) asks for 1 ms after a frame of less than that, and ran at
+ * 100. Asked of this one timer: the system's tick stays as it is. */
+static int precise_delay(LONGLONG interval_100ns, BOOLEAN alertable, DWORD *result)
+{
+    LARGE_INTEGER due;
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    int done = 0;
+    if (!timer) return 0;   /* before Windows 10 1803 */
+    due.QuadPart = -interval_100ns;
+    if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+        *result = WaitForSingleObjectEx(timer, INFINITE, alertable != 0);
+        done = *result != WAIT_FAILED;
+    }
+    CloseHandle(timer);
+    return done;
+}
+#endif
+
 /* ============================================================================
  * KeDelayExecutionThread
  *
@@ -190,6 +214,13 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
         ms = (DWORD)(diff / 10000);
     }
 
+#ifdef _WIN32
+    if (ms > 0 && ms < 50) {   /* longer ones: a tick makes little difference */
+        DWORD result;
+        if (precise_delay((LONGLONG)ms * 10000, Alertable, &result))
+            return Alertable && result == WAIT_IO_COMPLETION ? STATUS_ALERTED : STATUS_SUCCESS;
+    }
+#endif
     if (Alertable) {
         DWORD result = SleepEx(ms, TRUE);
         if (result == WAIT_IO_COMPLETION)
