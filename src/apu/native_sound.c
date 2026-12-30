@@ -700,6 +700,26 @@ static void voice_mix(int v, Voice *voice, float bins[NUM_MIXBINS][BLOCK])
         voice->level[b] = gain * ear[from][BLOCK - 1];
         voice->level_bin[b] = (uint8_t)bin;
     }
+    {   /* RECOMP_SOUND_TRACE=1: a buffer as it starts and now and then, as the
+         * emulated chip's mixer (apu_vp.c) tells it, to compare the two. */
+        static int trace = -1;
+        static unsigned blocks[XBOX_SOUND_VOICES];
+        if (trace < 0) trace = getenv("RECOMP_SOUND_TRACE") != NULL;
+        if (!voice->gain_set) blocks[v] = 0;
+        if (trace && voice->submix < 0 && !voice->stream && voice->data && !(blocks[v]++ % 256u)) {
+            uint32_t mark = 0;
+            float ears[2] = {0};
+            for (int i = 0; i < 64; i++) mark = mark * 31u + voice->data[i];
+            for (int e = 0; e < 2; e++)
+                for (int k = 0; k < 8; k++) ears[e] += sum4(_mm_mul_ps(voice->taps_to[e][k], voice->taps_to[e][k]));
+            fprintf(stderr, "[MIX] v%d data %08X rate %.4f low %.4f/%.3f taps %.4f %.4f delay %.0f bins %d %d %d %d %d %d %d %d "
+                    "gain %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
+                    v, mark, voice->rate, voice->low_pass ? voice->cutoff[0] : 1.0f, voice->low_pass ? voice->damping[0] : 0.0f,
+                    voice->placed ? sqrtf(ears[0]) : 0.0f, voice->placed ? sqrtf(ears[1]) : 0.0f, voice->placed ? voice->delay_to : 0.0f,
+                    voice->bin[0], voice->bin[1], voice->bin[2], voice->bin[3], voice->bin[4], voice->bin[5], voice->bin[6], voice->bin[7],
+                    voice->gain[0], voice->gain[1], voice->gain[2], voice->gain[3], voice->gain[4], voice->gain[5], voice->gain[6], voice->gain[7]);
+        }
+    }
     voice->level[8] = 0.0f;
     voice->level_bin[8] = CENTRE_BIN;
     if (centred || voice->gain[8] != 0.0f) {

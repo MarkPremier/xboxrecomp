@@ -1542,6 +1542,31 @@ static void voice_process(MCPXAPUState *d,
         }
         end->bin[b] = (uint8_t)bin[b];
     }
+    {   /* RECOMP_SOUND_TRACE=1: as native_sound.c tells it, to compare the two */
+        static int trace = -1;
+        static unsigned blocks[MCPX_HW_MAX_VOICES];
+        if (trace < 0) trace = getenv("RECOMP_SOUND_TRACE") != NULL;
+        if (!state->gain_set) blocks[v] = 0;
+        if (trace && !voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_DATA_TYPE) &&
+                !voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_MULTIPASS) && !(blocks[v]++ % 256u)) {
+            uint32_t mark = 0, at = voice_get_mask(d, v, NV_PAVS_VOICE_CUR_PSL_START, NV_PAVS_VOICE_CUR_PSL_START_BA);
+            int16_t fc = (int16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCA, NV_PAVS_VOICE_TAR_FCA_FC0);
+            uint16_t q = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_FCA, NV_PAVS_VOICE_TAR_FCA_FC1);
+            float ears[2] = {0};
+            for (int i = 0; i < 64; i++)
+                mark = mark * 31u + *(const uint8_t *)mcpx_apu_ram_address(
+                    get_data_ptr(d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF, at + i), 1);
+            for (int e = 0; e < 2; e++)
+                for (int k = 0; k < HRTF_NUM_TAPS; k++) ears[e] += state->hrtf.ch[e].hrir_coeff_tar[k] * state->hrtf.ch[e].hrir_coeff_tar[k];
+            fprintf(stderr, "[MIX] v%d data %08X rate %.4f low %.4f/%.3f taps %.4f %.4f delay %.0f bins %d %d %d %d %d %d %d %d "
+                    "gain %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
+                    v, mark, rate, lpf ? clampf(powf(2, fc / 4096.0f), 0.003906f, 1.0f) : 1.0f,
+                    lpf ? clampf(q / 32768.0f, 0.079407f, 1.0f) : 0.0f,
+                    placed ? sqrtf(ears[0]) : 0.0f, placed ? sqrtf(ears[1]) : 0.0f, placed ? state->hrtf.itd_tar : 0.0f,
+                    bin[0], bin[1], bin[2], bin[3], bin[4], bin[5], bin[6], bin[7], state->gain[0], state->gain[1],
+                    state->gain[2], state->gain[3], state->gain[4], state->gain[5], state->gain[6], state->gain[7]);
+        }
+    }
     end->level[8] = 0.0f;
     end->bin[8] = 2;
     if (centred || (state->gain_set && state->gain[8] != 0.0f)) {

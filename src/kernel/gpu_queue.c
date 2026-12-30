@@ -215,6 +215,14 @@ void xbox_GpuCopy(uint32_t to, uint32_t to_pitch, uint32_t from, uint32_t from_p
     data[5] = rows;
 }
 
+void xbox_GpuVisibilityBegin(void) { record(GPU_OP_VISIBILITY, 4)[0] = 0; }
+
+void xbox_GpuVisibilityEnd(uint32_t answer)
+{
+    record(GPU_OP_VISIBILITY, 4)[0] = answer;
+    show();                             /* the title will ask for it soon */
+}
+
 void xbox_GpuPresent(void)
 {
     record(GPU_OP_PRESENT, 0);

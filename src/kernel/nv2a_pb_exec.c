@@ -596,6 +596,46 @@ int nv2a_pb_exec_poll_reports(void)
 #endif
 }
 
+static void visibility_reset(void)
+{
+    s_gpu.zpass_cpu_count = 0;
+    if (g_nv2a_capture_out) fprintf(g_nv2a_capture_out, "[ZPASS] clear\n");
+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+    s_report_thread = GetCurrentThreadId();
+    nv2a_gpu_zpass_reset();
+#endif
+}
+
+static void visibility_enable(int on)
+{
+    s_gpu.zpass_enabled = on != 0;
+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+    s_report_thread = GetCurrentThreadId();
+    nv2a_gpu_zpass_enable(s_gpu.zpass_enabled);
+#endif
+}
+
+/* The count so far, to these 16 bytes once it is known. */
+static void visibility_report(uint8_t *destination)
+{
+    ZpassCompletion *completion = (ZpassCompletion *)malloc(sizeof *completion);
+    if (!completion) { fprintf(stderr, "[GPU] occlusion report allocation failed\n"); _Exit(EXIT_FAILURE); }
+    completion->destination = destination;
+    completion->timestamp = ++s_gpu.report_timestamp;
+    completion->cpu_count = s_gpu.zpass_cpu_count;
+    if (g_nv2a_capture_out)
+        fprintf(g_nv2a_capture_out, "[ZPASS] report %llu queued, slot %08X\n",
+                (unsigned long long)completion->timestamp,
+                (uint32_t)(destination - (uint8_t *)xbox_GetMemoryOffset()));
+    s_report_thread = GetCurrentThreadId();
+    InterlockedIncrement(&s_reports_due);
+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+    nv2a_gpu_zpass_queue_report_keyed(completion, complete_zpass, (uintptr_t)destination);
+#else
+    complete_zpass(completion, 0);
+#endif
+}
+
 static void report_zpass(uint32_t offset)
 {
     uint32_t ramin_offset;
@@ -620,21 +660,7 @@ static void report_zpass(uint32_t offset)
     uint8_t *destination = xbox_DmaPhysicalPointer(address + offset, 16);
     if (!destination)
         goto failure;
-    ZpassCompletion *completion = (ZpassCompletion *)malloc(sizeof *completion);
-    if (!completion) { fprintf(stderr, "[GPU] occlusion report allocation failed\n"); _Exit(EXIT_FAILURE); }
-    completion->destination = destination;
-    completion->timestamp = ++s_gpu.report_timestamp;
-    completion->cpu_count = s_gpu.zpass_cpu_count;
-    if (g_nv2a_capture_out)
-        fprintf(g_nv2a_capture_out, "[ZPASS] report %llu queued, slot %08X\n",
-                (unsigned long long)completion->timestamp, (uint32_t)(address + offset));
-    s_report_thread = GetCurrentThreadId();
-    InterlockedIncrement(&s_reports_due);
-#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
-    nv2a_gpu_zpass_queue_report_keyed(completion, complete_zpass, (uintptr_t)destination);
-#else
-    complete_zpass(completion, 0);
-#endif
+    visibility_report(destination);
     return;
 
 failure:
@@ -4952,6 +4978,12 @@ static void present_frame(void)
 {
     s_gpu.flips++;
     g_present_flips = s_gpu.flips;
+    /* A film can come before the first clear of a colour, which opens the
+     * window otherwise. */
+    if (s_gpu.pitch) {
+        if (s_gpu.flips == 1) xbox_FramebufferWindowSet(dma_resolve(s_gpu.color_offset), s_gpu.pitch);
+        xbox_FramebufferWindowStart();
+    }
     {
         LARGE_INTEGER start, end, frequency;
         QueryPerformanceCounter(&start);
@@ -4978,6 +5010,9 @@ static void surface_copy(uint32_t to, uint32_t to_pitch, uint32_t from, uint32_t
     nv2a_pb_exec_flush();
     for (y = 0; y < rows; y++)
         memmove(memory + to + (size_t)y * to_pitch, memory + from + (size_t)y * from_pitch, row_bytes);
+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+    if (rows) nv2a_gpu_surface_modified(memory + to, (size_t)(rows - 1u) * to_pitch + row_bytes);
+#endif
 }
 
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
@@ -5607,21 +5642,8 @@ transform_registers:
     }
 state_switch:
     switch (method) {
-    case NV097_CLEAR_REPORT_VALUE:
-        s_gpu.zpass_cpu_count = 0;
-        if (g_nv2a_capture_out) fprintf(g_nv2a_capture_out, "[ZPASS] clear\n");
-#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
-        s_report_thread = GetCurrentThreadId();
-        nv2a_gpu_zpass_reset();
-#endif
-        return;
-    case NV097_SET_ZPASS_PIXEL_COUNT_ENABLE:
-        s_gpu.zpass_enabled = param != 0;
-#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
-        s_report_thread = GetCurrentThreadId();
-        nv2a_gpu_zpass_enable(s_gpu.zpass_enabled);
-#endif
-        return;
+    case NV097_CLEAR_REPORT_VALUE: visibility_reset(); return;
+    case NV097_SET_ZPASS_PIXEL_COUNT_ENABLE: visibility_enable(param != 0); return;
     case NV097_GET_REPORT:
         if (((param & NV097_GET_REPORT_TYPE) >> 24) == NV097_GET_REPORT_TYPE_ZPASS_PIXEL_CNT)
             report_zpass(param & NV097_GET_REPORT_OFFSET);

@@ -160,6 +160,29 @@ static void queue_draw(void)
 
 uint32_t xbox_GpuAddress(uint32_t physical) { return dma_resolve(physical); }
 
+/* The start of a visibility test, or its end: 0 or where the answer goes. */
+static void queue_visibility(uint32_t answer)
+{
+    if (!answer) visibility_reset();
+    visibility_enable(!answer);
+    if (answer) visibility_report((uint8_t *)xbox_GetMemoryOffset() + answer);
+}
+
+/* The next record, with the answers of visibility tests given as they come:
+ * the title may be waiting for one with nothing more to record. */
+static const GpuRecord *queue_wait(void)
+{
+    unsigned spins = 0;
+    while (s_reports_due) {
+        const GpuRecord *record = gpu_queue_next(0);
+        if (record) return record;
+        nv2a_pb_exec_poll_reports();
+        if (spins++ < 400) YieldProcessor();
+        else SwitchToThread();
+    }
+    return gpu_queue_next(1);
+}
+
 void gpu_queue_run(void)
 {
     gpu_front_init();
@@ -168,7 +191,7 @@ void gpu_queue_run(void)
         if (!record) {
             LARGE_INTEGER start, end, frequency;
             QueryPerformanceCounter(&start);
-            record = gpu_queue_next(1);
+            record = queue_wait();
             QueryPerformanceCounter(&end);
             QueryPerformanceFrequency(&frequency);
 #if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
@@ -192,8 +215,10 @@ void gpu_queue_run(void)
             case GPU_OP_MARKER:  nv2a_gpu_host_marker(data[0]); break;
             case GPU_OP_COPY:    surface_copy(data[0], data[1], data[2], data[3], data[4], data[5]); break;
             case GPU_OP_PRESENT: present_frame(); break;
+            case GPU_OP_VISIBILITY: queue_visibility(data[0]); break;
             default: break;
             }
+            if (s_reports_due) nv2a_pb_exec_poll_reports();
         }
         gpu_queue_took(record);
     }
@@ -326,7 +351,8 @@ static int compare_advance(uint32_t op, const GpuRecord **out)
                         op == GPU_OP_DRAW ? "draw" : op == GPU_OP_CLEAR ? "clear" : "present");
             return 0;
         }
-        if (queue_state(s_want, record) || record->op == GPU_OP_MARKER || record->op == GPU_OP_COPY) {
+        if (queue_state(s_want, record) || record->op == GPU_OP_MARKER || record->op == GPU_OP_COPY
+                || record->op == GPU_OP_VISIBILITY) {
             gpu_queue_took(record);
             continue;
         }

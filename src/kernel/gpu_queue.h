@@ -68,6 +68,12 @@ void xbox_GpuMarker(uint32_t value);
 /* A copy between surfaces: guest addresses, bytes a row, rows. */
 void xbox_GpuCopy(uint32_t to, uint32_t to_pitch, uint32_t from, uint32_t from_pitch,
                   uint32_t row_bytes, uint32_t rows);
+/* Visibility tests: how many pixels of the draws between the two pass the
+ * depth test. The answer goes to the 16 bytes at guest address `answer` as the
+ * chip wrote it: a 64-bit time, the count, then 0 in the last word, which is
+ * the title's sign that it is there. */
+void xbox_GpuVisibilityBegin(void);
+void xbox_GpuVisibilityEnd(uint32_t answer);
 /* The frame is finished: show it. */
 void xbox_GpuPresent(void);
 
@@ -83,7 +89,7 @@ void xbox_GpuFlush(void);
 enum {
     GPU_OP_SKIP, GPU_OP_PUT, GPU_OP_PROGRAM, GPU_OP_DRAW, GPU_OP_DRAW_INDEXED,
     GPU_OP_DRAW_INLINE, GPU_OP_DRAW_LIST, GPU_OP_CLEAR, GPU_OP_MARKER,
-    GPU_OP_COPY, GPU_OP_PRESENT, GPU_OP_FENCE
+    GPU_OP_COPY, GPU_OP_PRESENT, GPU_OP_FENCE, GPU_OP_VISIBILITY
 };
 typedef struct GpuRecord {
     uint32_t op, bytes;                 /* bytes: all of it, header included */
