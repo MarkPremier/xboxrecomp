@@ -2815,21 +2815,23 @@ static void bridge_KeInitializeTimerEx(void)
  * absolute due time is treated as immediate, which is wrong in principle and
  * has not come up in practice.
  *
- * ponytail: one thread, a fixed table, and a 10 ms tick, so a due time is late
- * by up to a tick and a periodic timer drifts. Nothing here is scheduling
- * audio off a timer. A title that needs better wants the host's timer queue,
- * not a smaller sleep.
+ * A timer with a DPC is served by the interrupt thread, whose wake is 10 ms or
+ * Windows' tick, so it is late by up to that. One without only wakes who waits
+ * for it, and is on time (kernel_sleep_thread): the XDK's timeSetEvent is made
+ * of these. Serious Sam moves its world and its menus' models by one, 20 times
+ * a second, and on the interrupt thread those steps were 46 to 77 ms apart.
  */
 #define XBOX_MAX_TIMERS 32
 typedef struct {
     uint32_t timer_va;      /* the guest KTIMER, 0 for a free slot */
     uint32_t dpc_va;
-    long long due_ms;       /* host tick when it fires */
+    long long due_100ns;    /* xbox_KeQueryInterruptTime when it fires */
     long      period_ms;    /* 0 for one-shot */
 } XboxTimer;
 static XboxTimer g_timers[XBOX_MAX_TIMERS];
 static CRITICAL_SECTION g_timer_lock;
 static int g_timer_started;
+static HANDLE g_sleep_changed;   /* a timer without a DPC was set */
 
 /* ------------------------------------------------------------------ *
  * NV2A software-method dispatch.
@@ -3103,20 +3105,21 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         xbox_GuestAudioGuardEnter();
         kernel_vblank_routine();
         kernel_drain_dpcs();   /* deferred work, before due timers */
-        now = (long long)GetTickCount64();
+        now = (long long)xbox_KeQueryInterruptTime();
 
         for (i = 0; i < XBOX_MAX_TIMERS; i++) {
             uint32_t dpc, fired_va;
 
             EnterCriticalSection(&g_timer_lock);
-            if (!g_timers[i].timer_va || now < g_timers[i].due_ms) {
+            if (!g_timers[i].timer_va || now < g_timers[i].due_100ns ||
+                (g_sleep_changed && !g_timers[i].dpc_va)) {
                 LeaveCriticalSection(&g_timer_lock);
                 continue;
             }
             fired_va = g_timers[i].timer_va;
             dpc = g_timers[i].dpc_va;
             if (g_timers[i].period_ms > 0)
-                g_timers[i].due_ms = now + g_timers[i].period_ms;
+                g_timers[i].due_100ns = now + g_timers[i].period_ms * 10000ll;
             else
                 g_timers[i].timer_va = 0;      /* one-shot, done */
             LeaveCriticalSection(&g_timer_lock);
@@ -3138,6 +3141,77 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         xbox_GuestAudioGuardLeave();
         xbox_DpcGateLeave();
     }
+}
+
+/* Serves the timers without a DPC, each when it is due. No guest code runs
+ * here, so it needs neither the DPC gate nor a guest stack. */
+static DWORD WINAPI kernel_sleep_thread(LPVOID timer)
+{
+    HANDLE either[2] = {timer, g_sleep_changed};
+
+    for (;;) {
+        long long now, next = -1;
+        LARGE_INTEGER due;
+        int i;
+
+        EnterCriticalSection(&g_timer_lock);
+        now = (long long)xbox_KeQueryInterruptTime();
+        for (i = 0; i < XBOX_MAX_TIMERS; i++) {
+            XboxTimer *t = &g_timers[i];
+            if (!t->timer_va || t->dpc_va)
+                continue;
+            if (now >= t->due_100ns) {
+                uint32_t va = t->timer_va;
+                HANDLE ev = ke_shadow_lookup(va);
+                if (t->period_ms > 0) {
+                    t->due_100ns += t->period_ms * 10000ll;
+                    if (t->due_100ns <= now)      /* held up for longer: not a burst */
+                        t->due_100ns = now + t->period_ms * 10000ll;
+                } else {
+                    t->timer_va = 0;
+                }
+                if (ev) {
+                    BRIDGE_MEM32(va + 4) = 1;     /* SignalState */
+                    SetEvent(ev);
+                }
+                if (!t->timer_va)
+                    continue;
+            }
+            if (next < 0 || t->due_100ns < next)
+                next = t->due_100ns;
+        }
+        LeaveCriticalSection(&g_timer_lock);
+
+        if (next < 0) {
+            WaitForSingleObject(g_sleep_changed, INFINITE);
+            continue;
+        }
+        due.QuadPart = now - next;                /* relative, at least 1 ms */
+        if (SetWaitableTimer((HANDLE)timer, &due, 0, NULL, NULL, FALSE))
+            WaitForMultipleObjects(2, either, FALSE, INFINITE);
+        else
+            WaitForSingleObject(g_sleep_changed, 1);
+    }
+}
+
+/* Without it (g_sleep_changed stays NULL) the interrupt thread serves all. */
+static void kernel_start_sleep_thread(void)
+{
+    HANDLE thread, timer = CreateWaitableTimerExW(NULL, NULL, 2 /* high resolution */, TIMER_ALL_ACCESS);
+
+    if (!timer)                                   /* before Windows 10 1803 */
+        return;
+    g_sleep_changed = CreateEventA(NULL, FALSE, FALSE, NULL);
+    thread = g_sleep_changed ? CreateThread(NULL, 0, kernel_sleep_thread, timer, 0, NULL) : NULL;
+    if (thread) {
+        SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+        CloseHandle(thread);
+        return;
+    }
+    if (g_sleep_changed)
+        CloseHandle(g_sleep_changed);
+    g_sleep_changed = NULL;
+    CloseHandle(timer);
 }
 
 /* Start the timer/interrupt thread once; also the NV2A software-method
@@ -3168,6 +3242,7 @@ static int kernel_start_timer(void)
         return 0;
     }
     CloseHandle(thread);
+    kernel_start_sleep_thread();
     g_timer_started = 1;
     return 1;
 }
@@ -3176,7 +3251,7 @@ static int kernel_start_timer(void)
 static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
                              long period_ms, uint32_t dpc_va)
 {
-    long long delay_ms = (due_100ns < 0) ? (-due_100ns) / 10000 : 0;
+    long long delay = (due_100ns < 0) ? -due_100ns : 0;
     int i, free_slot = -1;
     uint32_t was_set = 0;
 
@@ -3193,17 +3268,19 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
     if (free_slot >= 0) {
         g_timers[free_slot].timer_va  = timer_va;
         g_timers[free_slot].dpc_va    = dpc_va;
-        g_timers[free_slot].due_ms    = (long long)GetTickCount64() + delay_ms;
+        g_timers[free_slot].due_100ns = (long long)xbox_KeQueryInterruptTime() + delay;
         g_timers[free_slot].period_ms = period_ms;
     }
-    LeaveCriticalSection(&g_timer_lock);
-
-    /* A freshly set timer starts unsignaled, like the real KeSetTimer. */
+    /* A freshly set timer starts unsignaled, like the real KeSetTimer. Before
+     * the lock is let go: one that is due at once can fire right after. */
     {
         HANDLE ev = ke_shadow_lookup(timer_va);
         if (ev)
             ResetEvent(ev);
     }
+    LeaveCriticalSection(&g_timer_lock);
+    if (g_sleep_changed && !dpc_va)
+        SetEvent(g_sleep_changed);
     g_eax = was_set;
 }
 

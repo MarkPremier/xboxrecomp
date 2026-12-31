@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.20)
+project(kernel_timers_test C)
+set(CMAKE_C_STANDARD 11)
+add_subdirectory(../.. runtime)
+add_executable(kernel_timers_test test_main.c)
+target_include_directories(kernel_timers_test PRIVATE ../../src/kernel)
+target_link_libraries(kernel_timers_test PRIVATE xboxrecomp)
+enable_testing()
+
+set(XBE ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/conformance/test.xbe)
+add_test(NAME kernel_timers COMMAND kernel_timers_test ${XBE})

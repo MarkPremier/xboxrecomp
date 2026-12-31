@@ -1237,11 +1237,27 @@ VOID __stdcall xbox_DbgBreakPoint(void)
 ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
 {
     /*
-     * Time since boot in NT 100ns units. GetTickCount64 is milliseconds, so
-     * scale by 10,000. Resolution is coarser than the real kernel's, but it is
-     * monotonic, which is the property callers actually depend on.
+     * Time since boot in NT 100ns units, a step every millisecond as on the
+     * console. From the performance counter: GetTickCount64 steps by Windows'
+     * own tick of up to 15.6 ms, and the XDK's timeSetEvent takes the time to
+     * its next call from here.
      */
-    return (ULONGLONG)GetTickCount64() * 10000ULL;
+    static volatile LONGLONG origin;   /* boot, in ms, by the performance counter */
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+    LONGLONG ms, from;
+
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    ms = now.QuadPart / freq.QuadPart * 1000 + now.QuadPart % freq.QuadPart * 1000 / freq.QuadPart;
+    from = InterlockedCompareExchange64(&origin, 0, 0);
+    if (!from) {
+        LONGLONG first = (LONGLONG)GetTickCount64() - ms;
+        if (!first) first = 1;
+        from = InterlockedCompareExchange64(&origin, first, 0);
+        if (!from) from = first;
+    }
+    return (ULONGLONG)(ms + from) * 10000ULL;
 }
 
 /* ============================================================================
