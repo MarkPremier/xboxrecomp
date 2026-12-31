@@ -37,6 +37,9 @@ size_t texture_image_level_bytes(uint32_t format, uint32_t width, uint32_t heigh
 int texture_image_make_levels(TextureImage *image, uint32_t levels);
 /* The alpha of another picture of the same thing, at any size, smoothly. */
 void texture_image_take_alpha(TextureImage *image, const uint32_t *from, uint32_t width, uint32_t height);
+/* Raw deflate data (RFC 1951), as in a zip file: exactly `size` bytes into
+ * `out`; 0 if the data does not have them. */
+int texture_image_inflate(const uint8_t *data, size_t length, uint8_t *out, size_t size);
 
 #ifdef __cplusplus
 }

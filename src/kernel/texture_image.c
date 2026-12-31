@@ -112,17 +112,15 @@ static const uint16_t k_distance_base[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,
 static const uint8_t k_distance_bits[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
 static const uint8_t k_length_order[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
 
-/* Exactly `size` bytes into `out`; 0 if the data does not have them. */
-static int inflate_all(const uint8_t *data, size_t length, uint8_t *out, size_t size)
+int texture_image_inflate(const uint8_t *data, size_t length, uint8_t *out, size_t size)
 {
     Bits bits = {0};
     Codes *literal, *distance;
     size_t done = 0;
     int last = 0, good = 0;
-    if (length < 2 || (data[0] & 15) != 8 || (data[1] & 32) || ((unsigned)data[0] << 8 | data[1]) % 31) return 0;
     if (!(literal = (Codes *)malloc(2 * sizeof *literal))) return 0;
     distance = literal + 1;
-    bits.at = data + 2; bits.end = data + length;
+    bits.at = data; bits.end = data + length;
     while (!last && done < size) {
         unsigned kind;
         uint8_t lengths[320];
@@ -191,6 +189,13 @@ static int inflate_all(const uint8_t *data, size_t length, uint8_t *out, size_t 
 done:
     free(literal);
     return good;
+}
+
+/* The same with zlib's two bytes in front (RFC 1950), as in a PNG. */
+static int inflate_all(const uint8_t *data, size_t length, uint8_t *out, size_t size)
+{
+    if (length < 2 || (data[0] & 15) != 8 || (data[1] & 32) || ((unsigned)data[0] << 8 | data[1]) % 31) return 0;
+    return texture_image_inflate(data + 2, length - 2, out, size);
 }
 
 /* ---- PNG read ---- */
