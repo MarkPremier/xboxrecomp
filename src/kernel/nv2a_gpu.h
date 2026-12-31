@@ -52,6 +52,13 @@ void nv2a_gpu_set_wide_factor(float factor);
  * 3D draws then keep their projection and are only stretched; 2D draws are
  * still squeezed back to 4:3. Off by default. Any thread. */
 void nv2a_gpu_set_wide_title_fov(int on);
+/* For a title's own menus on a wide screen, with the title's view as above:
+ * the 2D picture is moved to the middle 4:3 as a whole, whatever reaches its
+ * edges too, so that the title can draw beyond them (x from 320 - 320 * factor
+ * to 320 + 320 * factor); 3D drawn into a part of the screen moves with it.
+ * What spans the screen from edge to edge still fills it. From the next flip,
+ * off by default. Any thread. */
+void nv2a_gpu_set_wide_layout(int on);
 /* Consecutive flips with no 3D draw on the screen (2D-only screens). */
 int nv2a_gpu_frames_without_3d(void);
 void nv2a_gpu_set_projection_registers(const int *registers, int count);

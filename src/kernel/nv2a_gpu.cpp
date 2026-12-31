@@ -757,6 +757,8 @@ static std::atomic<int> pending_msaa{-1};
 
 static float wide_factor = 1.0f;
 static std::atomic<float> pending_wide_factor{-1.0f};
+static bool wide_layout;                    /* nv2a_gpu_set_wide_layout */
+static std::atomic<int> pending_wide_layout{-1};
 static bool wide_frames = true;             /* this frame's targets are wide */
 static unsigned frames_without_3d, screen_3d_draws;
 
@@ -3384,6 +3386,8 @@ static void apply_target_sizes()
                       *why ? ", " : "", wide_factor, requested);
         wide_factor = requested;
     }
+    int layout = pending_wide_layout.exchange(-1);
+    if (layout >= 0) wide_layout = layout != 0;
     int haze = pending_heat_haze.exchange(-1);
     if (haze >= 0 && haze != heat_haze_mode()) {
         heat_haze = haze;
@@ -3459,6 +3463,11 @@ extern "C" void nv2a_gpu_set_render_scale(float scale)
 extern "C" void nv2a_gpu_set_wide_factor(float factor)
 {
     pending_wide_factor.store(factor >= 1.0f && factor <= 4.0f ? factor : 1.0f);
+}
+
+extern "C" void nv2a_gpu_set_wide_layout(int on)
+{
+    pending_wide_layout.store(on != 0);
 }
 
 /* A title that widens its own field of view for the wide targets (Serious
@@ -4558,7 +4567,7 @@ static void draw_log(const Nv2aGpuDraw &state, uint32_t count)
     std::fprintf(stderr,
                  "[DRAW] %4u tex0 %p %ux%u %02X %016llX blend %u %X/%X ztest %u func %X zwrite %u alpha %u %X/%u "
                  "cull %u stages %X %s count %u topo %u target %ux%u color %p depth %p fog %u %X gen %u final %08X %08X "
-                 "offset %X at %08X\n",
+                 "offset %X at %08X clip %u,%u %ux%u\n",
                  draw_log_index++, (const void *)(t0.disabled ? nullptr : t0.source),
                  t0.width, t0.height, t0.format, (unsigned long long)hash, state.blend_enable, state.blend_source,
                  state.blend_destination, state.depth_enable, state.depth_function, state.depth_mask, state.alpha_enable,
@@ -4566,7 +4575,7 @@ static void draw_log(const Nv2aGpuDraw &state, uint32_t count)
                  state.vertex_program ? "vp" : "ff", count, state.topology, state.width, state.height,
                  (const void *)state.color, (const void *)state.depth, state.fog_enable, state.fog_mode,
                  state.fog_gen_mode, state.combiners.final_input[0], state.combiners.final_input[1],
-                 state.polygon_offset_enable, g_nv2a_pb_ring_va);
+                 state.polygon_offset_enable, g_nv2a_pb_ring_va, state.clip_x, state.clip_y, state.clip_width, state.clip_height);
     /* A 3D draw's view: pixels a unit across at distance 1, the centre, and
      * depth (as a part of its range) at distances 1 and 100. */
     const int projection = projection_register(state);
@@ -7061,6 +7070,16 @@ static void configure_window_clip(const Nv2aGpuDraw &state, Constants &constants
     }
 }
 
+/* A box in a wide target's pixels, moved to the middle 4:3 with the page laid
+ * out there (wide_layout). A side at the target's edge stays there: what goes
+ * on past it is to be seen. */
+static void layout_box(int32_t &left, int32_t &right, uint32_t target_width, float widened)
+{
+    const float centre = (float)target_width * 0.5f;
+    if (left > 0) left = (int32_t)std::floor(centre + ((float)left - centre) / widened);
+    if (right < (int32_t)target_width) right = (int32_t)std::ceil(centre + ((float)right - centre) / widened);
+}
+
 static bool clear_target_rectangle(const Nv2aGpuDraw &state, Surface *surface, DepthSurface *depth,
                                    bool clear_depth, bool clear_stencil, uint32_t color, uint32_t depth_value)
 {
@@ -7122,6 +7141,8 @@ static bool clear_target_rectangle(const Nv2aGpuDraw &state, Surface *surface, D
                       (int32_t)scale_edge((LONG)state.clip_y, guest_height, texture_height),
                       (int32_t)scale_edge((LONG)(state.clip_x + state.clip_width), guest_width, texture_width),
                       (int32_t)scale_edge((LONG)(state.clip_y + state.clip_height), guest_height, texture_height)};
+    const float widened = ((float)texture_width / (float)guest_width) / ((float)texture_height / (float)guest_height);
+    if (wide_layout && widened > 1.001f) layout_box(clip.left, clip.right, texture_width, widened);
     gfx::RasterDesc raster;
     raster.scissor = true;
     gctx->set_raster(raster);
@@ -9463,7 +9484,16 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     }
     bool squeeze_2d = false;
     if (widened > 1.001f) {
-        if (title_fov && projection >= 0) {}   /* the title's own view is as wide */
+        if (title_fov && projection >= 0) {   /* the title's own view is as wide */
+            /* In the menus' layout a view of a part of the screen (a model
+             * beside the text) moves to the middle with the rest. */
+            const bool part = state->clip_width * 10 < state->width * 9 ||
+                              (state->vertex_program && std::fabs(constants.vertex_constants[58][0]) * 20 < (float)state->width * 9);
+            if (wide_layout && part && !visibility_test) {
+                constants.viewport[3] = 1.0f + 1.0f / widened;
+                squeeze_2d = true;
+            }
+        }
         else if (state->fixed_transform && !title_fov)
             scale_fixed_projection(constants.vertex_constants, 0, 1.0f / widened, constants.viewport);
         else if (projection >= 0)
@@ -9471,8 +9501,17 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         else if (!visibility_test && !nv2a_pb_exec_batch_spans(constants.viewport[0])) {
             /* Positive squeezes about the screen's centre, negative about each
              * primitive's own (gs_main). */
-            constants.viewport[3] = (ortho_from_view ? -1.0f : 1.0f) / widened;
+            constants.viewport[3] = wide_layout && title_fov ? 1.0f + 1.0f / widened : (ortho_from_view ? -1.0f : 1.0f) / widened;
             squeeze_2d = true;
+        }
+        if (constants.viewport[3] > 1.0f && clip.left < clip.right) {
+            layout_box(clip.left, clip.right, target_width, widened);
+            for (uint32_t rectangle = 0; rectangle < constants.window_clip_control[1] && rectangle < 8; rectangle++) {
+                auto &bounds = constants.window_clip_rects[rectangle];
+                int32_t left = (int32_t)bounds[0], right = (int32_t)bounds[2];
+                layout_box(left, right, target_width, widened);
+                bounds[0] = (uint32_t)left; bounds[2] = (uint32_t)right;
+            }
         }
     }
     if (surface && depth && nv2a_gpu_ambient_occlusion())
@@ -10066,7 +10105,8 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     region.top = guest_clip.top > 0 ? (UINT)guest_clip.top : 0;
     region.right = guest_clip.right > 0 ? (UINT)guest_clip.right : 0;
     region.bottom = guest_clip.bottom > 0 ? (UINT)guest_clip.bottom : 0;
-    if (region.right > state->width) region.right = state->width;
+    if (region.right > state->width || constants.viewport[3] > 1.0f) region.right = state->width;
+    if (constants.viewport[3] > 1.0f) region.left = 0;   /* moved to the middle: anywhere across */
     if (region.bottom > state->height) region.bottom = state->height;
     region.back = 1;
     bool writes = region.left < region.right && region.top < region.bottom;
