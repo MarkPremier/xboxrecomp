@@ -3052,12 +3052,12 @@ static void emu_macr_p_x1_y0_b(dsp_core_t* dsp)
 
     dsp_mul56(dsp->registers[DSP_REG_X1], dsp->registers[DSP_REG_Y0], source, SIGN_PLUS);
 
-    dsp_rnd56(dsp, dest);
-
     dest[0] = dsp->registers[DSP_REG_B2];
     dest[1] = dsp->registers[DSP_REG_B1];
     dest[2] = dsp->registers[DSP_REG_B0];
     newsr = dsp_add56(source, dest);
+
+    dsp_rnd56(dsp, dest);
 
     dsp->registers[DSP_REG_B2] = dest[0];
     dsp->registers[DSP_REG_B1] = dest[1];
@@ -5352,6 +5352,18 @@ static void emu_pm_2(dsp_core_t* dsp)
     if ((dsp->cur_inst & 0xffff00) == 0x200000) {
         /* Execute parallel instruction */
         opcodes_alu[dsp->cur_inst & BITMASK(8)](dsp);
+        return;
+    }
+
+    /* 0010 0000 001u cccc: IFcc, the operation only on that condition, and
+     * without the u (IFcc.U) no change to the condition codes. */
+    if ((dsp->cur_inst & 0xffe000) == 0x202000) {
+        if (emu_calc_cc(dsp, (dsp->cur_inst >> 8) & BITMASK(4))) {
+            const uint32_t sr = dsp->registers[DSP_REG_SR];
+            opcodes_alu[dsp->cur_inst & BITMASK(8)](dsp);
+            if (!(dsp->cur_inst & 0x1000))
+                dsp->registers[DSP_REG_SR] = (dsp->registers[DSP_REG_SR] & ~0xffu) | (sr & 0xffu);
+        }
         return;
     }
 

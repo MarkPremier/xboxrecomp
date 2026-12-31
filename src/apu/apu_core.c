@@ -986,6 +986,28 @@ static void apu_write_guarded(void (*write)(void *, hwaddr, uint64_t, unsigned i
 #endif
 }
 
+/* RECOMP_APU_DSP_PROBE=<level>: what the title's DSP program makes of each mix
+ * bin. The voices are left out; every 2^15 samples one bin in turn gets a
+ * click of that level, from ten seconds after the start. RECOMP_APU_WAV's
+ * .6ch.raw then holds each bin's response, for native_sound.c to match. */
+static void apu_dsp_probe(float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+{
+    static float level = -1.0f;
+    static unsigned block;
+    if (level < 0.0f) {
+        const char *setting = getenv("RECOMP_APU_DSP_PROBE");
+        level = setting ? (float)atof(setting) : 0.0f;
+    }
+    if (level <= 0.0f) return;
+    memset(mixbins, 0, sizeof(float) * NUM_MIXBINS * NUM_SAMPLES_PER_FRAME);
+    if (block >= 15360u && block % 1024u == 0) {
+        const unsigned bin = (block / 1024u - 15u) % NUM_MIXBINS;
+        mixbins[bin][0] = level;
+        fprintf(stderr, "[APU-PROBE] block %u bin %u\n", block, bin);
+    }
+    block++;
+}
+
 static void se_frame(MCPXAPUState *d)
 {
     mcpx_apu_update_dsp_preference(d);
@@ -1019,6 +1041,7 @@ static void se_frame(MCPXAPUState *d)
         QueryPerformanceCounter(&t0);
         se_stage(d, mixbins, STAGE_VOICES);
         QueryPerformanceCounter(&t1);
+        apu_dsp_probe(mixbins);
         se_stage(d, mixbins, STAGE_DSP);
         QueryPerformanceCounter(&t2);
         mcpx_apu_monitor_frame(d);
@@ -1053,6 +1076,7 @@ static void native_frame(MCPXAPUState *d)
     memset(mixbins, 0, sizeof mixbins);
     QueryPerformanceCounter(&t0);
     se_stage(d, mixbins, STAGE_NATIVE);
+    apu_dsp_probe(mixbins);
     xbox_sound_output(mixbins, &d->monitor.frame_buf[at], &s_native_six[at]);
     QueryPerformanceCounter(&t1);
     mcpx_apu_monitor_frame(d);

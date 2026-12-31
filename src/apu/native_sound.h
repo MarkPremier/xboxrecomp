@@ -11,11 +11,13 @@
  * title keeps them, a stop is over when the call returns, and what has
  * finished is told to a function of the title's (xbox_SoundCreate).
  *
- * The bins' way to the speakers is the one measured of the effects program
- * that ships with the XDK's DirectSound: 0 to 5 are the six speakers, 6 to 9
- * the placed voices' (front left and right, back left and right, half of each
- * also to the LFE), the rest is not heard. Stereo takes the centre and the
- * surrounds at 0.7071.
+ * The bins' way to the speakers: 0 to 5 are the six speakers, 6 to 9 the
+ * placed voices' (front left and right, back left and right), 10 what is sent
+ * to the reverb. A title whose effects image is the XDK's standard one hands
+ * it over (xbox_SoundEffects) and gets that program's reverb and crosstalk
+ * filter, native_effects.c. Without one, the placed bins go to their speakers
+ * as they are and half of each to the LFE, and the rest is not heard. Stereo
+ * takes the centre and the surrounds at 0.7071.
  */
 #pragma once
 
@@ -54,6 +56,12 @@ void xbox_SoundLowPass(int voice, int on, const int16_t cutoff[2], const uint16_
 void xbox_SoundPlace(int voice, const uint8_t *left, const uint8_t *right, int delay);
                                                            /* 31 taps an ear, sign and magnitude; NULL: not placed */
 void xbox_SoundHeadroom(int bin, int halvings);
+
+/* The title's effects image (DownloadEffectsImage): 0 if its program is not
+ * known here, and the mix is then as without one. The effects' settings after
+ * that, from the word `first` of the reverb's on: the next block has them. */
+int  xbox_SoundEffects(const uint8_t *image, uint32_t size);
+void xbox_SoundEffectData(uint32_t first, const uint8_t *words, uint32_t count);
 
 /* A buffer, in samples: it plays to `end`, then from `loop` (-1: stops). */
 void xbox_SoundBuffer(int voice, const uint8_t *data, uint32_t end, int32_t loop);

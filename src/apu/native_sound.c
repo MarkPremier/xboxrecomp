@@ -17,6 +17,7 @@
 #include <emmintrin.h>
 #include "apu_state.h"
 #include "fpconv.h"
+#include "native_effects.h"
 #include "native_sound.h"
 #include "third_party/samplerate/samplerate.h"
 
@@ -839,11 +840,74 @@ static int16_t to_sample(float x)
     return x >= 32767.0f ? 32767 : x <= -32768.0f ? -32768 : (int16_t)lrintf(x);
 }
 
+/* ---- the title's effects on the mix ---- */
+
+#define EFFECT_WORDS 700
+
+static NativeEffects *s_effects, *s_effects_asked;      /* s_ask, as what follows */
+static uint8_t s_effect_data[EFFECT_WORDS * 4];
+static uint32_t s_effect_first, s_effect_end;           /* the words of it to hand over */
+
+int xbox_SoundEffects(const uint8_t *image, uint32_t size)
+{
+    NativeEffects *effects = image ? native_effects_new(image, size) : NULL, *unused;
+    if (!effects) {
+        fprintf(stderr, "[SOUND] the title's effects image is not one known here: no reverb\n");
+        return 0;
+    }
+    EnterCriticalSection(&s_ask);
+    unused = s_effects_asked;
+    s_effects_asked = effects;
+    s_effect_first = s_effect_end = 0;
+    LeaveCriticalSection(&s_ask);
+    native_effects_free(unused);
+    return 1;
+}
+
+void xbox_SoundEffectData(uint32_t first, const uint8_t *words, uint32_t count)
+{
+    if (first >= EFFECT_WORDS || !count) return;
+    if (count > EFFECT_WORDS - first) count = EFFECT_WORDS - first;
+    EnterCriticalSection(&s_ask);
+    /* One stretch: with settings asked for elsewhere and not yet taken, all
+     * that lies between is as last given too. */
+    memcpy(s_effect_data + first * 4, words, count * 4);
+    if (s_effect_first == s_effect_end) { s_effect_first = first; s_effect_end = first + count; }
+    else {
+        if (first < s_effect_first) s_effect_first = first;
+        if (first + count > s_effect_end) s_effect_end = first + count;
+    }
+    LeaveCriticalSection(&s_ask);
+}
+
+static bool effects_play(float bins[NUM_MIXBINS][BLOCK])
+{
+    int32_t mix[NUM_MIXBINS][BLOCK];
+    NativeEffects *unused = NULL;
+    EnterCriticalSection(&s_ask);
+    if (s_effects_asked) { unused = s_effects; s_effects = s_effects_asked; s_effects_asked = NULL; }
+    if (s_effects && s_effect_end > s_effect_first) {
+        native_effects_keep(s_effects, s_effect_data);
+        native_effects_set(s_effects, s_effect_first, s_effect_data + s_effect_first * 4, s_effect_end - s_effect_first);
+    }
+    s_effect_first = s_effect_end = 0;
+    LeaveCriticalSection(&s_ask);
+    native_effects_free(unused);
+    if (!s_effects) return false;
+    for (int b = 0; b < NUM_MIXBINS; b++)
+        for (int i = 0; i < BLOCK; i++) mix[b][i] = (int32_t)(float_to_24b(bins[b][i]) << 8) >> 8;
+    native_effects_block(s_effects, mix);
+    for (int b = 0; b < 6; b++)
+        for (int i = 0; i < BLOCK; i++) bins[b][i] = (float)mix[b][i] / 8388608.0f;
+    return true;
+}
+
 /* Left, centre, right, left surround, right surround, LFE, as the console's
  * six channels are ordered; and the two. */
 void xbox_sound_output(float bins[NUM_MIXBINS][BLOCK], int16_t stereo[BLOCK][2], int16_t six[BLOCK][6])
 {
     const float fold = 0.70710678f;
+    if (effects_play(bins)) memset(bins[6], 0, 4 * sizeof bins[0]);    /* they are in the speakers' now */
     for (int i = 0; i < BLOCK; i++) {
         const float left = bins[0][i] + bins[6][i], right = bins[1][i] + bins[7][i], centre = bins[2][i];
         const float back_left = bins[4][i] + bins[8][i], back_right = bins[5][i] + bins[9][i];
