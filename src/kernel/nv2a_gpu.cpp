@@ -750,7 +750,12 @@ static float render_scale()
  *
  * A frame with no 3D draw on the screen (a loading screen, a menu) is a 2D
  * picture made for 4:3: two in a row and the targets go back to 4:3 until a
- * 3D draw comes back. */
+ * 3D draw comes back. Not in a wide layout, whose 2D is placed for it: black
+ * frames between a page and a level are no 4:3 picture.
+ *
+ * What is asked for applies from the next flip, or at once while nothing is
+ * drawn on the screen in this frame (wide_at_frame_start): a title that asks
+ * as it starts a frame has that frame in its new shape already. */
 /* MSAA: samples per pixel of the screen-shaped targets, 1 for none. */
 static UINT msaa_samples = 1;
 static std::atomic<int> pending_msaa{-1};
@@ -761,6 +766,7 @@ static bool wide_layout;                    /* nv2a_gpu_set_wide_layout */
 static std::atomic<int> pending_wide_layout{-1};
 static bool wide_frames = true;             /* this frame's targets are wide */
 static unsigned frames_without_3d, screen_3d_draws;
+static unsigned screen_draws;               /* in this frame, 2D ones too */
 
 extern "C" void xbox_FramebufferSize(uint32_t *width, uint32_t *height);
 
@@ -3413,8 +3419,8 @@ static void apply_target_sizes()
         for (auto &surface : depth_surfaces) create_ms_depth(surface);
     }
     frames_without_3d = screen_3d_draws ? 0 : frames_without_3d + 1;
-    screen_3d_draws = 0;
-    bool wide = frames_without_3d < 2;
+    screen_3d_draws = screen_draws = 0;
+    bool wide = wide_layout || frames_without_3d < 2;
     if (wide != wide_frames) {
         wide_frames = wide;
         if (wide_factor != 1.0f)
@@ -3422,6 +3428,28 @@ static void apply_target_sizes()
                           *why ? ", " : "", wide ? "3D frames, wide" : "2D frames, 4:3");
     }
     if (*why) resize_targets(why);
+}
+
+/* Before the first draw on the screen in a frame: a widescreen shape asked for
+ * since the flip, and a 3D view after 2D frames, have the whole frame. Only
+ * clears came before, and what they left is stretched with the targets. */
+static void wide_at_frame_start(bool draws_3d)
+{
+    float requested = pending_wide_factor.exchange(-1.0f);
+    int layout = pending_wide_layout.exchange(-1);
+    bool changed = requested > 0.0f && requested != wide_factor;
+    if (changed) wide_factor = requested;
+    if (layout >= 0) wide_layout = layout != 0;
+    if (!wide_frames && (changed || wide_layout || draws_3d)) {
+        wide_frames = true;
+        frames_without_3d = 0;
+        changed = changed || wide_factor != 1.0f;
+    }
+    if (!changed) return;
+    dlaa_allowed.store(dlaa_wanted.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    char why[64];
+    std::snprintf(why, sizeof why, "a frame starts at widescreen %.3g", wide_factor);
+    resize_targets(why);
 }
 
 /* Samples per pixel of the screen's targets: 1 (off), 2, 4 or 8, from the next
@@ -7094,13 +7122,16 @@ static bool view_not_widened(const Nv2aGpuDraw &state, const float (*constants)[
 }
 
 /* A box in a wide target's pixels, moved to the middle 4:3 with the page laid
- * out there (wide_layout). A side at the target's edge stays there: what goes
- * on past it is to be seen. */
+ * out there (wide_layout). One as wide as the target stays: what goes on past
+ * the middle is to be seen. One at a single edge is a small box that slides
+ * in and was cut there; it moves whole, or its contents (a gauge's repeating
+ * fill) would run on to the real edge. */
 static void layout_box(int32_t &left, int32_t &right, uint32_t target_width, float widened)
 {
     const float centre = (float)target_width * 0.5f;
-    if (left > 0) left = (int32_t)std::floor(centre + ((float)left - centre) / widened);
-    if (right < (int32_t)target_width) right = (int32_t)std::ceil(centre + ((float)right - centre) / widened);
+    if (left <= 0 && right >= (int32_t)target_width) return;
+    left = (int32_t)std::floor(centre + ((float)left - centre) / widened);
+    right = (int32_t)std::ceil(centre + ((float)right - centre) / widened);
 }
 
 static bool clear_target_rectangle(const Nv2aGpuDraw &state, Surface *surface, DepthSurface *depth,
@@ -9204,6 +9235,11 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         (!depth_only && (state->pitch < state->width * state->bytes_per_pixel ||
                          (state->bytes_per_pixel != 4 && state->bytes_per_pixel != 2))) ||
         (state->combiners.control & 255u) > 8 || !initialize_pipeline()) return 0;
+    if (!depth_only && screen_shaped(state->width, state->height) && !screen_draws++) {
+        const int projection = projection_register(*state);
+        const float *w_row = projection >= 0 && projection + 3 < 192 ? state->vertex_constants[projection + 3] : nullptr;
+        wide_at_frame_start(w_row && std::fabs(w_row[0]) + std::fabs(w_row[1]) + std::fabs(w_row[2]) >= 1e-6f);
+    }
     occlusion_layered(*state);
     uint32_t haze_stages = heat_haze_stages(*state);
     gfx::Texture *shadow_stage_limit = nullptr;   /* shadow_limit_map, for the stage in shadow_limited */
