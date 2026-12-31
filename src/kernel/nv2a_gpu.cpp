@@ -7070,6 +7070,29 @@ static void configure_window_clip(const Nv2aGpuDraw &state, Constants &constants
     }
 }
 
+/* Whether a 3D draw's view is as the title makes it for 4:3: of a part of the
+ * screen, or with a unit as many pixels across as up. In one widened for the
+ * target it is that many fewer across. */
+static bool view_not_widened(const Nv2aGpuDraw &state, const float (*constants)[4], int projection, float widened)
+{
+    if (state.clip_width * 10 < state.width * 9) return true;
+    if (projection + 4 > 192) return false;
+    const float (*rows)[4] = constants + projection, *w = rows[3];
+    const float forward = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+    if (!(forward > 1e-12f)) return false;
+    float focal[2];
+    for (int row = 0; row < 2; row++) {
+        const float centre = (rows[row][0] * w[0] + rows[row][1] * w[1] + rows[row][2] * w[2]) / forward;
+        float sum = 0;
+        for (int component = 0; component < 3; component++) {
+            const float beside = rows[row][component] - centre * w[component];
+            sum += beside * beside;
+        }
+        focal[row] = std::sqrt(sum) * (state.vertex_program ? std::fabs(constants[58][row]) : 1.0f);
+    }
+    return focal[0] * widened > focal[1] * (1 + widened) * 0.5f;
+}
+
 /* A box in a wide target's pixels, moved to the middle 4:3 with the page laid
  * out there (wide_layout). A side at the target's edge stays there: what goes
  * on past it is to be seen. */
@@ -9485,11 +9508,9 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
     bool squeeze_2d = false;
     if (widened > 1.001f) {
         if (title_fov && projection >= 0) {   /* the title's own view is as wide */
-            /* In the menus' layout a view of a part of the screen (a model
+            /* In the menus' layout a view the title did not widen (a model
              * beside the text) moves to the middle with the rest. */
-            const bool part = state->clip_width * 10 < state->width * 9 ||
-                              (state->vertex_program && std::fabs(constants.vertex_constants[58][0]) * 20 < (float)state->width * 9);
-            if (wide_layout && part && !visibility_test) {
+            if (wide_layout && !visibility_test && view_not_widened(*state, constants.vertex_constants, projection, widened)) {
                 constants.viewport[3] = 1.0f + 1.0f / widened;
                 squeeze_2d = true;
             }
