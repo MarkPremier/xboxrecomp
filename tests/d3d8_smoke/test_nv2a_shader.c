@@ -6,6 +6,7 @@
 #include <time.h>
 #include <windows.h>
 #include "kernel/nv2a_gpu.h"
+#include "kernel/state_save.h"
 #include "kernel/xbox_memory_layout.h"
 #include "d3d/d3d8_swizzle.h"
 
@@ -94,6 +95,10 @@ int xbox_FramebufferWantsPixels(void) { return 0; }
 void xbox_FramebufferSetDirectPresent(void) {}
 void xbox_FramebufferFrameShown(void) {}
 void xbox_Nv2aFrameCounterFlip(void) {}
+/* No state is saved here. */
+int xbox_StateBlock(XboxState *state, const char *name, uint32_t version) { (void)state; (void)name; (void)version; return 0; }
+void xbox_StateBytes(XboxState *state, void *data, size_t bytes) { (void)state; (void)data; (void)bytes; }
+void xbox_StateRefuse(XboxState *state, const char *why) { (void)state; (void)why; }
 
 typedef struct TestVertex {
     float position[4], diffuse[4], texture0[4], texture1[4];
