@@ -49,6 +49,19 @@ LGPL-2.1-or-later — extracted from xemu
   satisfies that.
 
 
+MIT - SMAA
+----------
+
+  https://github.com/iryoku/smaa (71c806a838bdd7d517df19192a20f0c61b3ca29d)
+
+    src/kernel/smaa/smaa_hlsl.h, AreaTex.h, SearchTex.h
+                          Subpixel Morphological Anti-Aliasing
+                          (c) 2013 Jorge Jimenez, Jose I. Echevarria,
+                          Belen Masia, Fernando Navarro, Diego Gutierrez
+
+  The full text is in src/kernel/smaa/LICENSE.txt.
+
+
 Derived algorithms — credited, independently implemented
 --------------------------------------------------------
 

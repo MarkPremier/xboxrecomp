@@ -2041,8 +2041,14 @@ public:
         VkSemaphore semaphore = acquired_[acquire_next_];
         VkResult result = vkAcquireNextImageKHR(engine_.device, chain_, UINT64_MAX, semaphore, VK_NULL_HANDLE, &index_);
         if (result == VK_ERROR_OUT_OF_DATE_KHR) {
-            engine_.WaitIdle();
-            return create(width_, height_, mode_);
+            /* Once, not for as long as the system says so (a window in the
+             * middle of a change): the next present tries again. */
+            if (remaking_) return false;
+            remaking_ = true;
+            settle();
+            bool made = create(width_, height_, mode_);
+            remaking_ = false;
+            return made;
         }
         if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
             std::fprintf(stderr, "[VULKAN] acquire: %s\n", ResultName(result));
@@ -2062,8 +2068,7 @@ public:
 
     bool resize(uint32_t width, uint32_t height) override
     {
-        engine_.WaitIdle();
-        vkDeviceWaitIdle(engine_.device);
+        settle();
         /* The image acquired is given up with the chain it came from: a new
          * chain, from scratch. */
         drop_images();
@@ -2100,6 +2105,23 @@ private:
         return immediate ? VK_PRESENT_MODE_IMMEDIATE_KHR : mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
     }
 
+    /* Before a chain goes: all work done, and its last present too, which
+     * still waits on a semaphore that goes with it. */
+    void settle()
+    {
+        engine_.WaitIdle();
+        vkDeviceWaitIdle(engine_.device);
+    }
+
+    /* Whether the chain is another size than the window by now. */
+    bool outgrown() const
+    {
+        VkSurfaceCapabilitiesKHR caps = {};
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(engine_.physical, surface_, &caps) != VK_SUCCESS) return true;
+        return caps.currentExtent.width != 0xFFFFFFFF && caps.currentExtent.width && caps.currentExtent.height &&
+               (caps.currentExtent.width != width_ || caps.currentExtent.height != height_);
+    }
+
     /* The images' textures let go of everywhere (the chain is about to go). */
     void drop_images()
     {
@@ -2114,7 +2136,9 @@ private:
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR chain_ = VK_NULL_HANDLE;
     VkFormat format_ = VK_FORMAT_B8G8R8A8_UNORM;
-    VkPresentModeKHR mode_ = VK_PRESENT_MODE_FIFO_KHR;
+    VkPresentModeKHR mode_ = VK_PRESENT_MODE_FIFO_KHR, wanted_ = VK_PRESENT_MODE_FIFO_KHR;
+    int interval_ = -1;        /* the setting wanted_ is for */
+    bool remaking_ = false;
     std::vector<VkImage> images_;
     std::vector<gfx::Ref<VTexture>> textures_;
     gfx::Ref<VTexture> none_;
@@ -2493,10 +2517,16 @@ bool VSwapChain::present(int interval)
     report_stats(device_);
     if (engine_.lost) return false;
     engine_.SavePipelineCache(context_.pipeline_count(), false);
-    VkPresentModeKHR wanted = pick_mode(engine_, surface_, interval);
+    /* Asked for when the setting changes, not each frame: on Linux it is a
+     * question to the window system. */
+    if (interval != interval_) {
+        interval_ = interval;
+        wanted_ = pick_mode(engine_, surface_, interval);
+    }
+    VkPresentModeKHR wanted = wanted_;
     if (!have_image_) {   /* minimised, or the chain could not be made */
         engine_.Submit();
-        if (wanted != mode_ || !chain_) create(width_, height_, wanted);
+        if (wanted != mode_ || !chain_) { settle(); create(width_, height_, wanted); }
         else acquire();
         Sleep(interval ? 16 : 1);
         return true;
@@ -2538,8 +2568,11 @@ bool VSwapChain::present(int interval)
     presents_++;
     uint32_t latency = std::min<uint32_t>(max_latency_, 7);
     if (presents_ > latency) engine_.Wait(present_values_[(presents_ - 1 - latency) % 8]);
-    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR || wanted != mode_) {
-        engine_.WaitIdle();
+    /* "Suboptimal" is often for good (a compositor that scales or turns the
+     * picture, as the Steam Deck's may): a new chain would be so too, and was
+     * made every frame. Only one of another size helps. */
+    if (result == VK_ERROR_OUT_OF_DATE_KHR || wanted != mode_ || (result == VK_SUBOPTIMAL_KHR && outgrown())) {
+        settle();
         create(width_, height_, wanted);
     } else if (result == VK_ERROR_DEVICE_LOST) {
         engine_.lost = true;

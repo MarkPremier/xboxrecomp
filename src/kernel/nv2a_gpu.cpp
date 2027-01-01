@@ -7308,10 +7308,11 @@ extern "C" void nv2a_gpu_allow_dlaa(int allowed)
 }
 
 /* 0 off, 1 the TAA here, 2 NVIDIA DLSS (DLAA) through dlss_bridge.dll,
- * which falls back to the TAA here when it cannot run. */
+ * which falls back to the TAA here when it cannot run, 3 SMAA (smaa_resolve):
+ * nothing temporal, but done to the scene at the same place, before the HUD. */
 extern "C" void nv2a_gpu_set_taa(int mode)
 {
-    taa_setting.store(mode <= 0 ? 0 : mode >= 2 ? 2 : 1);
+    taa_setting.store(mode <= 0 ? 0 : mode == 1 || mode == 3 ? mode : 2);
 }
 
 static struct {
@@ -7337,25 +7338,45 @@ static struct {
     const uint8_t *scene_depth = nullptr;   /* the depth its 3D draws used (DLSS) */
     bool pending = false, resolved = false, motion_ready = false;
     uint32_t jitter_index = 0;
+    bool smaa = false;      /* this frame's scene is SMAA's: no jitter, no motion */
     float jitter[2] = {};   /* this frame's offset in target pixels */
     /* trace */
     uint64_t draws = 0, motion_draws = 0, matched = 0, by_program = 0, unmatched = 0, late_3d = 0;
     uint64_t resolves_2d = 0, resolves_sampled = 0, resolves_flip = 0, frames = 0;
 } taa_frame;
 
-static bool taa_active()
+static int taa_mode()
 {
     int setting = taa_setting.load(std::memory_order_relaxed);
     if (setting < 0) {
         const char *value = std::getenv("RECOMP_TAA");
-        /* RECOMP_TAA=1 the TAA here, =2 DLSS. */
-        setting = !value || !*value || std::strcmp(value, "0") == 0 ? 0 : std::atoi(value) >= 2 ? 2 : 1;
+        /* RECOMP_TAA=1 the TAA here, =2 DLSS, =3 SMAA. */
+        setting = !value || !*value || std::strcmp(value, "0") == 0 ? 0 : std::atoi(value) == 3 ? 3 : std::atoi(value) >= 2 ? 2 : 1;
         int expected = -1;
         taa_setting.compare_exchange_strong(expected, setting);
         setting = taa_setting.load();
     }
+    return setting;
+}
+
+static bool taa_active()
+{
+    int setting = taa_mode();
     /* Each draw's constants of the frame before go beside its own (cbuffer b2). */
-    return setting > 0 && gpu && gpu->capabilities().constant_offsets && !taa.failed;
+    return (setting == 1 || setting == 2) && gpu && gpu->capabilities().constant_offsets && !taa.failed;
+}
+
+/* SMAA 1x: its three passes' targets and the two tables it looks areas up in. */
+static struct {
+    gfx::Ref<gfx::Shader> edge, weight, blend;
+    gfx::Ref<gfx::Texture> area, search, input, edges, weights;
+    gfx::Ref<gfx::Sampler> linear, point;
+    bool failed = false;
+} smaa;
+
+static bool smaa_active()
+{
+    return taa_mode() == 3 && gpu && !smaa.failed;
 }
 
 static bool taa_trace()
@@ -8052,10 +8073,136 @@ static int dlss_run(gfx::Texture *color, gfx::Texture *depth, gfx::Texture *moti
 
 enum { TAA_AT_2D, TAA_AT_SAMPLE, TAA_AT_FLIP };
 
+/* ── SMAA (nv2a_gpu_set_taa(3)) ────────────────────────────────────────────
+ *
+ * Subpixel Morphological Anti-Aliasing (Jimenez and others, 2012), the
+ * authors' own shader (smaa/) at its High preset: the edges of the finished
+ * picture are found by brightness, the shape each makes along its length
+ * gives how much of a pixel it covers, and the two sides are blended by that.
+ * One frame only: no trails and no softening of what is not an edge. */
+#include "smaa/smaa_hlsl.h"
+#include "smaa/AreaTex.h"
+#include "smaa/SearchTex.h"
+
+static gfx::Ref<gfx::Texture> smaa_target(UINT width, UINT height)
+{
+    gfx::TextureDesc description;
+    description.width = width; description.height = height;
+    description.format = gfx::Format::BGRA8;
+    description.usage = gfx::RenderTarget | gfx::Sampled;
+    return gpu->create_texture(description);
+}
+
+/* A table of one or two bytes a texel, as the RGBA8 every backend has. */
+static gfx::Ref<gfx::Texture> smaa_table(const unsigned char *bytes, UINT width, UINT height, UINT channels)
+{
+    std::vector<uint32_t> texels((size_t)width * height);
+    for (size_t i = 0; i < texels.size(); i++)
+        texels[i] = bytes[i * channels] | (channels > 1 ? (uint32_t)bytes[i * channels + 1] << 8 : 0) | 0xFF000000u;
+    gfx::TextureDesc description;
+    description.width = width; description.height = height;
+    description.format = gfx::Format::RGBA8;
+    description.usage = gfx::Sampled | gfx::Immutable;
+    gfx::SubresourceData data = {texels.data(), width * 4, width * height * 4};
+    return gpu->create_texture(description, &data);
+}
+
+static bool smaa_pipeline()
+{
+    if (smaa.failed) return false;
+    if (smaa.blend) return true;
+    /* The porting macros its header asks for, with registers of our own. */
+    std::string text =
+        "cbuffer Smaa:register(b0){float4 size;};\n"
+        "SamplerState LinearSampler:register(s0);SamplerState PointSampler:register(s1);\n"
+        "#define SMAA_RT_METRICS float4(size.zw,size.xy)\n"
+        "#define SMAA_PRESET_HIGH 1\n#define SMAA_CUSTOM_SL 1\n"
+        "#define SMAATexture2D(tex) Texture2D<float4> tex\n#define SMAATexturePass2D(tex) tex\n"
+        "#define SMAASampleLevelZero(tex,c) tex.SampleLevel(LinearSampler,c,0)\n"
+        "#define SMAASampleLevelZeroPoint(tex,c) tex.SampleLevel(PointSampler,c,0)\n"
+        "#define SMAASampleLevelZeroOffset(tex,c,o) tex.SampleLevel(LinearSampler,c,0,o)\n"
+        "#define SMAASample(tex,c) tex.SampleLevel(LinearSampler,c,0)\n"
+        "#define SMAASamplePoint(tex,c) tex.SampleLevel(PointSampler,c,0)\n"
+        "#define SMAASampleOffset(tex,c,o) tex.SampleLevel(LinearSampler,c,0,o)\n"
+        "#define SMAA_FLATTEN [flatten]\n#define SMAA_BRANCH [branch]\n";
+    for (const char *piece : smaa_hlsl) text += piece;
+    /* What its vertex shaders work out is linear across the screen, so the
+     * pixel shaders can: one triangle's vertex shader serves every pass. */
+    text +=
+        "\nTexture2D<float4> colorTex:register(t0);Texture2D<float4> edgesTex:register(t1);"
+        "Texture2D<float4> areaTex:register(t2);Texture2D<float4> searchTex:register(t3);\n"
+        "float4 edge_ps(float4 p:SV_Position):SV_Target{float2 uv=p.xy*size.zw;float4 o[3];SMAAEdgeDetectionVS(uv,o);"
+        "return float4(SMAALumaEdgeDetectionPS(uv,o,colorTex),0,0);}\n"
+        "float4 weight_ps(float4 p:SV_Position):SV_Target{float2 uv=p.xy*size.zw,pixel;float4 o[3];"
+        "SMAABlendingWeightCalculationVS(uv,pixel,o);"
+        "return SMAABlendingWeightCalculationPS(uv,pixel,o,edgesTex,areaTex,searchTex,float4(0,0,0,0));}\n"
+        /* the title's own alpha stays: it may blend with it */
+        "float4 blend_ps(float4 p:SV_Position):SV_Target{float2 uv=p.xy*size.zw;float4 o;SMAANeighborhoodBlendingVS(uv,o);"
+        "return float4(SMAANeighborhoodBlendingPS(uv,o,colorTex,edgesTex).rgb,colorTex.Load(int3(p.xy,0)).a);}\n";
+    ULONGLONG started = GetTickCount64();
+    smaa.edge = make_shader(gfx::Stage::Pixel, text.data(), text.size(), "SMAA", "edge_ps");
+    smaa.weight = make_shader(gfx::Stage::Pixel, text.data(), text.size(), "SMAA", "weight_ps");
+    smaa.area = smaa_table(areaTexBytes, AREATEX_WIDTH, AREATEX_HEIGHT, 2);
+    smaa.search = smaa_table(searchTexBytes, SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT, 1);
+    gfx::SamplerDesc sampler;
+    sampler.u = sampler.v = sampler.w = gfx::Address::Clamp;
+    sampler.min = sampler.mag = sampler.mip = gfx::Filter::Linear;
+    smaa.linear = gpu->create_sampler(sampler);
+    sampler.min = sampler.mag = sampler.mip = gfx::Filter::Point;
+    smaa.point = gpu->create_sampler(sampler);
+    if (smaa.edge && smaa.weight && smaa.area && smaa.search && smaa.linear && smaa.point)
+        smaa.blend = make_shader(gfx::Stage::Pixel, text.data(), text.size(), "SMAA", "blend_ps");
+    if (!smaa.blend) {
+        std::fprintf(stderr, "[SMAA] unavailable\n");
+        smaa.failed = true;
+        return false;
+    }
+    std::fprintf(stderr, "[SMAA] on, %llu ms\n", (unsigned long long)(GetTickCount64() - started));
+    return true;
+}
+
+static void smaa_resolve(Surface &surface)
+{
+    if (!surface.texture || !taa_pipeline() || !smaa_pipeline()) return;   /* taa_pipeline: its triangle over the screen */
+    UINT width = surface.texture_width, height = surface.texture_height;
+    gfx::Texture *input = snapshot_color(surface, smaa.input);
+    if (!input) return;
+    if (!smaa.edges || smaa.edges->desc().width != width || smaa.edges->desc().height != height) {
+        smaa.edges = smaa_target(width, height);
+        smaa.weights = smaa_target(width, height);
+    }
+    if (!smaa.edges || !smaa.weights) { smaa.edges.reset(); smaa.weights.reset(); return; }
+    gfx::Upload parameters = gctx->upload(gfx::UploadKind::Constants, 16, 256);
+    if (!parameters.cpu) return;
+    const float values[4] = {(float)width, (float)height, 1.0f / width, 1.0f / height};
+    std::memcpy(parameters.cpu, values, sizeof values);
+    const float zero[4] = {};
+    gfx::Sampler *samplers[2] = {smaa.linear.get(), smaa.point.get()};
+    auto pass = [&](gfx::Texture *target, gfx::Shader *shader, gfx::Texture *first, gfx::Texture *second) {
+        taa_unbind_textures(12);
+        taa_pass_state(target, shader, width, height);
+        gfx::Texture *sources[4] = {first, second, smaa.area.get(), smaa.search.get()};
+        gctx->set_textures(0, 4, sources);
+        gctx->set_samplers(0, 2, samplers);
+        gctx->set_constants(gfx::PixelStage, 0, parameters);
+        gctx->draw(3, 0);
+    };
+    gctx->clear_color(smaa.edges.get(), zero);   /* pixels with no edge are not written */
+    pass(smaa.edges.get(), smaa.edge.get(), input, nullptr);
+    pass(smaa.weights.get(), smaa.weight.get(), nullptr, smaa.edges.get());
+    pass(surface.texture.get(), smaa.blend.get(), input, smaa.weights.get());
+    taa_unbind_textures(4);
+    gctx->set_targets(nullptr, nullptr);
+    if (surface.ms_texture) { surface.ms_stale = true; surface.ms_newer = false; }
+    gfx::Box all = {0, 0, 0, surface.width, surface.height, 1};
+    mark_written_region(surface, all);
+}
+
 static void taa_resolve(Surface &surface, int at)
 {
     taa_frame.pending = false;
     taa_frame.resolved = true;
+    if (taa_frame.smaa) { smaa_resolve(surface); return; }
     (at == TAA_AT_FLIP ? taa_frame.resolves_flip : at == TAA_AT_SAMPLE ? taa_frame.resolves_sampled : taa_frame.resolves_2d)++;
     if (!taa_pipeline() || !surface.texture) return;
     UINT width = surface.texture_width, height = surface.texture_height;
@@ -8252,7 +8399,7 @@ static void taa_end_frame(const void *presented)
     }
     taa_frame.scene = nullptr;
     taa_frame.scene_depth = nullptr;
-    taa_frame.pending = taa_frame.resolved = taa_frame.motion_ready = false;
+    taa_frame.pending = taa_frame.resolved = taa_frame.motion_ready = taa_frame.smaa = false;
     taa_frame.jitter_index++;
     taa_jitter(taa_frame.jitter_index, taa_frame.jitter);
     taa_motion.now ^= 1;
@@ -8261,6 +8408,7 @@ static void taa_end_frame(const void *presented)
     taa_motion.by_program[taa_motion.now].clear();
     taa_motion.seen.clear();
     if (!taa_active() && (taa.motion || taa.history[0])) taa_release();
+    if (!smaa_active() && smaa.input) { smaa.input.reset(); smaa.edges.reset(); smaa.weights.reset(); }
 }
 
 /* Ambient occlusion (nv2a_gpu_set_ambient_occlusion; issue #60): corners,
@@ -9602,7 +9750,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
                 break;
             }
     }
-    if (surface && (taa_frame.pending || taa_active()) && taa_scene_surface(*surface)) {
+    if (surface && (taa_frame.pending || taa_active() || smaa_active()) && taa_scene_surface(*surface)) {
         if (projection < 0) {
             if (taa_frame.pending && taa_frame.scene == surface->memory &&
                     !(occlusion_layer_high.load() > 0 && state->depth_enable))
@@ -9615,6 +9763,9 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             if (taa_draw && depth) taa_frame.scene_depth = depth->memory;
             taa_writes_motion = taa_draw && taa_frame.motion_ready && !state->blend_enable &&
                                 (state->color_mask & 0x10100u) == 0x10100u;
+        } else if (smaa_active() && !taa_frame.scene) {   /* nothing for the draw: only where the scene ends */
+            taa_frame.scene = surface->memory;
+            taa_frame.pending = taa_frame.smaa = true;
         }
     }
     constants.depth_range[0] = depth_clip_min; constants.depth_range[1] = depth_clip_max;
