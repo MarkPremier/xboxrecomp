@@ -469,6 +469,17 @@ void gs_main(triangle Pixel vertices[3],inout TriangleStream<Pixel> stream) {
  }
  /* Over 1: laid out in the middle 4:3 as a whole, edges and all. */
  if(viewport.w>1)squeeze=viewport.w-1;
+ /* Under -1: as between 0 and 1, but a small primitive that reaches an edge
+    (a letter of a menu entry that slides in from the side) goes to the
+    middle too; only a fill is carried on to the real edge. */
+ if(viewport.w<-1) {
+  float low=1e30,high=-1e30;
+  [unroll]for(uint vertex=0;vertex<3;vertex++) {
+   float x=vertices[vertex].position.w!=0?vertices[vertex].position.x/vertices[vertex].position.w:0;
+   low=min(low,x);high=max(high,x);
+  }
+  if((low>-0.98 && high<0.98) || high-low<0.2)squeeze=-viewport.w-1;
+ }
  /* Early depth: each pixel writes its own depth (finish_pixel), so the
     rasterised z is only the early depth test's, and for a pixel declared
     SV_DepthGreaterEqual it must never be above the depth written. That
@@ -540,6 +551,17 @@ void gs_lines_main(line Pixel vertices[2],inout LineStream<Pixel> stream) {
  }
  /* Over 1: laid out in the middle 4:3 as a whole, edges and all. */
  if(viewport.w>1)squeeze=viewport.w-1;
+ /* Under -1: as between 0 and 1, but a small primitive that reaches an edge
+    (a letter of a menu entry that slides in from the side) goes to the
+    middle too; only a fill is carried on to the real edge. */
+ if(viewport.w<-1) {
+  float low=1e30,high=-1e30;
+  [unroll]for(uint vertex=0;vertex<2;vertex++) {
+   float x=vertices[vertex].position.w!=0?vertices[vertex].position.x/vertices[vertex].position.w:0;
+   low=min(low,x);high=max(high,x);
+  }
+  if((low>-0.98 && high<0.98) || high-low<0.2)squeeze=-viewport.w-1;
+ }
  float anchor=0;
  if(viewport.w<0 && viewport.w>-1) {
   /* The centre of its bounding box, which both triangles of a quad share. */
@@ -565,6 +587,7 @@ void gs_points_main(point Pixel vertices[1],inout PointStream<Pixel> stream) {
  Pixel result=vertices[0];
  if(viewport.w>0 && viewport.w<1) result.position.x*=viewport.w;
  if(viewport.w>1) result.position.x*=viewport.w-1;
+ if(viewport.w<-1) result.position.x*=-viewport.w-1;
  stream.Append(result);
 }
 float4 mapped(float4 registers[16], uint encoded, bool alpha) {

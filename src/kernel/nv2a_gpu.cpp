@@ -9557,8 +9557,11 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
             for (int component = 0; component < 4; component++) constants.vertex_constants[projection][component] /= widened;
         else if (!visibility_test && !nv2a_pb_exec_batch_spans(constants.viewport[0])) {
             /* Positive squeezes about the screen's centre, negative about each
-             * primitive's own (gs_main). */
-            constants.viewport[3] = wide_layout && title_fov ? 1.0f + 1.0f / widened : (ortho_from_view ? -1.0f : 1.0f) / widened;
+             * primitive's own (gs_main); under -1, about the centre with the
+             * small ones at the edges too (Serious Sam's menus over a level). */
+            constants.viewport[3] = wide_layout && title_fov ? 1.0f + 1.0f / widened :
+                                    ortho_from_view ? -1.0f / widened :
+                                    title_fov ? -1.0f - 1.0f / widened : 1.0f / widened;
             squeeze_2d = true;
         }
         if (constants.viewport[3] > 1.0f && clip.left < clip.right) {
