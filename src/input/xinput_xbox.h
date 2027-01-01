@@ -100,6 +100,10 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState);
  */
 typedef void (*XboxStickFilter)(DWORD port, SHORT *lx, SHORT *ly, SHORT *rx, SHORT *ry);
 void xbox_InputSetStickFilter(XboxStickFilter filter);
+/* GetTickCount() when a host pad last had a button down or a stick away from
+ * the middle; 0 if none has yet. Keys standing in for a pad do not count. */
+DWORD xbox_InputPadUsed(void);
+void xbox_InputNotePad(void);   /* counts as one: a scripted press */
 
 /**
  * Set controller vibration.

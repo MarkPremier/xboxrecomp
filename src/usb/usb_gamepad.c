@@ -539,6 +539,7 @@ static void pad_script_apply(int pad, uint8_t *out)
                     (double)qpc.QuadPart * 1000.0 / (double)qpf.QuadPart);
             fflush(stderr);
         }
+        xbox_InputNotePad();
         out[2] |= st->digital;
         for (j = 0; j < 8; j++)
             if (st->analog & (1u << j))

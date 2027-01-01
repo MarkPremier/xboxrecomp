@@ -26,8 +26,17 @@
  * It runs on the polling thread, only for a real pad, after the axis map. */
 static XboxStickFilter g_stick_filter;
 void xbox_InputSetStickFilter(XboxStickFilter filter) { g_stick_filter = filter; }
+static volatile DWORD g_pad_used;
+DWORD xbox_InputPadUsed(void) { return g_pad_used; }
+void xbox_InputNotePad(void) { g_pad_used = GetTickCount() | 1; }
 static void apply_stick_filter(DWORD port, XBOX_INPUT_STATE *s)
 {
+    const XBOX_GAMEPAD *pad = &s->Gamepad;
+    int used = pad->wButtons != 0;
+    for (int i = 0; i < 8; i++) used |= pad->bAnalogButtons[i] > 30;
+    used |= pad->sThumbLX > 16000 || pad->sThumbLX < -16000 || pad->sThumbLY > 16000 || pad->sThumbLY < -16000 ||
+            pad->sThumbRX > 16000 || pad->sThumbRX < -16000 || pad->sThumbRY > 16000 || pad->sThumbRY < -16000;
+    if (used) g_pad_used = GetTickCount() | 1;
     XboxStickFilter filter = g_stick_filter;
     if (filter)
         filter(port, &s->Gamepad.sThumbLX, &s->Gamepad.sThumbLY,
