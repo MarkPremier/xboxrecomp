@@ -94,6 +94,14 @@ void xbox_InputInit(void);
  */
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState);
 
+/* What the player holds, for a title that draws its buttons: the kind of pad
+ * on port 0 (NINTENDO's buttons answer by their place, the bottom one as A;
+ * NINTENDO_LABELS' by their letters), and whether the keyboard or mouse was
+ * used last (always, without a pad). Any thread. */
+enum { XBOX_PAD_NONE, XBOX_PAD_XBOX, XBOX_PAD_PLAYSTATION, XBOX_PAD_NINTENDO, XBOX_PAD_NINTENDO_LABELS };
+int xbox_InputPadKind(void);
+int xbox_InputKeyboardInUse(void);
+
 /**
  * Set controller vibration.
  */

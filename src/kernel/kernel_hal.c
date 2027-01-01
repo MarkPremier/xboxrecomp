@@ -13,6 +13,7 @@
 
 #include "kernel.h"
 #include "xbox_memory_layout.h"   /* RECOMP_TLS, g_fs_base */
+#include "state_save.h"
 #include <stdio.h>
 #include <stdlib.h>
 #if defined(_WIN32)
@@ -464,11 +465,38 @@ KIRQL __stdcall xbox_KeRaiseIrqlToDpcLevel(void)
  * ============================================================================ */
 
 volatile ULONG xbox_KeTickCount = 0;
+uint64_t xbox_ReadTimeStampCounter(void);
+
+/* What the guest's clocks are ahead of the host's: none, until a saved state
+ * is put back (state_save.h) and they go on from where they stood in it. The
+ * wall clock (KeQuerySystemTime) stays the host's. */
+static volatile LONGLONG s_counter_ahead, s_stamp_ahead, s_ms_ahead;
+
+unsigned long long xbox_GuestMilliseconds(void)
+{
+    return GetTickCount64() + (ULONGLONG)s_ms_ahead;
+}
+
+void xbox_ClockState(XboxState *state)
+{
+    LONGLONG ms = (LONGLONG)xbox_GuestMilliseconds(), stamp = (LONGLONG)xbox_ReadTimeStampCounter();
+    LONGLONG counter = xbox_KeQueryPerformanceCounter().QuadPart;
+    LONGLONG at[3] = {ms, stamp, counter};
+    if (!xbox_StateBlock(state, "clocks", 1)) {
+        xbox_StateRefuse(state, "it was made by another version");
+        return;
+    }
+    xbox_StateBytes(state, at, sizeof at);
+    if (state->pass != XBOX_STATE_LOAD || state->refused) return;
+    s_ms_ahead += at[0] - ms;
+    s_stamp_ahead += at[1] - stamp;
+    s_counter_ahead += at[2] - counter;
+}
 
 /* Call this periodically or on-demand to update KeTickCount */
 static void xbox_update_tick_count(void)
 {
-    xbox_KeTickCount = GetTickCount();
+    xbox_KeTickCount = (ULONG)xbox_GuestMilliseconds();
 }
 
 /* ============================================================================
@@ -482,6 +510,7 @@ LARGE_INTEGER __stdcall xbox_KeQueryPerformanceCounter(void)
 {
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
+    counter.QuadPart += s_counter_ahead;
     return counter;
 }
 
@@ -1224,7 +1253,7 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
      * scale by 10,000. Resolution is coarser than the real kernel's, but it is
      * monotonic, which is the property callers actually depend on.
      */
-    return (ULONGLONG)GetTickCount64() * 10000ULL;
+    return xbox_GuestMilliseconds() * 10000ULL;
 }
 
 /* ============================================================================
@@ -1267,6 +1296,7 @@ uint64_t xbox_ReadTimeStampCounter(void)
         uint64_t secs = ticks / (uint64_t)freq.QuadPart;
         uint64_t rem  = ticks % (uint64_t)freq.QuadPart;
         return secs * XBOX_TSC_HZ
-             + (rem * XBOX_TSC_HZ) / (uint64_t)freq.QuadPart;
+             + (rem * XBOX_TSC_HZ) / (uint64_t)freq.QuadPart
+             + (uint64_t)s_stamp_ahead;
     }
 }

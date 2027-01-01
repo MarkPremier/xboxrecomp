@@ -29,6 +29,7 @@
 #include "guest_vmem.h"
 #include "xbox_memory_layout.h"
 #include "recomp_icall_feedback.h"
+#include "state_save.h"
 #include <stdio.h>
 /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
  * makes malloc return `int`, so bridge_spawn_thread truncated its heap pointer
@@ -221,7 +222,7 @@ static void kernel_data_init(void)
 
     /* KeTickCount (ordinal 156) - initialized to current tick count.
      * A background thread in main.c updates this every ~1ms. */
-    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = GetTickCount();
+    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = (uint32_t)xbox_GuestMilliseconds();
 
     /* LaunchDataPage (ordinal 164).
      *
@@ -1543,6 +1544,7 @@ static void bridge_MmQueryStatistics(void)
 }
 
 /* ── NtCreateEvent (ordinal 189) ─────────────────────────── */
+static void bridge_note_event(uint32_t token, int manual);
 static void bridge_NtCreateEvent(void)
 {
     uint32_t handle_ptr = STACK_ARG(0);
@@ -1560,6 +1562,7 @@ static void bridge_NtCreateEvent(void)
 
     if (handle_ptr) {
         bridge_write_handle(handle_ptr, local_handle);
+        if (local_handle) bridge_note_event(BRIDGE_MEM32(handle_ptr), event_type == 0);
     }
 
     fprintf(stderr, "  [BRIDGE] NtCreateEvent: handle_ptr=0x%08X type=%u init=%u → status=0x%08X handle=0x%08X\n",
@@ -1571,6 +1574,7 @@ static void bridge_NtCreateEvent(void)
 
 static HANDLE ke_shadow_lookup(uint32_t guest_va);
 static void ke_shadow_insert(uint32_t guest_va, HANDLE host);
+static void ke_shadow_event(uint32_t guest_va, HANDLE host, int manual);
 static HANDLE bridge_resolve_handle(uint32_t token);
 static HANDLE ke_guest_event(uint32_t guest_va, int *type);
 
@@ -1639,7 +1643,7 @@ int xbox_KeObjectSignal(uint32_t guest_va)
         h = CreateEventW(NULL, FALSE, FALSE, NULL);
         if (!h)
             return -1;
-        ke_shadow_insert(guest_va, h);
+        ke_shadow_event(guest_va, h, 0);
     }
     return SetEvent(h) ? 0 : -1;
 }
@@ -2781,7 +2785,7 @@ static void bridge_KeInitializeTimerEx(void)
         g_eax = 0;
         return;
     }
-    ke_shadow_insert(timer_va, ev);
+    ke_shadow_event(timer_va, ev, type == 0);
     g_eax = 0;
 }
 
@@ -3053,7 +3057,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
          * every worker: a DPC routine with an SEH prologue reads fs:[0],
          * and a thread whose g_fs_base is zero faults inside the runtime
          * before the routine runs. */
-        uint32_t tib = xbox_AllocThreadTib();
+        uint32_t tib = xbox_HelperTib(0);
         if (!tib) {
             fprintf(stderr, "  [KERNEL] timer thread has no TIB; "
                             "timer DPCs will not run\n");
@@ -3087,6 +3091,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         /* And not alongside the audio ISR (which only try-enters this): DirectSound's DPC
          * and ISR edit the same voice lists, which one CPU never interleaves. */
         xbox_GuestAudioGuardEnter();
+        g_fs_base = xbox_HelperTib(0);
         kernel_vblank_routine();
         kernel_drain_dpcs();   /* deferred work, before due timers */
         now = (long long)GetTickCount64();
@@ -3360,6 +3365,30 @@ static void bridge_write_iostatus(uint32_t ios_va, NTSTATUS status, uint32_t inf
 static HANDLE s_handle_table[BRIDGE_HANDLE_MAX];
 static SRWLOCK s_handle_table_lock = SRWLOCK_INIT;
 
+/* What each is and how it was made, for a saved state (state_save.h): the
+ * host's handles are not in one, so they are made again. */
+enum { HANDLE_OTHER, HANDLE_FILE, HANDLE_EVENT };
+typedef struct {
+    uint32_t kind;
+    uint32_t access, attributes, share, options;      /* a file's */
+    uint32_t manual;                                  /* an event's: it stays signalled */
+    char path[MAX_PATH];
+} HandleInfo;
+static HandleInfo *s_handle_info[BRIDGE_HANDLE_MAX];
+
+static void bridge_note_handle(uint32_t token, const HandleInfo *info)
+{
+    uint32_t index = token & BRIDGE_HANDLE_MASK;
+    HandleInfo *kept;
+    if ((token & 0xFF000000u) != BRIDGE_HANDLE_TAG || !index || index >= BRIDGE_HANDLE_MAX) return;
+    kept = (HandleInfo *)malloc(sizeof *kept);
+    if (kept) *kept = *info;
+    AcquireSRWLockExclusive(&s_handle_table_lock);
+    free(s_handle_info[index]);
+    s_handle_info[index] = kept;
+    ReleaseSRWLockExclusive(&s_handle_table_lock);
+}
+
 static uint32_t bridge_register_handle(HANDLE h, bool fresh)
 {
     if (!h || h == INVALID_HANDLE_VALUE)
@@ -3406,6 +3435,8 @@ static HANDLE bridge_table_handle(uint32_t token, bool take)
         AcquireSRWLockExclusive(&s_handle_table_lock);
         handle = s_handle_table[index];
         s_handle_table[index] = NULL;
+        free(s_handle_info[index]);
+        s_handle_info[index] = NULL;
         ReleaseSRWLockExclusive(&s_handle_table_lock);
     } else {
         AcquireSRWLockShared(&s_handle_table_lock);
@@ -3544,6 +3575,11 @@ static NTSTATUS bridge_create_file_impl(
 
     if (NT_SUCCESS(st)) {
         bridge_write_handle(handle_va, h);
+        if (handle_va) {
+            HandleInfo info = {HANDLE_FILE, access, file_attrs, share, options, 0, {0}};
+            if (snprintf(info.path, sizeof info.path, "%s", name.Buffer) < (int)sizeof info.path)
+                bridge_note_handle(BRIDGE_MEM32(handle_va), &info);
+        }
         bridge_write_iostatus(iostatus_va, ios.Status, (uint32_t)ios.Information);
     } else {
         bridge_write_iostatus(iostatus_va, st, 0);
@@ -5763,6 +5799,9 @@ static void bridge_NtDuplicateObject(void)
         g_eax = 0xC0000001u;   /* STATUS_UNSUCCESSFUL */
         return;
     }
+    HandleInfo info = {0};                   /* the same thing by another number */
+    if ((source_token & 0xFF000000u) == BRIDGE_HANDLE_TAG && s_handle_info[source_token & BRIDGE_HANDLE_MASK])
+        info = *s_handle_info[source_token & BRIDGE_HANDLE_MASK];
     if (opts & DUPLICATE_CLOSE_SOURCE)
         bridge_take_handle(source_token);
 #ifndef _WIN32
@@ -5779,6 +5818,7 @@ static void bridge_NtDuplicateObject(void)
         g_eax = (uint32_t)STATUS_INSUFFICIENT_RESOURCES;
         return;
     }
+    if (info.kind != HANDLE_OTHER) bridge_note_handle(token, &info);
     BRIDGE_MEM32(target_va) = token;
     g_eax = 0;
 }
@@ -6745,7 +6785,9 @@ static void bridge_RtlCaptureStackBackTrace(void)
 
 /* --- Ke Object Shadow Table --- */
 #define KE_SHADOW_SIZE 4096
-typedef struct { uint32_t guest_va; HANDLE host_handle; uint32_t in_use; } KE_SHADOW_SLOT;
+/* `kind`: what a saved state needs to make it again (state_save.h). */
+enum { SHADOW_OTHER, SHADOW_EVENT, SHADOW_EVENT_MANUAL };
+typedef struct { uint32_t guest_va; HANDLE host_handle; uint32_t in_use, kind; } KE_SHADOW_SLOT;
 static KE_SHADOW_SLOT g_ke_shadow[KE_SHADOW_SIZE];
 static CRITICAL_SECTION g_ke_shadow_cs;
 static int g_ke_shadow_init;
@@ -6779,6 +6821,7 @@ static void ke_shadow_insert(uint32_t guest_va, HANDLE host)
             if (g_ke_shadow[i].host_handle && g_ke_shadow[i].host_handle != host)
                 CloseHandle(g_ke_shadow[i].host_handle);
             g_ke_shadow[i].host_handle = host;
+            g_ke_shadow[i].kind        = SHADOW_OTHER;
             LeaveCriticalSection(&g_ke_shadow_cs);
             return;
         }
@@ -6790,6 +6833,7 @@ static void ke_shadow_insert(uint32_t guest_va, HANDLE host)
             g_ke_shadow[i].in_use      = 1;
             g_ke_shadow[i].guest_va    = guest_va;
             g_ke_shadow[i].host_handle = host;
+            g_ke_shadow[i].kind        = SHADOW_OTHER;
             LeaveCriticalSection(&g_ke_shadow_cs);
             return;
         }
@@ -6801,6 +6845,17 @@ static void ke_shadow_insert(uint32_t guest_va, HANDLE host)
             guest_va);
     LeaveCriticalSection(&g_ke_shadow_cs);
     CloseHandle(host);
+}
+
+static void ke_shadow_event(uint32_t guest_va, HANDLE host, int manual)
+{
+    uint32_t i;
+    ke_shadow_insert(guest_va, host);
+    EnterCriticalSection(&g_ke_shadow_cs);
+    for (i = 0; i < KE_SHADOW_SIZE; i++)
+        if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == guest_va)
+            g_ke_shadow[i].kind = manual ? SHADOW_EVENT_MANUAL : SHADOW_EVENT;
+    LeaveCriticalSection(&g_ke_shadow_cs);
 }
 
 /* Look up the host HANDLE for a guest object VA. Returns NULL if not found. */
@@ -6911,6 +6966,7 @@ static HANDLE ke_guest_event(uint32_t guest_va, int *type)
             h = CreateEventA(NULL, *type == 0, BRIDGE_MEM32(guest_va + 4) != 0, NULL);
             if (h) {
                 g_ke_shadow[i].in_use      = 2;
+                g_ke_shadow[i].kind        = *type ? SHADOW_EVENT : SHADOW_EVENT_MANUAL;
                 g_ke_shadow[i].guest_va    = guest_va;
                 g_ke_shadow[i].host_handle = h;
             }
@@ -6970,7 +7026,7 @@ static void bridge_MmGlobalData(void)
 static void bridge_KeInterruptTime(void)
 {
     /* Refresh the 100ns-since-boot counter before handing out the pointer. */
-    ULONGLONG t = (ULONGLONG)GetTickCount64() * 10000ull;
+    ULONGLONG t = xbox_GuestMilliseconds() * 10000ull;
     BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME + 0) = (uint32_t)t;
     BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME + 4) = (uint32_t)(t >> 32);
     g_eax = XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME;
@@ -7598,7 +7654,7 @@ static void bridge_KeInitializeEvent(void)
         return;
     }
 
-    ke_shadow_insert(guest_va, h);
+    ke_shadow_event(guest_va, h, manual_reset);
 
     /* Also zero the guest KEVENT struct (16 bytes) and set SignalState.
      * KEVENT layout: +0x00 Type(UCHAR), +0x01 Absolute(UCHAR),
@@ -10475,4 +10531,356 @@ void xbox_kernel_bridge_init(void)
     fprintf(stderr, "  Synthetic VA range: 0x%08X-0x%08X\n",
             KERNEL_VA_BASE, KERNEL_VA_BASE + (resolved - 1) * 4);
 
+}
+
+/* ── A saved state's handles, events and timers (state_save.h) ─────────
+ *
+ * The guest holds tokens and the addresses of its kernel objects; what stands
+ * behind them on the host is made again here. All that can fail (a file that is
+ * gone) is done in the _CHECK pass, into s_prepared: until _LOAD nothing the
+ * title has is touched. */
+
+static void bridge_note_event(uint32_t token, int manual)
+{
+    HandleInfo info = {HANDLE_EVENT, 0, 0, 0, 0, manual != 0, {0}};
+    bridge_note_handle(token, &info);
+}
+
+typedef struct { uint32_t index, signalled; int64_t position; HandleInfo info; } SavedHandle;
+typedef struct { uint32_t va, in_use, kind, signalled; } SavedObject;
+typedef struct { HANDLE handle; HandleInfo info; int current; } PreparedHandle;
+static PreparedHandle *s_prepared;                /* by index, during a load */
+static char s_kept_path[MAX_PATH];                /* xbox_StateKeepFile */
+
+void xbox_StateKeepFile(const char *path) { snprintf(s_kept_path, sizeof s_kept_path, "%s", path); }
+
+/* The kept file or one of the copies made of it. */
+static int kept_file(const char *path)
+{
+    size_t n = strlen(s_kept_path);
+    return n && !_strnicmp(path, s_kept_path, n) && (!path[n] || !strncmp(path + n, ".saved", 6));
+}
+
+static int64_t file_position(HANDLE handle)
+{
+    XBOX_FILE_POSITION_INFORMATION at;
+    XBOX_IO_STATUS_BLOCK ios;
+    memset(&at, 0, sizeof at);
+    if (!NT_SUCCESS(xbox_NtQueryInformationFile(handle, &ios, &at, sizeof at, XboxFilePositionInformation))) return 0;
+    return at.CurrentByteOffset.QuadPart;
+}
+
+static void file_seek(HANDLE handle, int64_t position)
+{
+    XBOX_FILE_POSITION_INFORMATION at;
+    XBOX_IO_STATUS_BLOCK ios;
+    at.CurrentByteOffset.QuadPart = position;
+    xbox_NtSetInformationFile(handle, &ios, &at, sizeof at, XboxFilePositionInformation);
+}
+
+static uint8_t *file_contents(HANDLE handle, uint32_t *size)
+{
+    XBOX_FILE_STANDARD_INFORMATION about;
+    XBOX_IO_STATUS_BLOCK ios;
+    int64_t was = file_position(handle);
+    uint8_t *data = NULL;
+    *size = 0;
+    if (!NT_SUCCESS(xbox_NtQueryInformationFile(handle, &ios, &about, sizeof about, XboxFileStandardInformation)) ||
+        about.EndOfFile.QuadPart <= 0 || about.EndOfFile.QuadPart > (64 << 20)) return NULL;
+    data = (uint8_t *)malloc((size_t)about.EndOfFile.QuadPart);
+    if (data) {
+        LARGE_INTEGER from;
+        from.QuadPart = 0;
+        memset(&ios, 0, sizeof ios);
+        if (NT_SUCCESS(xbox_NtReadFile(handle, NULL, NULL, NULL, &ios, data, (ULONG)about.EndOfFile.QuadPart, &from)) &&
+            ios.Information == (ULONG_PTR)about.EndOfFile.QuadPart) *size = (uint32_t)about.EndOfFile.QuadPart;
+        else { free(data); data = NULL; }
+    }
+    file_seek(handle, was);
+    return data;
+}
+
+static HANDLE file_open(const char *path, uint32_t access, uint32_t attributes, uint32_t share, uint32_t options, uint32_t how)
+{
+    XBOX_OBJECT_ATTRIBUTES oa;
+    XBOX_ANSI_STRING name;
+    XBOX_IO_STATUS_BLOCK ios;
+    HANDLE handle = NULL;
+    memset(&oa, 0, sizeof oa);
+    memset(&ios, 0, sizeof ios);
+    name.Length = (USHORT)strlen(path);
+    name.MaximumLength = (USHORT)(name.Length + 1);
+    name.Buffer = (PCHAR)(uintptr_t)path;
+    oa.ObjectName = &name;
+    if (!NT_SUCCESS(xbox_NtCreateFile(&handle, access, &oa, &ios, NULL, attributes, share, how, options))) return NULL;
+    return handle;
+}
+
+/* The kept file with the contents the state was taken with: a copy beside it,
+ * under a name that is not in use. */
+static HANDLE kept_open(HandleInfo *info, const uint8_t *data, uint32_t size)
+{
+    int n;
+    for (n = 0; n < 4; n++) {
+        XBOX_IO_STATUS_BLOCK ios;
+        uint32_t has;
+        uint8_t *is;
+        HANDLE handle;
+        int same;
+        if (!n) snprintf(info->path, sizeof info->path, "%s", s_kept_path);
+        else snprintf(info->path, sizeof info->path, "%.240s.saved%d", s_kept_path, n);
+        handle = file_open(info->path, info->access, info->attributes, info->share, info->options, 1 /* open */);
+        if (handle) {
+            is = file_contents(handle, &has);
+            same = is && has == size && !memcmp(is, data, size);
+            free(is);
+            if (same) return handle;
+            CloseHandle(handle);
+        }
+        if (!n) continue;           /* the file itself is not ours to change */
+        handle = file_open(info->path, 0x40100000u /* write */, 0x80, 0, 0x60 /* synchronous, a file */, 5 /* overwrite or create */);
+        if (!handle) continue;
+        memset(&ios, 0, sizeof ios);
+        same = NT_SUCCESS(xbox_NtWriteFile(handle, NULL, NULL, NULL, &ios, (PVOID)(uintptr_t)data, size, NULL)) &&
+               ios.Information == size;
+        CloseHandle(handle);
+        if (same && (handle = file_open(info->path, info->access, info->attributes, info->share, info->options, 1)) != NULL)
+            return handle;
+    }
+    return NULL;
+}
+
+static uint32_t event_signalled(HANDLE handle, int manual)
+{
+    if (WaitForSingleObject(handle, 0) != WAIT_OBJECT_0) return 0;
+    if (!manual) SetEvent(handle);
+    return 1;
+}
+
+static int same_making(const HandleInfo *a, const HandleInfo *b)
+{
+    return a->kind == b->kind && a->access == b->access && a->options == b->options &&
+           a->manual == b->manual && !_stricmp(a->path, b->path);
+}
+
+/* One of the state's handles, ready to be the title's. */
+static int handle_prepare(const SavedHandle *saved, const uint8_t *kept, uint32_t kept_size)
+{
+    PreparedHandle *to = &s_prepared[saved->index];
+    HANDLE now = s_handle_table[saved->index];
+    const HandleInfo *is = s_handle_info[saved->index];
+    static const HandleInfo other;
+    to->info = saved->info;
+    if (saved->info.kind == HANDLE_FILE && kept && kept_file(saved->info.path)) {
+        if (now && is && is->kind == HANDLE_FILE && kept_file(is->path)) {
+            uint32_t size;
+            uint8_t *data = file_contents(now, &size);
+            to->current = data && size == kept_size && !memcmp(data, kept, size);
+            free(data);
+            if (to->current) { to->info = *is; to->handle = now; return 1; }
+        }
+        to->handle = kept_open(&to->info, kept, kept_size);
+    } else if (now && same_making(is ? is : &other, &saved->info)) {
+        to->current = 1;
+        to->handle = now;
+    } else if (saved->info.kind == HANDLE_FILE) {
+        to->handle = file_open(saved->info.path, saved->info.access, saved->info.attributes, saved->info.share,
+                               saved->info.options, 1 /* open */);
+    } else if (saved->info.kind == HANDLE_EVENT) {
+        to->handle = CreateEventA(NULL, saved->info.manual != 0, FALSE, NULL);
+    }
+    if (!to->handle)
+        fprintf(stderr, "[STATE] handle %u could not be made again: kind %u %s\n", saved->index, saved->info.kind, saved->info.path);
+    return to->handle != NULL;
+}
+
+static void handles_state(XboxState *state)
+{
+    const uint8_t *kept = NULL;
+    uint32_t kept_size = 0, count = 0, i, n;
+    if (state->pass == XBOX_STATE_SAVE) {
+        for (i = 1; i < BRIDGE_HANDLE_MAX; i++)
+            if (s_handle_table[i]) {
+                const HandleInfo *info = s_handle_info[i];
+                count++;
+                if (info && info->kind == HANDLE_FILE && kept_file(info->path) && !kept_size) {
+                    uint8_t *data = file_contents(s_handle_table[i], &kept_size);
+                    if (data && xbox_StateBlock(state, "kept file", 1)) xbox_StateBytes(state, data, kept_size);
+                    free(data);
+                }
+            }
+    } else if (xbox_StateBlock(state, "kept file", 1)) {
+        kept = state->data + state->at;
+        kept_size = (uint32_t)xbox_StateLeft(state);
+    }
+    if (!xbox_StateBlock(state, "handles", (uint32_t)sizeof(SavedHandle))) {
+        xbox_StateRefuse(state, "it was made by another version");
+        return;
+    }
+    if (state->pass == XBOX_STATE_CHECK) {
+        s_prepared = (PreparedHandle *)calloc(BRIDGE_HANDLE_MAX, sizeof *s_prepared);
+        if (!s_prepared) { xbox_StateRefuse(state, "not enough memory"); return; }
+    }
+    xbox_StateValue(state, &count, sizeof count);
+    if (count >= BRIDGE_HANDLE_MAX) { xbox_StateRefuse(state, "the file is damaged"); return; }
+    if (state->pass == XBOX_STATE_LOAD)
+        for (i = 1; i < BRIDGE_HANDLE_MAX; i++)          /* those it did not have */
+            if (s_handle_table[i] && !s_prepared[i].current) {
+                HANDLE old = bridge_take_handle(BRIDGE_HANDLE_TAG | i);
+                xbox_dir_context_drop(old);
+                CloseHandle(old);
+            }
+    for (n = 0, i = 1; n < count && !state->refused; n++) {
+        SavedHandle saved;
+        memset(&saved, 0, sizeof saved);
+        if (state->pass == XBOX_STATE_SAVE) {
+            HANDLE handle;
+            while (!s_handle_table[i]) i++;
+            handle = s_handle_table[i];
+            saved.index = i;
+            if (s_handle_info[i]) saved.info = *s_handle_info[i];
+            if (saved.info.kind == HANDLE_FILE) saved.position = file_position(handle);
+            if (saved.info.kind == HANDLE_EVENT) saved.signalled = event_signalled(handle, saved.info.manual != 0);
+            if (saved.info.kind == HANDLE_FILE && kept_size && kept_file(saved.info.path))
+                snprintf(saved.info.path, sizeof saved.info.path, "%s", s_kept_path);
+            i++;
+        }
+        xbox_StateValue(state, &saved, sizeof saved);
+        if (state->refused || state->pass == XBOX_STATE_SAVE) continue;
+        saved.info.path[MAX_PATH - 1] = 0;
+        if (!saved.index || saved.index >= BRIDGE_HANDLE_MAX) { xbox_StateRefuse(state, "the file is damaged"); return; }
+        if (state->pass == XBOX_STATE_CHECK) {
+            if (!handle_prepare(&saved, kept, kept_size)) xbox_StateRefuse(state, "a file it needs is not there");
+        } else {
+            PreparedHandle *from = &s_prepared[saved.index];
+            if (!from->current) {
+                AcquireSRWLockExclusive(&s_handle_table_lock);
+                s_handle_table[saved.index] = from->handle;
+                ReleaseSRWLockExclusive(&s_handle_table_lock);
+                if (from->info.kind != HANDLE_OTHER) bridge_note_handle(BRIDGE_HANDLE_TAG | saved.index, &from->info);
+            }
+            if (saved.info.kind == HANDLE_FILE) file_seek(from->handle, saved.position);
+            if (saved.info.kind == HANDLE_EVENT) {
+                if (saved.signalled) SetEvent(from->handle);
+                else ResetEvent(from->handle);
+            }
+            from->handle = NULL;            /* the title's now */
+        }
+    }
+}
+
+static void objects_state(XboxState *state)
+{
+    uint32_t count = 0, i, n;
+    if (!xbox_StateBlock(state, "objects", (uint32_t)sizeof(SavedObject))) {
+        xbox_StateRefuse(state, "it was made by another version");
+        return;
+    }
+    ke_shadow_init();
+    EnterCriticalSection(&g_ke_shadow_cs);
+    for (i = 0; state->pass == XBOX_STATE_SAVE && i < KE_SHADOW_SIZE; i++) count += g_ke_shadow[i].in_use != 0;
+    xbox_StateValue(state, &count, sizeof count);
+    if (count > KE_SHADOW_SIZE) xbox_StateRefuse(state, "the file is damaged");
+    if (state->pass == XBOX_STATE_LOAD && !state->refused)      /* the events are made anew, the others stay */
+        for (i = 0; i < KE_SHADOW_SIZE; i++)
+            if (g_ke_shadow[i].in_use && g_ke_shadow[i].kind != SHADOW_OTHER) {
+                CloseHandle(g_ke_shadow[i].host_handle);
+                memset(&g_ke_shadow[i], 0, sizeof g_ke_shadow[i]);
+            }
+    for (n = 0, i = 0; n < count && !state->refused; n++) {
+        SavedObject saved;
+        memset(&saved, 0, sizeof saved);
+        if (state->pass == XBOX_STATE_SAVE) {
+            while (!g_ke_shadow[i].in_use) i++;
+            saved.va = g_ke_shadow[i].guest_va;
+            saved.in_use = g_ke_shadow[i].in_use;
+            saved.kind = g_ke_shadow[i].kind;
+            if (saved.kind != SHADOW_OTHER)
+                saved.signalled = event_signalled(g_ke_shadow[i].host_handle, saved.kind == SHADOW_EVENT_MANUAL);
+            i++;
+        }
+        xbox_StateValue(state, &saved, sizeof saved);
+        if (state->refused || state->pass == XBOX_STATE_SAVE) continue;
+        if (saved.kind == SHADOW_OTHER) {               /* a mutex or a semaphore: only if it is here already */
+            for (i = 0; i < KE_SHADOW_SIZE; i++)
+                if (g_ke_shadow[i].in_use && g_ke_shadow[i].guest_va == saved.va && g_ke_shadow[i].kind == SHADOW_OTHER) break;
+            if (i == KE_SHADOW_SIZE) xbox_StateRefuse(state, "it was made at another point of the game");
+        } else if (state->pass == XBOX_STATE_LOAD) {
+            for (i = 0; i < KE_SHADOW_SIZE && g_ke_shadow[i].in_use; i++) {}
+            if (i == KE_SHADOW_SIZE) break;
+            g_ke_shadow[i].guest_va = saved.va;
+            g_ke_shadow[i].in_use = saved.in_use;
+            g_ke_shadow[i].kind = saved.kind;
+            g_ke_shadow[i].host_handle = CreateEventA(NULL, saved.kind == SHADOW_EVENT_MANUAL, saved.signalled != 0, NULL);
+        }
+    }
+    LeaveCriticalSection(&g_ke_shadow_cs);
+}
+
+static void timers_state(XboxState *state)
+{
+    XboxTimer timers[XBOX_MAX_TIMERS];
+    long long now = (long long)GetTickCount64();
+    int i, started = g_timer_started;
+    if (!xbox_StateBlock(state, "timers", (uint32_t)sizeof(XboxTimer))) {
+        xbox_StateRefuse(state, "it was made by another version");
+        return;
+    }
+    if (started) EnterCriticalSection(&g_timer_lock);
+    memcpy(timers, g_timers, sizeof timers);
+    for (i = 0; i < XBOX_MAX_TIMERS; i++) timers[i].due_ms -= now;
+    xbox_StateValue(state, &started, sizeof started);
+    xbox_StateValue(state, timers, sizeof timers);
+    if (state->pass == XBOX_STATE_LOAD) {
+        for (i = 0; i < XBOX_MAX_TIMERS; i++) timers[i].due_ms += now;
+        memcpy(g_timers, timers, sizeof timers);
+    }
+    if (g_timer_started) LeaveCriticalSection(&g_timer_lock);
+    if (state->pass == XBOX_STATE_LOAD && started) kernel_start_timer();
+
+    dpc_lock();
+    xbox_StateBytes(state, g_dpc_queue, sizeof g_dpc_queue);
+    xbox_StateBytes(state, (void *)(uintptr_t)&g_dpc_head, sizeof g_dpc_head);
+    xbox_StateBytes(state, (void *)(uintptr_t)&g_dpc_tail, sizeof g_dpc_tail);
+    LeaveCriticalSection(&g_dpc_lock);
+    xbox_StateBytes(state, g_async_handles, sizeof g_async_handles);
+    xbox_StateBytes(state, g_connected_isr, sizeof g_connected_isr);
+    xbox_StateBytes(state, &s_adopted_va, sizeof s_adopted_va);
+}
+
+void xbox_BridgeState(XboxState *state)
+{
+    handles_state(state);
+    if (!state->refused) objects_state(state);
+    if (!state->refused) timers_state(state);
+}
+
+void xbox_BridgeStateDone(XboxState *state)
+{
+    uint32_t i;
+    (void)state;
+    if (!s_prepared) return;
+    for (i = 1; i < BRIDGE_HANDLE_MAX; i++)
+        if (s_prepared[i].handle && !s_prepared[i].current) CloseHandle(s_prepared[i].handle);
+    free(s_prepared);
+    s_prepared = NULL;
+}
+
+/* What a state would have to make again, for a look at a title. */
+void xbox_StateReport(void)
+{
+    static const char *const kinds[] = {"other", "file", "event"}, *const objects[] = {"other", "event", "manual event"};
+    uint32_t i;
+    for (i = 1; i < BRIDGE_HANDLE_MAX; i++)
+        if (s_handle_table[i]) {
+            const HandleInfo *info = s_handle_info[i];
+            fprintf(stderr, "[STATE] handle %u: %s %s%s\n", i, kinds[info ? info->kind : 0], info ? info->path : "",
+                    info && info->kind == HANDLE_FILE && kept_file(info->path) ? " (kept)" : "");
+        }
+    for (i = 0; i < KE_SHADOW_SIZE; i++)
+        if (g_ke_shadow[i].in_use)
+            fprintf(stderr, "[STATE] object %08X: %s\n", g_ke_shadow[i].guest_va, objects[g_ke_shadow[i].kind]);
+    for (i = 0; i < XBOX_MAX_TIMERS; i++)
+        if (g_timers[i].timer_va)
+            fprintf(stderr, "[STATE] timer %08X: dpc %08X every %ld ms\n", g_timers[i].timer_va, g_timers[i].dpc_va, g_timers[i].period_ms);
 }

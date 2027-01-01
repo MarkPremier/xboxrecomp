@@ -15,6 +15,7 @@
 #include "xbox_memory_layout.h"
 #include "kernel.h"
 #include "guest_vmem.h"
+#include "state_save.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1607,7 +1608,7 @@ fence_mirrors_tick();
          * hardware whether or not anyone is asleep. GetTickCount() shares the
          * millisecond unit, so the rate matches. */
         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
-                               + g_memory_offset) = GetTickCount();
+                               + g_memory_offset) = (uint32_t)xbox_GuestMilliseconds();
 
         Sleep(0);  /* yield; the waiter is spinning on another core */
     }
@@ -1631,7 +1632,7 @@ static DWORD WINAPI tick_count_thread(LPVOID unused)
     (void)unused;
     while (!InterlockedCompareExchange(&g_tick_count_stop, 0, 0)) {
         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
-                               + g_memory_offset) = GetTickCount();
+                               + g_memory_offset) = (uint32_t)xbox_GuestMilliseconds();
 #ifdef _WIN32
         LARGE_INTEGER due;
         due.QuadPart = -10000;      /* 1 ms */
@@ -3806,6 +3807,14 @@ uint32_t xbox_AllocThreadTib(void)
     #undef TIB_VA
 }
 
+static uint32_t s_helper_tib[2];
+
+uint32_t xbox_HelperTib(int thread)
+{
+    if (!s_helper_tib[thread]) s_helper_tib[thread] = xbox_AllocThreadTib();
+    return s_helper_tib[thread];
+}
+
 uint32_t xbox_AllocThreadStack(void)
 {
     uint32_t base;
@@ -4063,6 +4072,114 @@ static uint8_t g_contig_apu[CONTIG_PAGE_COUNT];        /* APU-owned pages */
  * resolution. Reports via [DMA-RES] in nv2a_pb_exec_report. */
 unsigned long long g_cba_calls, g_cba_iters;
 int xbox_ContigBlockCount(void) { return g_contig_block_count; }
+
+int xbox_GuestThreadsRunning(void) { return g_thread_stacks_used; }
+
+/* ---- the title's memory, saved and put back (state_save.h) ---- */
+
+#define STATE_PAGE 4096u
+typedef struct { uint32_t va, pages; } StateRun;
+
+static int page_empty(const uint8_t *page)
+{
+    const uint64_t *word = (const uint64_t *)page;
+    unsigned i;
+    for (i = 0; i < STATE_PAGE / 8u; i += 8u)
+        if (word[i] | word[i + 1] | word[i + 2] | word[i + 3] |
+            word[i + 4] | word[i + 5] | word[i + 6] | word[i + 7]) return 0;
+    return 1;
+}
+
+/* The pages from `va` to `end` that hold anything, in runs; the rest are empty
+ * (and only written if they are not, so that untouched memory stays the
+ * host's). An empty run ends the list. */
+static void state_range(XboxState *state, uint32_t va, uint32_t end)
+{
+    StateRun run;
+    uint8_t *host;
+    if (state->pass == XBOX_STATE_SAVE) {
+        while (va < end && !state->refused) {
+            host = (uint8_t *)((uintptr_t)va + g_memory_offset);
+            if (page_empty(host)) { va += STATE_PAGE; continue; }
+            run.va = va;
+            for (run.pages = 1; va + run.pages * STATE_PAGE < end &&
+                    !page_empty(host + (size_t)run.pages * STATE_PAGE); run.pages++) {}
+            xbox_StateValue(state, &run, sizeof run);
+            xbox_StateValue(state, host, (size_t)run.pages * STATE_PAGE);
+            va += run.pages * STATE_PAGE;
+        }
+        run.va = run.pages = 0;
+        xbox_StateValue(state, &run, sizeof run);
+        return;
+    }
+    for (;;) {
+        uint32_t until;
+        run.va = run.pages = 0;
+        xbox_StateValue(state, &run, sizeof run);
+        if (state->refused) return;
+        if (run.pages && (run.va < va || run.va >= end || run.va % STATE_PAGE ||
+                          run.pages > (end - run.va) / STATE_PAGE)) {
+            xbox_StateRefuse(state, "the file is damaged");
+            return;
+        }
+        until = run.pages ? run.va : end;
+        if (state->pass == XBOX_STATE_LOAD)
+            for (; va < until; va += STATE_PAGE) {
+                host = (uint8_t *)((uintptr_t)va + g_memory_offset);
+                if (!page_empty(host)) memset(host, 0, STATE_PAGE);
+            }
+        if (!run.pages) return;
+        if ((uint64_t)run.pages * STATE_PAGE > xbox_StateLeft(state)) {
+            xbox_StateRefuse(state, "the file is damaged");
+            return;
+        }
+        for (va = run.va; run.pages--; va += STATE_PAGE, state->at += STATE_PAGE) {
+            host = (uint8_t *)((uintptr_t)va + g_memory_offset);
+            if (state->pass == XBOX_STATE_LOAD && memcmp(host, state->data + state->at, STATE_PAGE))
+                memcpy(host, state->data + state->at, STATE_PAGE);
+        }
+    }
+}
+
+/* A table with its count before it. */
+static void state_table(XboxState *state, int *count, int most, void *table, size_t each)
+{
+    int n = *count;
+    xbox_StateValue(state, &n, sizeof n);
+    if (state->refused) return;
+    if (n < 0 || n > most) { xbox_StateRefuse(state, "the file is damaged"); return; }
+    if (state->pass == XBOX_STATE_LOAD) *count = n;
+    xbox_StateBytes(state, table, (size_t)n * each);
+}
+
+void xbox_MemoryState(XboxState *state)
+{
+    uint64_t sizes[3] = {g_memory_size, g_heap_base, g_contig_memory != NULL}, now[3];
+    memcpy(now, sizes, sizeof now);
+    if (!xbox_StateBlock(state, "memory", 1)) {
+        xbox_StateRefuse(state, "it was made by another version");
+        return;
+    }
+    xbox_StateValue(state, sizes, sizeof sizes);
+    if (!state->refused && memcmp(now, sizes, sizeof now)) {
+        xbox_StateRefuse(state, "it was made by another version");
+        return;
+    }
+    AcquireSRWLockExclusive(&g_heap_lock);
+    AcquireSRWLockExclusive(&g_contig_lock);
+    xbox_StateBytes(state, &g_heap_next, sizeof g_heap_next);
+    xbox_StateBytes(state, &g_heap_alloc_count, sizeof g_heap_alloc_count);
+    state_table(state, &g_heap_block_count, XBOX_HEAP_MAX_BLOCKS, g_heap_blocks, sizeof g_heap_blocks[0]);
+    xbox_StateBytes(state, &g_reserve_next, sizeof g_reserve_next);
+    xbox_StateBytes(state, &g_contig_next, sizeof g_contig_next);
+    state_table(state, &g_contig_block_count, CONTIG_MAX_BLOCKS, g_contig_blocks, sizeof g_contig_blocks[0]);
+    xbox_StateBytes(state, s_helper_tib, sizeof s_helper_tib);
+    if (state->pass == XBOX_STATE_LOAD) InterlockedIncrement(&g_contig_generation);
+    state_range(state, STATE_PAGE, (uint32_t)g_memory_size);     /* page 0 is nobody's */
+    if (g_contig_memory) state_range(state, XBOX_CONTIG_BASE, XBOX_CONTIG_BASE + (uint32_t)XBOX_CONTIG_SIZE);
+    ReleaseSRWLockExclusive(&g_contig_lock);
+    ReleaseSRWLockExclusive(&g_heap_lock);
+}
 
 /* Live block whose range contains window offset `off`, if any. */
 static int contig_block_at(uint32_t off, uint32_t *start_off, uint32_t *size)

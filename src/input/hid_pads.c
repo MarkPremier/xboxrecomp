@@ -43,6 +43,7 @@
  * runs.
  */
 #include "hid_pads.h"
+#include "xinput_xbox.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -552,6 +553,11 @@ int xbox_HidPadState(int nth, XINPUT_STATE *state)
         return i;
     }
     return -1;
+}
+
+int xbox_HidPadKind(int place)
+{
+    return s_pads[place].kind == PAD_SWITCH2 ? XBOX_PAD_NINTENDO : XBOX_PAD_PLAYSTATION;
 }
 
 /* The Switch 2's HD rumble: a high and a low band at fixed frequencies. */

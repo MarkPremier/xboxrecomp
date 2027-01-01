@@ -4829,6 +4829,12 @@ extern "C" void nv2a_gpu_invalidate(void)
     depth_surfaces.clear();
 }
 
+extern "C" void nv2a_gpu_memory_replaced(void)
+{
+    nv2a_gpu_invalidate();
+    for (auto &texture : textures) texture.force_validate = true;
+}
+
 static bool matches_color_target(const Surface &surface, const Nv2aGpuDraw &state, TargetExtent extent)
 {
     return surface.memory == state.color && surface.width == extent.width &&

@@ -192,10 +192,36 @@ void gpu_queue_run(void)
             case GPU_OP_MARKER:  nv2a_gpu_host_marker(data[0]); break;
             case GPU_OP_COPY:    surface_copy(data[0], data[1], data[2], data[3], data[4], data[5]); break;
             case GPU_OP_PRESENT: present_frame(); break;
+#if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
+            case GPU_OP_SETTLE:
+                if (data[0]) nv2a_gpu_memory_replaced();
+                else nv2a_gpu_sync();
+                break;
+#endif
             default: break;
             }
         }
         gpu_queue_took(record);
+    }
+}
+
+/* The state the title has set (state_save.h), while the render thread waits
+ * (xbox_GpuSettle). */
+void xbox_GpuStateVisit(XboxState *state)
+{
+    uint32_t *idx = s_gpu.idx, capacity = s_gpu.idx_capacity;
+    uint32_t programs = s_gpu.vp_words, constants = s_gpu.constant_words;
+    if (!xbox_StateBlock(state, "graphics", (uint32_t)sizeof s_gpu)) {
+        xbox_StateRefuse(state, "it was made by another version");
+        return;
+    }
+    xbox_StateBytes(state, &s_gpu, sizeof s_gpu);
+    s_gpu.idx = idx;
+    s_gpu.idx_capacity = capacity;
+    if (state->pass == XBOX_STATE_LOAD) {
+        /* What was made from a program is kept by its number: past both. */
+        s_gpu.vp_words = (programs > s_gpu.vp_words ? programs : s_gpu.vp_words) + 4u;
+        s_gpu.constant_words = (constants > s_gpu.constant_words ? constants : s_gpu.constant_words) + 4u;
     }
 }
 

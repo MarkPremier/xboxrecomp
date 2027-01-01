@@ -43,6 +43,7 @@
 #include "../d3d/d3d8_swizzle.h"
 #include "gpu_state.h"
 #include "gpu_queue.h"
+#include "state_save.h"
 #if defined(_WIN32) || defined(RECOMP_GPU_NATIVE)
 #include "nv2a_gpu.h"
 #endif
@@ -1198,6 +1199,8 @@ void xbox_SetFlipUnlimited(int on)
     s_flip_unlimited = on != 0;
 }
 
+int xbox_FlipUnlimited(void) { return s_flip_unlimited; }
+
 static void flip_wait_vblank(HANDLE timer)
 {
     /* The blank schedule, not the blank counter: the counter is advanced by
@@ -1305,6 +1308,8 @@ void xbox_SetFlipUnlimited(int on)
 {
     s_flip_unlimited = on != 0;
 }
+
+int xbox_FlipUnlimited(void) { return s_flip_unlimited; }
 
 static void flip_fps_cap(void)
 {
@@ -4749,6 +4754,7 @@ static void present_frame(void)
 {
     s_gpu.flips++;
     g_present_flips = s_gpu.flips;
+    gpu_queue_frame_ready();
     {
         LARGE_INTEGER start, end, frequency;
         QueryPerformanceCounter(&start);
@@ -4763,6 +4769,7 @@ static void present_frame(void)
     xbox_Nv2aFrameCounterFlip();
     nv2a_gpu_check_lost();
     show_drawn_surface();
+    gpu_queue_frame_shown();
     preload_step();
 }
 

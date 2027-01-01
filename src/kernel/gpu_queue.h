@@ -71,6 +71,15 @@ void xbox_GpuCopy(uint32_t to, uint32_t to_pitch, uint32_t from, uint32_t from_p
 /* The frame is finished: show it. */
 void xbox_GpuPresent(void);
 
+/* Before a title reads the input for its next frame: waits until the frame,
+ * by what the last ones took, is just ready for its blank, so that what the
+ * player pressed until then is in it. Without it a title faster than its
+ * frame limit runs as far ahead as it may, up to three blanks from the
+ * reading to the picture. Only for
+ * frames far shorter than a blank (a menu's): one that turns out longer comes
+ * a blank late. Nothing to wait for, or no limit: returns at once. */
+void xbox_GpuLateStart(void);
+
 /* A serial that xbox_GpuDone reaches when everything recorded so far has been
  * drawn from. xbox_GpuWait returns at once if it already has. */
 uint32_t xbox_GpuFence(void);
@@ -79,11 +88,16 @@ void     xbox_GpuWait(uint32_t serial);
 /* Everything recorded so far may be read by the render thread now. */
 void xbox_GpuFlush(void);
 
+/* Everything recorded so far is drawn, and the title's memory holds what was
+ * drawn into it; the render thread then waits for the next record. `replacing`:
+ * all of that memory is about to change, so nothing kept from it is trusted. */
+void     xbox_GpuSettle(int replacing);
+
 /* The reader's side (nv2a_pb_exec.c). */
 enum {
     GPU_OP_SKIP, GPU_OP_PUT, GPU_OP_PROGRAM, GPU_OP_DRAW, GPU_OP_DRAW_INDEXED,
     GPU_OP_DRAW_INLINE, GPU_OP_DRAW_LIST, GPU_OP_CLEAR, GPU_OP_MARKER,
-    GPU_OP_COPY, GPU_OP_PRESENT, GPU_OP_FENCE
+    GPU_OP_COPY, GPU_OP_PRESENT, GPU_OP_FENCE, GPU_OP_SETTLE
 };
 typedef struct GpuRecord {
     uint32_t op, bytes;                 /* bytes: all of it, header included */
@@ -92,6 +106,8 @@ typedef struct GpuRecord {
 const GpuRecord *gpu_queue_next(int wait);   /* NULL: nothing yet (or, waiting, asked to stop) */
 void gpu_queue_took(const GpuRecord *record);
 void gpu_queue_reached(uint32_t serial);
+void gpu_queue_frame_ready(void);            /* a present is reached, before it waits for its blank */
+void gpu_queue_frame_shown(void);
 void gpu_queue_run(void);                    /* the render thread, in nv2a_pb_exec.c */
 
 #ifdef __cplusplus

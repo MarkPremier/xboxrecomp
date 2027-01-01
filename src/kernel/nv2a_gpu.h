@@ -117,6 +117,8 @@ void nv2a_gpu_set_shadow_scale(int factor);
 void nv2a_gpu_surface_modified(const void *addr, size_t bytes);
 void nv2a_gpu_surface_publish(const void *addr, size_t bytes);
 void nv2a_gpu_invalidate(void);
+/* All of guest memory is about to be other data (state_save.h). */
+void nv2a_gpu_memory_replaced(void);
 void nv2a_gpu_report(void);
 
 #define NV2A_GPU_MAX_VERTICES 65536u

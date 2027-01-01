@@ -490,6 +490,12 @@ int xbox_KbmInputDown(int code)
     return !kbm_capture && !kbm_menu_requested && !kbm_menu_active && kbm_input_down(code);
 }
 
+/* The same in a menu too, but not while a key is being chosen. */
+int xbox_KbmKeyDown(int code)
+{
+    return !kbm_capture && kbm_input_down(code);
+}
+
 static BOOL kbm_any_down(const int *vk)
 {
     return kbm_input_down(vk[0]) || kbm_input_down(vk[1]) || kbm_input_down(vk[2]);
@@ -818,6 +824,28 @@ static void kbm_state(XBOX_INPUT_STATE *pState)
     pState->dwPacketNumber = ++packet;
 }
 
+/* What the player uses, for a title that shows its buttons: the pad on port 0
+ * and whether the keyboard or mouse was used after it. */
+static volatile LONG g_pad_kind, g_keyboard_used;
+
+int xbox_InputPadKind(void)
+{
+    return (int)g_pad_kind;
+}
+
+int xbox_InputKeyboardInUse(void)
+{
+    return g_pad_kind == XBOX_PAD_NONE || g_keyboard_used;
+}
+
+static void note_use(const XBOX_GAMEPAD *used, int keyboard)
+{
+    int i, in_use = used->wButtons != 0 || abs(used->sThumbLX) > 12000 || abs(used->sThumbLY) > 12000 ||
+                    abs(used->sThumbRX) > 12000 || abs(used->sThumbRY) > 12000;
+    for (i = 0; i < 8; i++) in_use |= used->bAnalogButtons[i] > 60;
+    if (in_use) g_keyboard_used = keyboard;
+}
+
 /* The `nth` HID pad as Xbox port `port`, if there is one. */
 #if defined(_WIN32)
 static int hid_pad_port(DWORD port, int nth, XINPUT_STATE *state, DWORD *host_slot)
@@ -921,6 +949,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         return ERROR_DEVICE_NOT_CONNECTED;
 
     result = poll_host(dwPort, &xi_state, &host_slot);
+    if (dwPort == 0)
+        g_pad_kind = result != ERROR_SUCCESS ? XBOX_PAD_NONE
+                   : host_slot >= HIDPAD_SLOT ? xbox_HidPadKind((int)(host_slot - HIDPAD_SLOT)) : XBOX_PAD_XBOX;
     if (result != ERROR_SUCCESS) {
         if (dwPort == 0 && overlay_enabled()) {
             if (kbm_enabled()) kbm_state(pState);
@@ -964,6 +995,8 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         int i;
         if (kbm_enabled()) kbm_state(&kb);
         else               keyboard_state(&kb);
+        note_use(&pState->Gamepad, 0);
+        note_use(&kb.Gamepad, 1);
         pState->Gamepad.wButtons |= kb.Gamepad.wButtons;
         for (i = 0; i < 8; i++)
             if (kb.Gamepad.bAnalogButtons[i] > pState->Gamepad.bAnalogButtons[i])
@@ -1189,6 +1222,20 @@ static SDL_GameController *controller_for_port_locked(DWORD port)
     return g_controller_connected[port] ? controller : NULL;
 }
 
+static int sdl_pad_kind(SDL_GameController *controller)
+{
+    if (!controller) return XBOX_PAD_NONE;
+    switch (SDL_GameControllerGetType(controller)) {
+    case SDL_CONTROLLER_TYPE_PS3:
+    case SDL_CONTROLLER_TYPE_PS4:
+    case SDL_CONTROLLER_TYPE_PS5: return XBOX_PAD_PLAYSTATION;
+    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO:
+        return SDL_GetHintBoolean(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, SDL_TRUE) ? XBOX_PAD_NINTENDO_LABELS
+                                                                                       : XBOX_PAD_NINTENDO;
+    default: return XBOX_PAD_XBOX;
+    }
+}
+
 /* Whether any controller is open: SDL must stay up for it at shutdown. */
 int xbox_InputAnyOpen(void)
 {
@@ -1255,6 +1302,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     update_controllers();
     SDL_LockJoysticks();
     SDL_GameController *c = controller_for_port_locked(dwPort);
+    if (dwPort == 0) g_pad_kind = sdl_pad_kind(c);
     if (!c) {
         SDL_UnlockJoysticks();
         if (dwPort == 0 && overlay_enabled()) {
@@ -1324,6 +1372,8 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         XBOX_INPUT_STATE kb;
         if (kbm_enabled()) kbm_state(&kb);
         else               keyboard_state(&kb);
+        note_use(&pState->Gamepad, 0);
+        note_use(&kb.Gamepad, 1);
         pState->Gamepad.wButtons |= kb.Gamepad.wButtons;
         for (int i = 0; i < 8; i++)
             if (kb.Gamepad.bAnalogButtons[i] > pState->Gamepad.bAnalogButtons[i])

@@ -12,6 +12,8 @@
  * place (0-3) and its latest state, or -1 if fewer are connected
  * (RECOMP_HID_PADS=0: always -1). */
 int  xbox_HidPadState(int nth, XINPUT_STATE *state);
+/* What it is: XBOX_PAD_PLAYSTATION or XBOX_PAD_NINTENDO (xinput_xbox.h). */
+int  xbox_HidPadKind(int place);
 /* Its motors, as XInputSetState's: left the large one, right the small. */
 void xbox_HidPadRumble(int place, WORD left, WORD right);
 /* The Xbox port (0-3) it answers, shown on its lights; -1 none. */

@@ -26,6 +26,7 @@ set(KERNEL_SOURCES
     nv2a_pb_scan.c
     nv2a_pb_exec.c
     gpu_queue.c
+    state_save.c
     nv2a_vsh_interp.c
     nv2a_combiner.c
 )

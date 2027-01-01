@@ -5,6 +5,10 @@
 #include <string.h>
 #include "kernel.h"                     /* threads and events, on either system */
 #include "gpu_queue.h"
+#ifndef _WIN32
+#include <errno.h>
+#include <time.h>
+#endif
 
 /* The title may run a frame and a bit ahead: a busy frame of Turok Evolution
  * records some 2 MB. */
@@ -215,8 +219,149 @@ void xbox_GpuCopy(uint32_t to, uint32_t to_pitch, uint32_t from, uint32_t from_p
     data[5] = rows;
 }
 
+/* ---- a late start (xbox_GpuLateStart) ----
+ *
+ * The frames are counted by their presents, on both sides. What a frame takes
+ * is the title's part, from its start to its present without its waits for
+ * the render thread, and the render thread's after that; the estimate is the
+ * second longest of the last eight, so that one slow frame does not count.
+ * A frame that misses its blank all the same (a busy machine) shows that the
+ * frames ready in advance are needed: the wait is left out for HOLD seconds. */
+#define HOLD 2u
+#define FRAMES 8u
+static struct { volatile uint64_t start, recorded; volatile uint32_t late; } s_frames[FRAMES];
+static uint32_t s_recorded;                 /* the writer's: presents */
+static uint64_t s_waited;                   /* and its waits since the frame's start */
+static uint32_t s_reached, s_took[FRAMES];  /* the reader's */
+static uint64_t s_last_shown;
+static volatile uint32_t s_shown, s_takes;  /* presents; microseconds */
+static volatile uint64_t s_no_wait_until;
+
+extern int xbox_Nv2aVblankSchedule(long long *epoch, long long *period);
+extern int xbox_FlipUnlimited(void);
+
+static int frame_trace(void)                /* RECOMP_FRAME_TRACE=1: when each frame starts and is shown */
+{
+    static int on = -1;
+    if (on < 0) on = getenv("RECOMP_FRAME_TRACE") != NULL;
+    return on;
+}
+
+static uint64_t ticks(void)
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (uint64_t)now.QuadPart;
+}
+
+static uint64_t ticks_per_second(void)
+{
+    static LARGE_INTEGER frequency;
+    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    return (uint64_t)frequency.QuadPart;
+}
+
+static void sleep_until(uint64_t when)
+{
+    uint64_t now = ticks(), second = ticks_per_second(), left;
+    if (when <= now) return;
+    left = when - now;
+#ifdef _WIN32
+    {
+        static HANDLE timer;
+        static int tried;
+        LARGE_INTEGER due;
+        if (!tried) {
+            tried = 1;
+            timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS);
+        }
+        due.QuadPart = -(LONGLONG)(left * 10000000u / second);
+        if (timer && due.QuadPart && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, 100);
+    }
+#else
+    {
+        uint64_t ns = (uint64_t)((double)left * 1e9 / (double)second);
+        struct timespec rest = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
+        while (nanosleep(&rest, &rest) == -1 && errno == EINTR)
+            ;
+    }
+#endif
+}
+
+void xbox_GpuLateStart(void)
+{
+    static int enabled = -1;
+    long long epoch, period;
+    uint32_t frame = s_recorded + 1u, late = 0;     /* the one that starts */
+
+    if (enabled < 0) {
+        const char *value = getenv("RECOMP_LATE_START");
+        enabled = !(value && *value == '0');
+    }
+    if (s_use != GPU_QUEUE_DRAW) return;
+    if (enabled && LOAD32(&s_takes) && !xbox_FlipUnlimited() && xbox_Nv2aVblankSchedule(&epoch, &period)) {
+        /* Half as much again and 2 ms for what the estimate cannot know. */
+        uint64_t second = ticks_per_second(), now = ticks(), blank;
+        uint64_t takes = (uint64_t)LOAD32(&s_takes) * second / 1000000u;
+        takes += takes / 2u + second / 500u;
+        if (takes < (uint64_t)period && now >= LOAD64(&s_no_wait_until)) {
+            blank = (uint64_t)epoch + ((now - (uint64_t)epoch) / (uint64_t)period + 1u) * (uint64_t)period;
+            blank += (frame - 1u - LOAD32(&s_shown)) * (uint64_t)period;        /* those before it have theirs first */
+            sleep_until(blank - takes);
+            late = 1;
+        }
+    }
+    s_frames[frame % FRAMES].late = late;
+    s_waited = 0;
+    STORE64(&s_frames[frame % FRAMES].start, ticks());
+}
+
+static void frame_recorded(void)
+{
+    uint32_t frame = ++s_recorded;
+    uint64_t now = ticks();
+    if (LOAD64(&s_frames[frame % FRAMES].start))        /* its start is as if it had not waited */
+        STORE64(&s_frames[frame % FRAMES].recorded, now - s_waited);
+}
+
+void gpu_queue_frame_ready(void)
+{
+    uint32_t frame = ++s_reached, i, longest = 0, second = 0;
+    uint64_t start = LOAD64(&s_frames[frame % FRAMES].start), recorded, from, now = ticks(), took;
+    if (!start) { s_took[frame % FRAMES] = 0; return; }
+    recorded = LOAD64(&s_frames[frame % FRAMES].recorded);
+    from = recorded > s_last_shown ? recorded : s_last_shown;
+    took = (recorded - start) + (now > from ? now - from : 0);
+    took = took * 1000000u / ticks_per_second() + 1u;
+    s_took[frame % FRAMES] = took > 1000000u ? 1000000u : (uint32_t)took;
+    for (i = 0; i < FRAMES; i++) {
+        if (s_took[i] > longest) { second = longest; longest = s_took[i]; }
+        else if (s_took[i] > second) second = s_took[i];
+    }
+    STORE32(&s_takes, second);
+}
+
+void gpu_queue_frame_shown(void)
+{
+    uint32_t frame = s_reached;
+    uint64_t before = s_last_shown, second = ticks_per_second();
+    s_last_shown = ticks();
+    /* 25 ms: half as long again as a frame of the title's 60. */
+    if (s_frames[frame % FRAMES].late && s_last_shown - before > second / 40u)
+        STORE64(&s_no_wait_until, s_last_shown + HOLD * second);
+    if (frame_trace()) {
+        double to_ms = 1000.0 / (double)ticks_per_second();
+        fprintf(stderr, "[FRAME] %u start %.3f shown %.3f late %u took %u takes %u\n", frame,
+                (double)LOAD64(&s_frames[frame % FRAMES].start) * to_ms, (double)s_last_shown * to_ms,
+                s_frames[frame % FRAMES].late, s_took[frame % FRAMES], LOAD32(&s_takes));
+    }
+    STORE64(&s_frames[frame % FRAMES].start, 0);
+    STORE32(&s_shown, frame);
+}
+
 void xbox_GpuPresent(void)
 {
+    frame_recorded();
     record(GPU_OP_PRESENT, 0);
     show();
 }
@@ -228,12 +373,20 @@ uint32_t xbox_GpuFence(void)
     return serial;
 }
 
+void xbox_GpuSettle(int replacing)
+{
+    record(GPU_OP_SETTLE, 4)[0] = (uint32_t)replacing;
+    xbox_GpuWait(xbox_GpuFence());
+}
+
 uint32_t xbox_GpuDone(void) { return LOAD32(&s_done); }
 
 void xbox_GpuWait(uint32_t serial)
 {
     unsigned spins = 0;
+    uint64_t since;
     if ((int32_t)(LOAD32(&s_done) - serial) >= 0) return;
+    since = ticks();
     show();
     while ((int32_t)(LOAD32(&s_done) - serial) < 0) {
         if (spins++ < 200) { YieldProcessor(); continue; }
@@ -243,6 +396,7 @@ void xbox_GpuWait(uint32_t serial)
         if ((int32_t)(LOAD32(&s_done) - serial) < 0) WaitForSingleObject(s_less, 2);
         STORE32(&s_writer_sleeps, AWAKE);
     }
+    s_waited += ticks() - since;
 }
 
 /* ---- reader ---- */

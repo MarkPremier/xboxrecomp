@@ -174,6 +174,8 @@ static volatile LONG s_irq_line;
  * have to tell. With it there is no chip here, only its output. */
 static void (*s_service)(void);
 
+int xbox_SoundInUse(void) { return s_service != NULL; }
+
 /* The title is to be interrupted. */
 static bool irq_waiting(void)
 {
@@ -207,7 +209,6 @@ extern apu_guest_fn recomp_lookup(uint32_t xbox_va);
 extern int  xbox_worker_stack_alloc(void);
 extern void xbox_worker_stack_free(int slot);
 extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
-extern uint32_t xbox_AllocThreadTib(void);
 extern int xbox_IrqlBlocksInterrupts(void);
 extern int xbox_AsyncGateEnter(int force);
 extern void xbox_AsyncGateLeave(void);
@@ -232,7 +233,6 @@ extern APU_TLS uint32_t g_fs_base;
  * native_sound.c has its function called in the same way. */
 static void apu_deliver_irq(MCPXAPUState *d)
 {
-    static int tib_ready;
     static int64_t held_since;   /* by a raised IRQL; 0: it is not */
     uint32_t kint = 0, routine = 0, context = 0;
     uint8_t *guest_ram = (uint8_t *)(uintptr_t)xbox_GetMemoryOffset();
@@ -258,13 +258,6 @@ static void apu_deliver_irq(MCPXAPUState *d)
         fn = routine ? recomp_lookup(routine) : NULL;
         if (!fn)
             return;
-    }
-    if (!tib_ready) {
-        uint32_t tib = xbox_AllocThreadTib();
-        if (!tib)
-            return;
-        g_fs_base = tib;
-        tib_ready = 1;
     }
     slot = xbox_worker_stack_alloc();
     if (slot < 0)
@@ -296,6 +289,7 @@ static void apu_deliver_irq(MCPXAPUState *d)
         qemu_mutex_lock(&d->lock);
         return;
     }
+    g_fs_base = xbox_HelperTib(1);      /* of this thread's own */
     g_esp = XBOX_WORKER_STACK_TOP(slot);
     g_eax = g_ecx = g_edx = g_ebx = g_esi = g_edi = 0;
     g_esp -= 4; *(uint32_t *)(guest_ram + g_esp) = context;

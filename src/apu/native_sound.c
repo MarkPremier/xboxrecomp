@@ -18,6 +18,8 @@
 #include "apu_state.h"
 #include "fpconv.h"
 #include "native_sound.h"
+#include "../kernel/state_save.h"
+#include "../kernel/xbox_memory_layout.h"
 #include "third_party/samplerate/samplerate.h"
 
 #define BLOCK       NUM_SAMPLES_PER_FRAME
@@ -837,4 +839,79 @@ void xbox_sound_output(float bins[NUM_MIXBINS][BLOCK], int16_t stereo[BLOCK][2],
         six[i][4] = to_sample(back_right);
         six[i][5] = to_sample(low);
     }
+}
+
+/* ---- a saved state (state_save.h) ---- */
+
+/* The mixer waits at the next voice. */
+void xbox_SoundHold(int on)
+{
+    if (!s_ready) return;
+    if (on) EnterCriticalSection(&s_ask);
+    for (int v = 0; v < XBOX_SOUND_VOICES; v++) {
+        if (on) EnterCriticalSection(&s_voices[v].lock);
+        else LeaveCriticalSection(&s_voices[v].lock);
+    }
+    if (!on) LeaveCriticalSection(&s_ask);
+}
+
+/* The data of a voice, as the guest's address and back. */
+static const uint8_t *sound_moved(const uint8_t *data, bool in)
+{
+    const uintptr_t offset = (uintptr_t)xbox_GetMemoryOffset();
+    if (!data) return NULL;
+    return (const uint8_t *)(in ? (uintptr_t)data + offset : (uintptr_t)data - offset);
+}
+
+static void voice_moved(Voice *voice, bool in)
+{
+    voice->data = sound_moved(voice->data, in);
+    for (int s = 0; s < 2; s++)
+        for (int p = 0; p < XBOX_SOUND_PACKETS; p++)
+            voice->slot[s].packet[p].data = sound_moved(voice->slot[s].packet[p].data, in);
+}
+
+/* A voice goes on from its next sample; its resampler starts afresh there. */
+static void voice_state(XboxState *state, Voice *voice)
+{
+    Voice copy;
+    if (state->pass != XBOX_STATE_LOAD) {
+        memcpy(&copy, voice, sizeof copy);
+        memset(&copy.lock, 0, sizeof copy.lock);
+        copy.resampler = NULL;
+        copy.decoded_from = NULL;
+        voice_moved(&copy, false);
+        xbox_StateValue(state, &copy, sizeof copy);     /* a copy: _CHECK leaves the voice */
+        return;
+    }
+    xbox_StateValue(state, &copy, sizeof copy);
+    if (state->refused) return;
+    voice_moved(&copy, true);
+    if (voice->resampler) src_delete(voice->resampler);
+    {
+        const size_t after = offsetof(Voice, events);   /* all but the lock, which is held */
+        memcpy((uint8_t *)voice + after, (uint8_t *)&copy + after, sizeof copy - after);
+    }
+    voice->resampler = NULL;
+    if (voice->active) {
+        int error = 0;
+        voice->resampler = src_callback_new(voice_source, voice->resampler_type = mcpx_apu_resampler_type(), 2, &error, voice);
+        if (!voice->resampler) voice->active = false;
+        voice->gain_set = false;
+    }
+}
+
+void xbox_SoundState(XboxState *state)
+{
+    if (!xbox_StateBlock(state, "sound", (uint32_t)sizeof(Voice))) {
+        xbox_StateRefuse(state, "it was made by another version");
+        return;
+    }
+    for (int v = 0; v < XBOX_SOUND_VOICES && !state->refused; v++) voice_state(state, &s_voices[v]);
+    xbox_StateBytes(state, (void *)&s_asked, sizeof s_asked);
+    xbox_StateBytes(state, (void *)s_events, sizeof s_events);
+    xbox_StateBytes(state, (void *)s_centre, sizeof s_centre);
+    xbox_StateBytes(state, s_headroom, sizeof s_headroom);
+    xbox_StateBytes(state, s_submixes, sizeof s_submixes);
+    xbox_StateBytes(state, &s_submix_count, sizeof s_submix_count);
 }

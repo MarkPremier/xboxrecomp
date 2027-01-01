@@ -541,6 +541,14 @@ uint32_t xbox_AllocThreadStack(void);
  * template the loader built. Returns the new TIB's Xbox VA, or 0. */
 uint32_t xbox_AllocThreadTib(void);
 
+/** The TIB of one of the host's own threads that call into the title: 0 the
+ * timer thread, 1 the sound's. Asked for each time, with the audio guard held:
+ * a saved state put back (state_save.h) brings its own. 0 if there is none. */
+uint32_t xbox_HelperTib(int thread);
+
+/** Milliseconds since the host started, as the guest has them (state_save.h). */
+unsigned long long xbox_GuestMilliseconds(void);
+
 /**
  * Return a worker's stack when the worker ends. Takes the value
  * xbox_AllocThreadStack returned. Without this the pool counts threads ever
