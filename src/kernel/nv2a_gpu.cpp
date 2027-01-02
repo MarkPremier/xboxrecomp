@@ -991,6 +991,7 @@ struct Constants {
     float shadow_light[4];   /* shadow_light_of, for the shadow map a stage reads */
     float level_shadow[3][4];   /* level_shadow_rows */
     float shadow_near[4];       /* near_shadow.part */
+    float depth_row[4];         /* depth_row */
 };
 
 static_assert(sizeof(Constants) % 16 == 0 && sizeof(Constants) <= 65536, "D3D11 constant-buffer extent");
@@ -1142,9 +1143,13 @@ static bool vertex_program_key(const Nv2aGpuDraw &state, std::vector<uint32_t> &
 
 /* A program's instructions in HLSL, one block each; false when it has one
  * the translation cannot take. */
+static bool is_projection_register(uint32_t constant);
 static bool vertex_program_blocks(const std::vector<uint32_t> &key, bool state_program, std::vector<std::string> &blocks)
 {
     blocks.clear();
+    bool skinned = false;   /* picks its matrices with a0 */
+    for (size_t instruction = 0; instruction < key.size(); instruction += 4)
+        if (key[instruction + 3] & 2) skinned = true;
     for (size_t instruction = 0; instruction < key.size(); instruction += 4) {
         std::string source;
         const uint32_t *words = key.data() + instruction;
@@ -1169,6 +1174,19 @@ static bool vertex_program_blocks(const std::vector<uint32_t> &key, bool state_p
         case 5: case 6: case 7:
             source += "float4 product=guest_multiply(aa,bb); macResult=product.x+product.y+product.z";
             source += mac == 6 ? "+bb.w;\n" : mac == 7 ? "+product.w;\n" : ";\n";
+            /* A skinned vertex's depth: from its w (depth_row). */
+            if (mac == 7 && skinned && !state_program && !relative && constant >= 2 && constant < 191 &&
+                    is_projection_register(constant - 2)) {
+                uint32_t from_a = (words[2] >> 26) & 3, from_b = (words[2] >> 11) & 3;
+                uint32_t negated = ((words[1] >> 8) | (words[2] >> 25)) & 1;
+                if ((from_a == 3) != (from_b == 3) && !negated) {
+                    std::string row = vertex_source(3, 0, from_a == 3 ? words[1] & 255 : (words[2] >> 17) & 255, 0,
+                                                    input, constant + 1, false);
+                    const std::string place = from_a == 3 ? "bb" : "aa";
+                    source += "if(depthRow.z!=0) { product=guest_multiply(" + place + "," + row + "); precise float away=product.x+product.y+product.z+product.w;"
+                              " macResult=depthRow.x*away+depthRow.y*" + place + ".w; }\n";
+                }
+            }
             break;
         case 8: source += "macResult=float4(1,guest_multiply(aa,bb).y,aa.z,bb.w);\n"; break;
         case 9: source += "macResult=min(aa,bb);\n"; break;
@@ -1520,6 +1538,41 @@ extern "C" void nv2a_gpu_set_projection_registers(const int *registers, int coun
     for (int index = 0; index < count && index < 4; index++)
         if (registers[index] >= 0 && registers[index] < 192)
             projection_registers[projection_register_count++] = registers[index];
+}
+
+static bool is_projection_register(uint32_t constant)
+{
+    for (int index = 0; index < projection_register_count; index++)
+        if ((int)constant == projection_registers[index]) return true;
+    return false;
+}
+
+/* A skinned vertex is placed in the world first and then projected, its z and
+ * its w each the sum of products as large as its distance from the world's
+ * middle. Some thousand units out, both are rounded by more than a thin limb
+ * is deep once z is divided by w, each in its own way, and the far side of
+ * the limb showed through the near one, other triangles each frame (Turok
+ * Evolution's pteranodon over the city: its legs flickered). A projection's z
+ * is its w times one number plus another, so z is taken from w: the rounding
+ * is then the same in both and goes with the division. row: the two numbers,
+ * then 1; false where the rows are not such a projection's.
+ * RECOMP_DEPTH_ROW=0: z as the program works it out. */
+static bool depth_row(const float (*rows)[4], float row[4])
+{
+    static const char *setting = std::getenv("RECOMP_DEPTH_ROW");
+    static const bool wanted = !setting || std::atoi(setting) != 0;
+    const float *z = rows[2], *w = rows[3];
+    double length = (double)w[0] * w[0] + (double)w[1] * w[1] + (double)w[2] * w[2];
+    if (!wanted || !(length > 1e-12)) return false;
+    double times = ((double)z[0] * w[0] + (double)z[1] * w[1] + (double)z[2] * w[2]) / length, off = 0;
+    for (int component = 0; component < 3; component++) {
+        double beside = z[component] - times * w[component];
+        off += beside * beside;
+    }
+    double plus = z[3] - times * w[3];
+    if (!(off <= 1e-10 * length) || !std::isfinite(times) || !std::isfinite(plus)) return false;
+    row[0] = (float)times; row[1] = (float)plus; row[2] = 1; row[3] = 0;
+    return true;
 }
 
 /* The register a draw projects x through, read directly (not through a0): -1
@@ -8915,6 +8968,10 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
         xbox_FramebufferSize(&screen_width, &screen_height);
         if (surface->width == 2 * screen_width) widened /= double_width_density;
     }
+    /* By the depth it goes to, with or without colours: passes over the same
+     * triangles agree. Not a shadow map's. */
+    if (projection > 0 && state->vertex_program && depth && screen_shaped(depth->width, depth->height))
+        depth_row(constants.vertex_constants + projection, constants.depth_row);
     bool squeeze_2d = false;
     if (widened > 1.001f) {
         if (state->fixed_transform) scale_fixed_projection(constants.vertex_constants, 0, 1.0f / widened, constants.viewport);

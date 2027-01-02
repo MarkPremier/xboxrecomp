@@ -860,6 +860,77 @@ static void test_gpu_vertex(void)
     }
 }
 
+/* A skinned vertex far from the world's middle: its z and w are each rounded
+ * by more than a thin limb is deep, yet the far side must stay behind the near
+ * one (depth_row). Two walls 0.02 apart, 12 from a camera some 6400 out, seen
+ * from eight places. */
+static void test_gpu_depth_skinned(void)
+{
+    enum { kWidth = 640, kHeight = 480 };
+    static uint32_t color[kWidth * kHeight], depth[kWidth * kHeight];
+    static const float view[3][3] = {{0.8f, -0.36f, -0.48f}, {0, 0.8f, -0.6f}, {0.6f, 0.48f, 0.64f}};
+    static const float corners[6][2] = {{-9,-7}, {9,-7}, {-9,7}, {-9,7}, {9,-7}, {9,7}};
+    const uint32_t r12 = (12u << 28) | (1u << 26), constant_b = (0x1Bu << 17) | (3u << 11);
+    uint32_t valid[136] = {15,15,15,15,15,15,15,15,15,15};
+    uint32_t program[136][4] = {
+        {0, (13u << 21) | (1u << 9) | 0x1Bu, 2u << 26, 0},                                         /* a0 = v1.x */
+        {0, (3u << 21) | (150u << 13) | 0x1Bu, (2u << 26) | (0x1Bu << 2), (3u << 28) | (15u << 24) | 2u},   /* r0 = v0 + c[a0+150] */
+        {0, (7u << 21) | (96u << 13) | 0x1Bu, (1u << 26) | constant_b, (8u << 24) | (12u << 20)},
+        {0, (7u << 21) | (97u << 13) | 0x1Bu, (1u << 26) | constant_b, (4u << 24) | (12u << 20)},
+        {0, (7u << 21) | (98u << 13) | 0x1Bu, (1u << 26) | constant_b, (2u << 24) | (12u << 20)},
+        {0, (7u << 21) | (99u << 13) | 0x1Bu, (1u << 26) | constant_b, (1u << 24) | (12u << 20)},
+        {0, (2u << 21) | (58u << 13) | 0x1Bu, r12 | constant_b, (14u << 24) | (12u << 20)},        /* r12.xyz *= c[58] */
+        {0, 3u << 25, (0xFFu << 2) | 3u, (1u << 28) | (1u << 20) | (8u << 16)},                    /* r1.x = 1/r12.w */
+        {0, (4u << 21) | (59u << 13) | 0x1Bu, r12 | (1u << 13) | (1u << 11) | (0x1Bu << 2), (3u << 28) | (14u << 24) | (12u << 20)},
+        {0, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, 0xF800u | (3u << 3) | 1u}
+    };
+    float constants[192][4] = {{0}};
+    Nv2aGpuDraw state = {0};
+    Nv2aGpuVertex vertices[6] = {0};
+    uint32_t trial, wall, vertex, row, axis, x, y, seen = 0, through = 0;
+    int accepted = 1;
+    state.color = (uint8_t *)color; state.depth = (uint8_t *)depth; state.depth_pitch = kWidth * 4; state.depth_format = 2;
+    state.width = state.clip_width = kWidth; state.height = state.clip_height = kHeight;
+    state.pitch = kWidth * 4; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
+    state.depth_enable = state.depth_mask = 1; state.depth_function = 0x203;
+    state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
+    state.attribute_mask = (1u << 0) | (1u << 1) | (1u << 3);
+    constants[58][0] = 320; constants[58][1] = -320; constants[58][2] = 16777215.0f;
+    constants[59][0] = 320; constants[59][1] = 240;
+    for (trial = 0; trial < 8; trial++) {
+        const float at[3] = {5000.0f + trial * 0.37f, 301.0f - trial * 0.11f, -4000.0f + trial * 0.23f};
+        for (row = 0; row < 3; row++) {
+            float *to = constants[row == 2 ? 99 : 96 + row];
+            to[3] = 0;
+            for (axis = 0; axis < 3; axis++) { to[axis] = view[row][axis]; to[3] -= view[row][axis] * at[axis]; }
+        }
+        for (axis = 0; axis < 4; axis++) constants[98][axis] = 1.0000229f * constants[99][axis];
+        constants[98][3] -= 0.0398f;
+        for (axis = 0; axis < 3; axis++) constants[152][axis] = at[axis];
+        memset(color, 0, sizeof color); memset(depth, 0xFF, sizeof depth);
+        nv2a_gpu_invalidate();
+        for (wall = 0; wall < 2; wall++) {
+            for (vertex = 0; vertex < 6; vertex++) {
+                float (*to)[4] = vertices[vertex].attributes;
+                for (axis = 0; axis < 3; axis++)
+                    to[0][axis] = corners[vertex][0] * view[0][axis] + corners[vertex][1] * view[1][axis] + (12 + wall * 0.02f) * view[2][axis];
+                to[0][3] = 1; to[1][0] = 2;
+                to[3][0] = (float)!wall; to[3][1] = (float)wall; to[3][2] = 0; to[3][3] = 1;
+            }
+            accepted = nv2a_gpu_draw(&state, vertices, 6) && accepted;
+        }
+        nv2a_gpu_sync();
+        for (y = 80; y < 400; y += 16) for (x = 100; x < 540; x += 16) {
+            uint32_t pixel_color = color[y * kWidth + x];
+            seen += pixel_color == 0xFFFF0000; through += pixel_color == 0xFF00FF00;
+        }
+    }
+    nv2a_gpu_invalidate();
+    check("skinned walls accepted", accepted);
+    printf("  skinned walls: near %u, far showing through %u\n", seen, through);
+    check("a skinned far side stays behind its near one", seen == 8 * 20 * 28 && !through);
+}
+
 static void test_gpu_dot_textures(void)
 {
     const uint32_t expected_texels[4] = {13,9,10,6};
@@ -2043,6 +2114,7 @@ int main(void)
     check("D3D11 device initialization", nv2a_gpu_available());
     check("hardware shader compilation", nv2a_gpu_compile());
     test_gpu_vertex();
+    test_gpu_depth_skinned();
     test_gpu_cube();
     test_gpu_dxt();
     test_gpu_clip_planes();

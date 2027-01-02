@@ -44,6 +44,8 @@ cbuffer State : register(b0) {
  /* The near shadow map: its middle in the shadow map (0 to 1), and how many
     times finer it is spread (0: there is none). w: shadows by soft_shadow. */
  float4 shadowNearPart;
+ /* depth_row: a clip position's z from its w, x*w+y; z 0: not known. */
+ float4 depthRow;
 };
 cbuffer Previous : register(b2) { float4 previousConstants[192]; };
 #ifndef NV_WINDOW_CLIP_MODE
