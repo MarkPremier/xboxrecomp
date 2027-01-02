@@ -41,6 +41,10 @@ void nv2a_gpu_set_render_scale(float scale);
  * kept at 4:3. From the next flip; any thread. */
 void nv2a_gpu_set_wide_factor(float factor);
 void nv2a_gpu_set_projection_registers(const int *registers, int count);
+/* The constant the title's vertex programs work its fog out from, for the
+ * decals it draws without (decal_fog, nv2a_gpu.cpp); -1, the default: none.
+ * Before the title draws. */
+void nv2a_gpu_set_fog_register(int constant);
 /* Draw `bgra` (width x height, B8G8R8A8) wherever the title binds a texture
  * whose bytes in guest memory hash (FNV-1a 64) to `hash`. Before the title
  * starts drawing. RECOMP_TEXTURE_DUMP=<dir> writes textures with their hashes. */
@@ -71,7 +75,8 @@ int nv2a_gpu_draw_log_next(void);
  * (0x5EE00005 more of it starts, added to what was recorded; between them
  * 0x5EE00006 only its water is drawn, 0x5EE00007 only the rest),
  * 0x5EE00003/4 the particles drawn after it (see_through, nv2a_gpu.cpp),
- * 0x5EE00008 its solid world is drawn (ambient occlusion goes here). */
+ * 0x5EE00008 its solid world is drawn (ambient occlusion goes here),
+ * 0x5EE00009/A its decals start/end (decal_fog). */
 void nv2a_gpu_host_marker(uint32_t value);
 /* DIAG (RECOMP_DRAW_LOG): log the draws of the frame after the next flip. */
 void nv2a_gpu_draw_log_ask(void);

@@ -992,6 +992,7 @@ struct Constants {
     float level_shadow[3][4];   /* level_shadow_rows */
     float shadow_near[4];       /* near_shadow.part */
     float depth_row[4];         /* depth_row */
+    float world_fog[2][4];      /* decal_fog */
 };
 
 static_assert(sizeof(Constants) % 16 == 0 && sizeof(Constants) <= 65536, "D3D11 constant-buffer extent");
@@ -1519,7 +1520,7 @@ static std::string vertex_program_source(const std::vector<uint32_t> &key, bool 
     source += "Vertex bridge=(Vertex)0; bridge.position=outputs[0]; bridge.diffuse=saturate(outputs[3]); bridge.specular=saturate(outputs[4]); bridge.tex0=outputs[9]; bridge.tex1=outputs[10]; bridge.tex2=outputs[11]; bridge.tex3=outputs[12]; bridge.fogCoordinate=outputs[5].x;\n";
     source += "float fogCoordinate=outputs[5].x; float4 previous=outputs[0];\n";
     source += "[branch]if(taa.z!=0) { address=0;\n" + reset + previous_body + "previous=outputs[0]; }\n";
-    source += "Pixel result=vs_core(bridge,previous); result.fog=fog_factor(fogCoordinate);\n";
+    source += "Pixel result=vs_core(bridge,previous); if(worldFog.z==0)result.fog=fog_factor(fogCoordinate);\n";
     if (lit) source += "[unroll]for(uint carried=0;carried<8;carried++)result.lightCut[carried]=lightCut[carried];\n";
     source += "return result; }\n";
     return source;
@@ -8263,9 +8264,56 @@ static struct {
     uint64_t recorded, faded;
 } see_through;
 
+/* The world's fog on its decals. A title may draw its bullet holes and blood
+ * without the fog all around them, and far off they stood out of it at full
+ * strength (Turok Evolution's do, on the console as well). Where the title
+ * marks its decals' draws, those without fog get the world's: its colour, and
+ * the constant its vertex programs work it out from, both from the frame's
+ * last solid draw with fog. The constant (nv2a_gpu_set_fog_register): x where
+ * the fog starts, z its most, w one over its length, and the distance the
+ * length of x, y and z before the division by w. One that is added to the
+ * picture fades in the fog instead of taking its colour.
+ * RECOMP_DECAL_FOG=0: as the title draws them. */
+static struct {
+    int constant = -1;
+    bool decals = false;     /* the title's decals are drawing */
+    float fog[4], color[3];
+    uint64_t frame = 0;
+} world_fog;
+
+extern "C" void nv2a_gpu_set_fog_register(int constant)
+{
+    world_fog.constant = constant >= 0 && constant < 192 ? constant : -1;
+}
+
+static void decal_fog(const Nv2aGpuDraw &state, const Surface &surface, int projection, float (*constants)[4], float to[2][4])
+{
+    static const char *setting = std::getenv("RECOMP_DECAL_FOG");
+    static const bool wanted = !setting || std::atoi(setting) != 0;
+    if (!wanted || world_fog.constant < 0 || projection < 0 || !state.vertex_program || !state.vertex_constants ||
+            !state.depth_enable || !screen_shaped(surface.width, surface.height)) return;
+    if (state.fog_enable) {
+        if (state.blend_enable || !state.depth_mask || state.fog_mode != 0x2601) return;
+        std::memcpy(world_fog.fog, constants[world_fog.constant], sizeof world_fog.fog);
+        std::memcpy(world_fog.color, state.combiners.fog_color, sizeof world_fog.color);
+        world_fog.frame = surface_frame_serial;
+        return;
+    }
+    const float *fog = world_fog.fog, *scale = constants[58];
+    bool added = state.blend_destination == 1;
+    if (!world_fog.decals || world_fog.frame != surface_frame_serial || !state.blend_enable || state.depth_mask ||
+            !(added || (state.blend_source == 0x302 && state.blend_destination == 0x303)) ||
+            !(std::isfinite(fog[0]) && fog[2] > 0 && std::isfinite(fog[2]) && fog[3] > 0 && std::isfinite(fog[3])) ||
+            !scale[0] || !scale[1] || !scale[2]) return;
+    to[0][0] = fog[0]; to[0][1] = fog[2]; to[0][2] = fog[3];
+    if (!added) std::memcpy(to[1], world_fog.color, sizeof world_fog.color);
+}
+
 extern "C" void nv2a_gpu_host_marker(uint32_t value)
 {
     switch (value) {
+    case 0x5EE00009u: world_fog.decals = true; break;
+    case 0x5EE0000Au: world_fog.decals = false; break;
     case 0x5EE00008u: occlusion_draw(); break;   /* the solid world is drawn */
     case 0x5EE00001u: see_through.window = 1; see_through.only = 0; see_through.written = false; break;
     case 0x5EE00006u: see_through.only = 1; break;
@@ -8972,6 +9020,7 @@ extern "C" int nv2a_gpu_draw(const Nv2aGpuDraw *state, Nv2aGpuVertex *vertices, 
      * triangles agree. Not a shadow map's. */
     if (projection > 0 && state->vertex_program && depth && screen_shaped(depth->width, depth->height))
         depth_row(constants.vertex_constants + projection, constants.depth_row);
+    if (surface) decal_fog(*state, *surface, projection, constants.vertex_constants, constants.world_fog);
     bool squeeze_2d = false;
     if (widened > 1.001f) {
         if (state->fixed_transform) scale_fixed_projection(constants.vertex_constants, 0, 1.0f / widened, constants.viewport);

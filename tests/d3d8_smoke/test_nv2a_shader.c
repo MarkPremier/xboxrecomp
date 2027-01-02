@@ -931,6 +931,80 @@ static void test_gpu_depth_skinned(void)
     check("a skinned far side stays behind its near one", seen == 8 * 20 * 28 && !through);
 }
 
+/* A decal the title draws without its fog takes the world's between the
+ * marks, by the title's own sum (decal_fog): 1 - min(most, (length of the
+ * unprojected x, y, z - start) / length). Walls square to the camera, seen at
+ * the middle of the picture, where that is the distance along the view. */
+static uint32_t fogged_decal(float away, int marked, int fog, uint32_t destination)
+{
+    enum { kWidth = 640, kHeight = 480 };
+    static uint32_t color[kWidth * kHeight], depth[kWidth * kHeight];
+    static const float corners[6][2] = {{-9,-7}, {9,-7}, {-9,7}, {-9,7}, {9,-7}, {9,7}};
+    const uint32_t r12 = (12u << 28) | (1u << 26), constant_b = (0x1Bu << 17) | (3u << 11);
+    uint32_t valid[136] = {15,15,15,15,15,15,15,15};
+    uint32_t program[136][4] = {
+        {0, (7u << 21) | (96u << 13) | 0x1Bu, (2u << 26) | constant_b, (8u << 24) | (12u << 20)},
+        {0, (7u << 21) | (97u << 13) | 0x1Bu, (2u << 26) | constant_b, (4u << 24) | (12u << 20)},
+        {0, (7u << 21) | (98u << 13) | 0x1Bu, (2u << 26) | constant_b, (2u << 24) | (12u << 20)},
+        {0, (7u << 21) | (99u << 13) | 0x1Bu, (2u << 26) | constant_b, (1u << 24) | (12u << 20)},
+        {0, (2u << 21) | (58u << 13) | 0x1Bu, r12 | constant_b, (14u << 24) | (12u << 20)},
+        {0, 3u << 25, (0xFFu << 2) | 3u, (1u << 28) | (1u << 20) | (8u << 16)},
+        {0, (4u << 21) | (59u << 13) | 0x1Bu, r12 | (1u << 13) | (1u << 11) | (0x1Bu << 2), (3u << 28) | (14u << 24) | (12u << 20)},
+        {0, (1u << 21) | (3u << 9) | 0x1Bu, 2u << 26, 0xF800u | (3u << 3) | 1u}
+    };
+    float constants[192][4] = {{0}};
+    Nv2aGpuDraw state = {0};
+    Nv2aGpuVertex vertices[6] = {0};
+    uint32_t vertex, pass;
+    int accepted = 1;
+    state.color = (uint8_t *)color; state.depth = (uint8_t *)depth; state.depth_pitch = kWidth * 4; state.depth_format = 2;
+    state.width = state.clip_width = kWidth; state.height = state.clip_height = kHeight;
+    state.pitch = kWidth * 4; state.bytes_per_pixel = 4; state.color_mask = 0x01010101;
+    state.depth_enable = 1; state.depth_function = 0x203;
+    state.vertex_program = program; state.vertex_valid = valid; state.vertex_constants = constants;
+    state.attribute_mask = (1u << 0) | (1u << 3);
+    state.fog_mode = 0x2601; state.fog_parameters[0] = state.fog_parameters[1] = 1;
+    state.combiners.fog_color[0] = 0; state.combiners.fog_color[1] = 0; state.combiners.fog_color[2] = 1; state.combiners.fog_color[3] = 1;
+    constants[58][0] = 320; constants[58][1] = -320; constants[58][2] = 16777215.0f;
+    constants[59][0] = 320.5f; constants[59][1] = 240.5f;
+    constants[96][0] = constants[97][1] = constants[98][2] = constants[99][2] = 1;
+    constants[98][3] = -0.01f;
+    constants[181][0] = 10; constants[181][1] = 110; constants[181][2] = 0.75f; constants[181][3] = 0.01f;
+    memset(color, 0, sizeof color); memset(depth, 0xFF, sizeof depth);
+    nv2a_gpu_invalidate();
+    for (pass = 0; pass < 2; pass++) {
+        for (vertex = 0; vertex < 6; vertex++) {
+            float (*to)[4] = vertices[vertex].attributes;
+            to[0][0] = corners[vertex][0] * away * (pass ? 0.01f : 1); to[0][1] = corners[vertex][1] * away * (pass ? 0.01f : 1); to[0][2] = away + !pass; to[0][3] = 1;
+            to[3][0] = (float)pass; to[3][1] = to[3][2] = 0; to[3][3] = 1;
+        }
+        state.depth_mask = !pass; state.blend_enable = pass;
+        state.blend_source = 0x302; state.blend_destination = destination; state.blend_equation = 0x8006;
+        state.fog_enable = !pass && fog;
+        if (pass && marked) nv2a_gpu_host_marker(0x5EE00009u);
+        accepted = nv2a_gpu_draw(&state, vertices, 6) && accepted;
+        if (pass && marked) nv2a_gpu_host_marker(0x5EE0000Au);
+    }
+    nv2a_gpu_sync();
+    check("decal in fog accepted", accepted);
+    nv2a_gpu_flip(color, sizeof color, 0, kWidth * 4);
+    nv2a_gpu_invalidate();
+    return color[240 * kWidth + 320];
+}
+
+static void test_gpu_decal_fog(void)
+{
+    nv2a_gpu_set_fog_register(181);
+    check_color_near("a decal before the fog starts", fogged_decal(5, 1, 1, 0x303), 0xFFFF0000);
+    check_color_near("a decal halfway into the fog", fogged_decal(60, 1, 1, 0x303), 0xFF7F0080);
+    check_color_near("a decal in the most of the fog", fogged_decal(300, 1, 1, 0x303), 0xFF4000BF);
+    check_color_near("an added decal fades in the fog", fogged_decal(60, 1, 1, 1), 0xFF7F0000);
+    check_color_near("an unmarked draw stays as it is", fogged_decal(60, 0, 1, 0x303), 0xFFFF0000);
+    check_color_near("no fog in the world, none on its decals", fogged_decal(60, 1, 0, 0x303), 0xFFFF0000);
+    nv2a_gpu_set_fog_register(-1);
+    check_color_near("no fog register, no fog", fogged_decal(60, 1, 1, 0x303), 0xFFFF0000);
+}
+
 static void test_gpu_dot_textures(void)
 {
     const uint32_t expected_texels[4] = {13,9,10,6};
@@ -2115,6 +2189,7 @@ int main(void)
     check("hardware shader compilation", nv2a_gpu_compile());
     test_gpu_vertex();
     test_gpu_depth_skinned();
+    test_gpu_decal_fog();
     test_gpu_cube();
     test_gpu_dxt();
     test_gpu_clip_planes();

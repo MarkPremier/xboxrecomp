@@ -46,6 +46,10 @@ cbuffer State : register(b0) {
  float4 shadowNearPart;
  /* depth_row: a clip position's z from its w, x*w+y; z 0: not known. */
  float4 depthRow;
+ /* A decal the title draws without its world's fog (decal_fog): where that
+    starts, its most, one over its length (z 0: none); and its colour. */
+ float4 worldFog;
+ float4 worldFogColor;
 };
 cbuffer Previous : register(b2) { float4 previousConstants[192]; };
 #ifndef NV_WINDOW_CLIP_MODE
@@ -421,6 +425,13 @@ Pixel vs_core(Vertex input,float4 previous) {
   if(taa.z==0)previous=transformed;
  }
  input.position.w=guest_clip_w(input.position.w);
+ float fog=fog_factor(distance);
+ /* As the title's own programs work it out: from the length of x, y and z
+    before the division by w and the viewport (c[58], c[59]). */
+ if(worldFog.z!=0) {
+  float3 away=(input.position.xyz-vertexConstants[59].xyz)/vertexConstants[58].xyz*input.position.w;
+  fog=1-min(worldFog.y,(length(away)-worldFog.x)*worldFog.z);
+ }
  output.position=float4((2*input.position.x/viewport.x-1)*input.position.w,
                        (1-2*input.position.y/viewport.y)*input.position.w,
                        ((misc.y&0x10000)?0:input.position.z/viewport.z)*input.position.w,input.position.w);
@@ -429,7 +440,7 @@ Pixel vs_core(Vertex input,float4 previous) {
  output.depthW=input.position.w;
  output.depthZ=input.position.z;
  output.depthClip=input.position.z*input.position.w;
- output.fog=fog_factor(distance);
+ output.fog=fog;
  output.depthSlope=0;
  output.motionNow=float4(output.position.xy,0,output.position.w);
  output.motionBefore=screen_clip(previous);
@@ -515,6 +526,9 @@ void gs_lines_main(line Pixel vertices[2],inout LineStream<Pixel> stream) {
 [maxvertexcount(1)]
 void gs_points_main(point Pixel vertices[1],inout PointStream<Pixel> stream) {
  if(all(isfinite(vertices[0].position)))stream.Append(vertices[0]);
+}
+float3 decal_fogged(float3 color,Pixel input) {
+ return worldFog.z!=0?lerp(worldFogColor.rgb,color,saturate(input.fog)):color;
 }
 float4 mapped(float4 registers[16], uint encoded, bool alpha) {
  encoded &=255; float4 value=registers[encoded&15];
@@ -728,6 +742,7 @@ PixelOutput finish_pixel(float4 color,Pixel input,bool frontFacing) {
  return output;
 }
 PixelOutput ps_uncombined(Pixel input,bool frontFacing:SV_IsFrontFace) {
+ input.diffuse.rgb=decal_fogged(input.diffuse.rgb,input);
  return finish_pixel(input.diffuse,input,frontFacing);
 }
 float2 cube_plane_coordinates(float3 direction) {
@@ -1414,12 +1429,14 @@ PixelOutput ps_main(Pixel input,bool frontFacing:SV_IsFrontFace) {
  registers[14].a=0;registers[15].a=0;
  if(NV_FINAL0==0 && NV_FINAL1==0) {
   float4 result=registers[NV_STAGE_COUNT?12:4];result.a*=hazeCoverage;
+  result.rgb=decal_fogged(result.rgb,input);
   return finish_pixel(result,input,frontFacing);
  }
  float4 aa=mapped(registers,NV_FINAL0>>24,false);
  float4 result=aa*mapped(registers,NV_FINAL0>>16,false)+(1-aa)*mapped(registers,NV_FINAL0>>8,false)+mapped(registers,NV_FINAL0,false);
  result.a=mapped(registers,NV_FINAL1>>8,true).x; result=saturate(result);
  result.a*=hazeCoverage;
+ result.rgb=decal_fogged(result.rgb,input);
 #ifdef NV_WATER
  result=water_surface(result,registers[3],input);
 #endif
